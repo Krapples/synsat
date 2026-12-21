@@ -1,4 +1,41 @@
-set(input "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_input.cnf")
+# Solver CLI end-to-end script test (tiny CNF/CNF-feature probes run
+# against the synsat binary plus the standalone lrup_check).
+#
+# Split registration: the ctest entries pass -DSUBTEST=<name> to run a
+# single section under its own TIMEOUT, so an ASan Debug timeout is
+# attributable to one workload instead of the whole 2000-line script
+# (the former single test_solver_cli timed out variably at its 120 s cap
+# on GitHub ASan+UBSan). This follows the tests/synthesis_bundle.cmake
+# pattern: with SUBTEST unset every section runs below in the original
+# order, exactly as the former single test did; an unknown SUBTEST is
+# rejected. Section bodies are unchanged either way; the only new lines
+# are this header, the SUBTEST/work-dir setup, the common single-section
+# setup after the two helper functions, and the guarding if()/endif()
+# pairs. Artifact paths run through ${cli_work}: the all-sections form
+# keeps the original ${CMAKE_CURRENT_BINARY_DIR} root, while a named
+# subtest uses ${CMAKE_CURRENT_BINARY_DIR}/solver_cli_<name>, so split
+# entries are parallel-safe (ctest --parallel on CI) and cannot clobber
+# each other's proof/input files.
+#
+# Variables: SOLVER, LRUP_CHECK, optional SYNSAT_WITH_XZ, optional
+# SUBTEST (basic|fence|verdict|lanes|conflicts|phases|kwrapper|diagnose|
+# retain|gf2|dense).
+
+set(cli_section "")
+if(DEFINED SUBTEST AND NOT "${SUBTEST}" STREQUAL "")
+  set(cli_section "${SUBTEST}")
+  if(NOT cli_section MATCHES "^(basic|fence|verdict|lanes|conflicts|phases|kwrapper|diagnose|retain|gf2|dense)$")
+    message(FATAL_ERROR "solver_cli: unknown SUBTEST '${SUBTEST}' (expected basic, fence, verdict, lanes, conflicts, phases, kwrapper, diagnose, retain, gf2, or dense)")
+  endif()
+endif()
+if(cli_section STREQUAL "")
+  set(cli_work "${CMAKE_CURRENT_BINARY_DIR}")
+else()
+  set(cli_work "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_${cli_section}")
+endif()
+file(MAKE_DIRECTORY "${cli_work}")
+
+set(input "${cli_work}/solver_cli_input.cnf")
 set(cnf "p cnf 1 2\n1 0\n-1 0\n")
 file(WRITE "${input}" "${cnf}")
 
@@ -23,6 +60,30 @@ function(normalize_race_stdout out_var text)
   set(${out_var} "${normalized}" PARENT_SCOPE)
 endfunction()
 
+# Common single-section setup: inputs/paths that more than one section
+# uses but that the original script created inside an early section
+# (sat_input in the basic section, verdict_xor_input in the verdict
+# section, phases_ok in the phases section, bogus_kissat/beside_kissat
+# in the lanes section). Defining them here with the same paths and
+# bytes makes every named subtest self-contained; in the all-sections
+# run the original in-section definitions below simply rewrite the same
+# files, so observable behavior is unchanged.
+set(sat_input "${cli_work}/solver_cli_sat.cnf")
+file(WRITE "${sat_input}" "p cnf 2 2\n1 2 0\n-1 0\n")
+set(verdict_xor_input "${cli_work}/solver_cli_verdict_xor.cnf")
+file(WRITE "${verdict_xor_input}" "p cnf 2 4\n1 -2 0\n-1 2 0\n1 2 0\n-1 -2 0\n")
+set(phases_ok "${cli_work}/solver_cli_phases_ok.txt")
+file(WRITE "${phases_ok}" "c seeded\nv -1 -2 3 4 0\n")
+set(bogus_kissat "${cli_work}/no-kissat-here/kissat.exe")
+get_filename_component(cli_solver_dir "${SOLVER}" DIRECTORY)
+set(beside_kissat "")
+foreach(cli_kissat_name kissat.exe kissat)
+  if(EXISTS "${cli_solver_dir}/${cli_kissat_name}")
+    set(beside_kissat "${cli_solver_dir}/${cli_kissat_name}")
+  endif()
+endforeach()
+
+if(cli_section STREQUAL "" OR cli_section STREQUAL "basic")
 foreach(option --reduce-interval --reduce-increment --inprocess-interval)
   expect_usage_error("${option}" -1)
   expect_usage_error("${option}" 12junk)
@@ -36,7 +97,7 @@ foreach(option --proof --lrup --lrup-binary)
   endif()
 endforeach()
 
-set(proof "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_competitive.lrup")
+set(proof "${cli_work}/solver_cli_competitive.lrup")
 file(REMOVE "${proof}")
 execute_process(COMMAND "${SOLVER}" --competitive --lrup "${proof}" "${input}"
                 RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error)
@@ -68,7 +129,7 @@ if(NOT status STREQUAL "20" OR NOT error MATCHES "\"trust_tier\":\"unverified\""
    OR NOT output MATCHES "c UNVERIFIED:")
   message(FATAL_ERROR "plain UNSAT without recording not unverified\n${output}${error}")
 endif()
-set(plain_proof "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_plain.drup")
+set(plain_proof "${cli_work}/solver_cli_plain.drup")
 file(REMOVE "${plain_proof}")
 execute_process(COMMAND "${SOLVER}" --proof "${plain_proof}" --stats-json "${input}"
                 RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error)
@@ -113,9 +174,9 @@ foreach(hole RANGE 1 5)
     endforeach()
   endforeach()
 endforeach()
-set(php_timing_input "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_php65.cnf")
+set(php_timing_input "${cli_work}/solver_cli_php65.cnf")
 file(WRITE "${php_timing_input}" "p cnf 30 81\n${php_timing_clauses}")
-set(php_timing_proof "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_php65.lrup")
+set(php_timing_proof "${cli_work}/solver_cli_php65.lrup")
 file(REMOVE "${php_timing_proof}")
 execute_process(COMMAND "${SOLVER}" --lrup "${php_timing_proof}" --stats-json "${php_timing_input}"
                 RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error)
@@ -130,7 +191,7 @@ execute_process(COMMAND "${LRUP_CHECK}" "${php_timing_input}" "${php_timing_proo
 if(NOT status STREQUAL "0")
   message(FATAL_ERROR "PHP(6,5) LRUP proof failed to check\n${output}${error}")
 endif()
-set(sat_input "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_sat.cnf")
+set(sat_input "${cli_work}/solver_cli_sat.cnf")
 file(WRITE "${sat_input}" "p cnf 2 2\n1 2 0\n-1 0\n")
 execute_process(COMMAND "${SOLVER}" --stats-json "${sat_input}"
                 RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error)
@@ -237,7 +298,7 @@ endif()
 set(r4a_proof_idx 0)
 foreach(r4a_proof_flag --lrup --proof --lrup-binary)
   math(EXPR r4a_proof_idx "${r4a_proof_idx} + 1")
-  set(r4a_proof "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_r4a_${r4a_proof_idx}.proof")
+  set(r4a_proof "${cli_work}/solver_cli_r4a_${r4a_proof_idx}.proof")
   file(REMOVE "${r4a_proof}")
   execute_process(COMMAND "${SOLVER}" --require-proof "${r4a_proof_flag}" "${r4a_proof}" --stats-json "${input}"
                   RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error)
@@ -318,7 +379,7 @@ if(NOT status STREQUAL "20" OR NOT error MATCHES "\"trust_tier\":\"proof-backed\
    OR error MATCHES "\"require_proof_demoted\":true")
   message(FATAL_ERROR "R4a --cubes 2 --require-proof not proof-backed (fenced)\n${output}${error}")
 endif()
-set(r4a_cube_proof "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_r4a_cube.bin")
+set(r4a_cube_proof "${cli_work}/solver_cli_r4a_cube.bin")
 file(REMOVE "${r4a_cube_proof}")
 execute_process(COMMAND "${SOLVER}" --cubes 2 --cube-lrup "${r4a_cube_proof}" --require-proof --stats-json "${input}"
                 RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error)
@@ -327,9 +388,9 @@ if(NOT status STREQUAL "20" OR NOT error MATCHES "\"trust_tier\":\"proof-backed\
   message(FATAL_ERROR "R4a --cubes 2 --cube-lrup --require-proof not proof-backed\n${output}${error}")
 endif()
 # --xor-gauss allowed under the alias: prim builder proves (emitted).
-set(r4a_xor_input "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_r4a_xor.cnf")
+set(r4a_xor_input "${cli_work}/solver_cli_r4a_xor.cnf")
 file(WRITE "${r4a_xor_input}" "p cnf 2 4\n1 -2 0\n-1 2 0\n1 2 0\n-1 -2 0\n")
-set(r4a_xor_proof "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_r4a_xor.lrup")
+set(r4a_xor_proof "${cli_work}/solver_cli_r4a_xor.lrup")
 file(REMOVE "${r4a_xor_proof}")
 execute_process(COMMAND "${SOLVER}" --xor-gauss --require-proof --lrup "${r4a_xor_proof}" --stats-json "${r4a_xor_input}"
                 RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error)
@@ -395,11 +456,13 @@ if(NOT status STREQUAL "0" OR NOT output MATCHES "s UNKNOWN"
   message(FATAL_ERROR "R4a cap-UNKNOWN under --require-proof not compliant\n${output}${error}")
 endif()
 # Refusals that stay exit 2 under the alias.
-expect_usage_error(--xor-gauss --require-proof --proof "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_r4a_neg.drup")
-expect_usage_error(--feature-transform --require-proof --cube-lrup "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_r4a_neg_cube.bin")
+expect_usage_error(--xor-gauss --require-proof --proof "${cli_work}/solver_cli_r4a_neg.drup")
+expect_usage_error(--feature-transform --require-proof --cube-lrup "${cli_work}/solver_cli_r4a_neg_cube.bin")
 expect_usage_error(--feature-transform --binary-factor --require-proof)
 expect_usage_error(--require-proof=1)
+endif()
 
+if(cli_section STREQUAL "" OR cli_section STREQUAL "fence")
 # R1 fence-don't-refuse: a sequential --symmetry/--feature-transform/
 # --binary-factor combined with an explicit proof file
 # (--proof/--lrup/--lrup-binary) or --certified is fenced off (stderr
@@ -416,7 +479,7 @@ set(fence_idx 0)
 foreach(transform_flag --symmetry --feature-transform --binary-factor)
   foreach(proof_flag --proof --lrup --lrup-binary)
     math(EXPR fence_idx "${fence_idx} + 1")
-    set(fence_proof "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_fence_${fence_idx}.proof")
+    set(fence_proof "${cli_work}/solver_cli_fence_${fence_idx}.proof")
     file(REMOVE "${fence_proof}")
     execute_process(COMMAND "${SOLVER}" "${transform_flag}" "${proof_flag}" "${fence_proof}" --stats-json "${input}"
                     RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error)
@@ -449,7 +512,7 @@ endforeach()
 # no transform applied.
 foreach(transform_flag --symmetry --feature-transform --binary-factor)
   math(EXPR fence_idx "${fence_idx} + 1")
-  execute_process(COMMAND "${SOLVER}" "${transform_flag}" --lrup "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_fence_sat_${fence_idx}.proof" --stats-json "${sat_input}"
+  execute_process(COMMAND "${SOLVER}" "${transform_flag}" --lrup "${cli_work}/solver_cli_fence_sat_${fence_idx}.proof" --stats-json "${sat_input}"
                   RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error)
   if(NOT status STREQUAL "10" OR NOT output MATCHES "s SATISFIABLE"
      OR NOT error MATCHES "\"trust_tier\":\"proof-backed\""
@@ -460,7 +523,7 @@ foreach(transform_flag --symmetry --feature-transform --binary-factor)
 endforeach()
 # --certified combined with an explicit proof file fences too (the
 # pre-R1 binary refused this combination with exit 2).
-set(fence_certified_proof "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_fence_certified.lrup")
+set(fence_certified_proof "${cli_work}/solver_cli_fence_certified.lrup")
 file(REMOVE "${fence_certified_proof}")
 execute_process(COMMAND "${SOLVER}" --feature-transform --certified --lrup "${fence_certified_proof}" --stats-json "${input}"
                 RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error)
@@ -478,10 +541,10 @@ endif()
 # Fencing on inputs where the unfenced transform would apply (the
 # verdict-matrix feature/binary inputs below): the fenced run must
 # report transform_applied=false with a checker-accepted proof.
-set(fence_feature_input "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_fence_feature.cnf")
+set(fence_feature_input "${cli_work}/solver_cli_fence_feature.cnf")
 file(WRITE "${fence_feature_input}"
   "p cnf 6 14\n-1 2 -3 4 -5 6 0\n1 -2 -3 4 -5 6 0\n-1 2 3 -4 -5 6 0\n1 -2 3 -4 -5 6 0\n-1 2 -3 4 5 -6 0\n1 -2 -3 4 5 -6 0\n-1 2 3 -4 5 -6 0\n1 -2 3 -4 5 -6 0\n1 0\n-2 0\n3 0\n-4 0\n5 0\n-6 0\n")
-set(fence_feature_proof "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_fence_feature.lrup")
+set(fence_feature_proof "${cli_work}/solver_cli_fence_feature.lrup")
 file(REMOVE "${fence_feature_proof}")
 execute_process(COMMAND "${SOLVER}" --feature-transform --lrup "${fence_feature_proof}" --stats-json "${fence_feature_input}"
                 RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error)
@@ -495,7 +558,7 @@ execute_process(COMMAND "${SOLVER}" --check-proof "${fence_feature_input}" "${fe
 if(NOT check_status STREQUAL "0")
   message(FATAL_ERROR "R1 fence feature-transform proof rejected by --check-proof\n${check_output}${check_error}")
 endif()
-execute_process(COMMAND "${SOLVER}" --strategy binary-factor --lrup-binary "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_fence_strategy.lrup" --stats-json "${input}"
+execute_process(COMMAND "${SOLVER}" --strategy binary-factor --lrup-binary "${cli_work}/solver_cli_fence_strategy.lrup" --stats-json "${input}"
                 RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error)
 if(NOT status STREQUAL "20" OR NOT error MATCHES "\"trust_tier\":\"proof-backed\""
    OR NOT error MATCHES "\"transform_applied\":false"
@@ -503,42 +566,42 @@ if(NOT status STREQUAL "20" OR NOT error MATCHES "\"trust_tier\":\"proof-backed\
   message(FATAL_ERROR "R1 fence --strategy binary-factor --lrup-binary not fenced/proof-backed\n${output}${error}")
 endif()
 # --dump-transformed-cnf with a fenced transform: skipped reporting, no file.
-set(fence_dump "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_fence_dump.cnf")
+set(fence_dump "${cli_work}/solver_cli_fence_dump.cnf")
 file(REMOVE "${fence_dump}")
-execute_process(COMMAND "${SOLVER}" --feature-transform --lrup "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_fence_dump.lrup" --dump-transformed-cnf "${fence_dump}" --stats-json "${input}"
+execute_process(COMMAND "${SOLVER}" --feature-transform --lrup "${cli_work}/solver_cli_fence_dump.lrup" --dump-transformed-cnf "${fence_dump}" --stats-json "${input}"
                 RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error)
 if(NOT status STREQUAL "20" OR NOT error MATCHES "dump_transformed_cnf skipped"
    OR EXISTS "${fence_dump}")
   message(FATAL_ERROR "R1 fence --dump-transformed-cnf did not take the skipped path\n${output}${error}")
 endif()
 # Negative matrix: refusals that must stay exit 2.
-expect_usage_error(--xor-gauss --proof "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_fence_neg.drup")
+expect_usage_error(--xor-gauss --proof "${cli_work}/solver_cli_fence_neg.drup")
 expect_usage_error(--feature-transform --cubes 2)
 expect_usage_error(--binary-factor --cubes 2)
-expect_usage_error(--feature-transform --symmetry --lrup "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_fence_neg.lrup")
-expect_usage_error(--binary-factor --feature-transform --proof "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_fence_neg2.drup")
-expect_usage_error(--kissat-wrapper --feature-transform --lrup "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_fence_neg.lrup")
-expect_usage_error(--competitive --feature-transform --lrup "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_fence_neg.lrup")
-expect_usage_error(--feature-transform --cube-lrup "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_fence_neg_cube.bin")
-expect_usage_error(--feature-transform --cubes 2 --cube-lrup "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_fence_neg_cube.bin")
-expect_usage_error(--binary-factor --cubes 2 --cube-lrup "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_fence_neg_cube.bin")
-expect_usage_error(--symmetry --cubes 2 --cube-lrup "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_fence_neg_cube.bin")
+expect_usage_error(--feature-transform --symmetry --lrup "${cli_work}/solver_cli_fence_neg.lrup")
+expect_usage_error(--binary-factor --feature-transform --proof "${cli_work}/solver_cli_fence_neg2.drup")
+expect_usage_error(--kissat-wrapper --feature-transform --lrup "${cli_work}/solver_cli_fence_neg.lrup")
+expect_usage_error(--competitive --feature-transform --lrup "${cli_work}/solver_cli_fence_neg.lrup")
+expect_usage_error(--feature-transform --cube-lrup "${cli_work}/solver_cli_fence_neg_cube.bin")
+expect_usage_error(--feature-transform --cubes 2 --cube-lrup "${cli_work}/solver_cli_fence_neg_cube.bin")
+expect_usage_error(--binary-factor --cubes 2 --cube-lrup "${cli_work}/solver_cli_fence_neg_cube.bin")
+expect_usage_error(--symmetry --cubes 2 --cube-lrup "${cli_work}/solver_cli_fence_neg_cube.bin")
 # --print-config preview of a fenced combo must not claim the transform
 # lane (strategy falls back to cdcl) for proof-file and --certified alike.
-execute_process(COMMAND "${SOLVER}" --feature-transform --lrup "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_fence_preview.lrup" --print-config "${input}"
+execute_process(COMMAND "${SOLVER}" --feature-transform --lrup "${cli_work}/solver_cli_fence_preview.lrup" --print-config "${input}"
                 RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error)
 if(NOT status STREQUAL "0" OR NOT output MATCHES "(^|\n)feature_transform=false($|\n)"
    OR NOT output MATCHES "(^|\n)strategy=cdcl($|\n)"
    OR NOT output MATCHES "trust_tier_required=proof-backed")
   message(FATAL_ERROR "R1 print-config preview claims fenced feature-transform lane\n${output}${error}")
 endif()
-execute_process(COMMAND "${SOLVER}" --symmetry --lrup-binary "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_fence_preview.bin" --print-config "${input}"
+execute_process(COMMAND "${SOLVER}" --symmetry --lrup-binary "${cli_work}/solver_cli_fence_preview.bin" --print-config "${input}"
                 RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error)
 if(NOT status STREQUAL "0" OR NOT output MATCHES "(^|\n)symmetry=false($|\n)"
    OR NOT output MATCHES "(^|\n)strategy=cdcl($|\n)")
   message(FATAL_ERROR "R1 print-config preview claims fenced symmetry lane\n${output}${error}")
 endif()
-execute_process(COMMAND "${SOLVER}" --binary-factor --proof "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_fence_preview.drup" --print-config "${input}"
+execute_process(COMMAND "${SOLVER}" --binary-factor --proof "${cli_work}/solver_cli_fence_preview.drup" --print-config "${input}"
                 RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error)
 if(NOT status STREQUAL "0" OR NOT output MATCHES "(^|\n)binary_factor=false($|\n)"
    OR NOT output MATCHES "(^|\n)strategy=cdcl($|\n)")
@@ -550,6 +613,8 @@ if(NOT status STREQUAL "0" OR NOT output MATCHES "(^|\n)feature_transform=false(
    OR NOT output MATCHES "(^|\n)strategy=cdcl($|\n)")
   message(FATAL_ERROR "R1 print-config preview claims certified-fenced feature-transform lane\n${output}${error}")
 endif()
+endif()
+if(cli_section STREQUAL "" OR cli_section STREQUAL "verdict")
 # Typed-verdict provenance matrix (cdcl/main.cpp Verdict +
 # derive_trust_tier): for every flag combination below the verdict must
 # be solved (exit 10/20), --stats-json must carry trust_tier plus the
@@ -566,14 +631,14 @@ endif()
 # transform routes must all agree on ids for the same formula.
 set(verdict_tiny_unsat_id "5d7e0aba8a4e495e35646d0150c80d52749b217b38eaf44893e98cf7803840b3")
 set(verdict_tiny_sat_id "6d70b1ddf7ca14792f89fecf1311518399b7867b3d3dbe4835cb195bea3baa33")
-set(verdict_xor_input "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_verdict_xor.cnf")
+set(verdict_xor_input "${cli_work}/solver_cli_verdict_xor.cnf")
 file(WRITE "${verdict_xor_input}" "p cnf 2 4\n1 -2 0\n-1 2 0\n1 2 0\n-1 -2 0\n")
-set(verdict_feature_input "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_verdict_feature.cnf")
+set(verdict_feature_input "${cli_work}/solver_cli_verdict_feature.cnf")
 file(WRITE "${verdict_feature_input}"
   "p cnf 6 14\n-1 2 -3 4 -5 6 0\n1 -2 -3 4 -5 6 0\n-1 2 3 -4 -5 6 0\n1 -2 3 -4 -5 6 0\n-1 2 -3 4 5 -6 0\n1 -2 -3 4 5 -6 0\n-1 2 3 -4 5 -6 0\n1 -2 3 -4 5 -6 0\n1 0\n-2 0\n3 0\n-4 0\n5 0\n-6 0\n")
-set(verdict_k23_input "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_verdict_k23.cnf")
+set(verdict_k23_input "${cli_work}/solver_cli_verdict_k23.cnf")
 file(WRITE "${verdict_k23_input}" "p cnf 5 6\n1 3 0\n1 4 0\n1 5 0\n2 3 0\n2 4 0\n2 5 0\n")
-set(verdict_bogus_kissat "${CMAKE_CURRENT_BINARY_DIR}/no-kissat-here/kissat.exe")
+set(verdict_bogus_kissat "${cli_work}/no-kissat-here/kissat.exe")
 function(check_verdict_case label expected_tier expected_transform input_file)
   execute_process(COMMAND "${SOLVER}" ${ARGN} --stats-json "${input_file}"
                   RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error)
@@ -632,7 +697,7 @@ function(check_verdict_case label expected_tier expected_transform input_file)
   set_property(GLOBAL PROPERTY verdict_${label}_output "${output}")
 endfunction()
 check_verdict_case(plain_unsat unverified false "${input}")
-check_verdict_case(plain_proof proof-backed false "${input}" --proof "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_verdict.drup")
+check_verdict_case(plain_proof proof-backed false "${input}" --proof "${cli_work}/solver_cli_verdict.drup")
 check_verdict_case(plain_certified proof-backed false "${input}" --certified)
 check_verdict_case(plain_sat proof-backed false "${sat_input}")
 check_verdict_case(nomodel_sat unverified false "${sat_input}" --no-model)
@@ -640,11 +705,11 @@ check_verdict_case(competitive_unsat unverified false "${input}" --competitive -
 check_verdict_case(competitive_certified proof-backed false "${input}" --competitive --certified)
 check_verdict_case(competitive_sat proof-backed false "${sat_input}" --competitive --competitive-threads 1)
 check_verdict_case(cubes_unsat unverified false "${input}" --cubes 2)
-file(REMOVE "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_verdict_cube.lrup")
-check_verdict_case(cubes_lrup proof-backed false "${input}" --cubes 2 --cube-lrup "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_verdict_cube.lrup")
+file(REMOVE "${cli_work}/solver_cli_verdict_cube.lrup")
+check_verdict_case(cubes_lrup proof-backed false "${input}" --cubes 2 --cube-lrup "${cli_work}/solver_cli_verdict_cube.lrup")
 check_verdict_case(xor_unsat unverified false "${verdict_xor_input}" --xor-gauss)
-file(REMOVE "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_verdict_xor.lrup")
-check_verdict_case(xor_proved proof-backed false "${verdict_xor_input}" --xor-gauss --lrup "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_verdict_xor.lrup")
+file(REMOVE "${cli_work}/solver_cli_verdict_xor.lrup")
+check_verdict_case(xor_proved proof-backed false "${verdict_xor_input}" --xor-gauss --lrup "${cli_work}/solver_cli_verdict_xor.lrup")
 check_verdict_case(feature_unsat unverified true "${verdict_feature_input}" --feature-transform)
 check_verdict_case(binary_sat proof-backed true "${verdict_k23_input}" --binary-factor)
 check_verdict_case(kwrap_unsat unverified any "${input}" --kissat-wrapper --kissat "${verdict_bogus_kissat}")
@@ -683,7 +748,9 @@ if(NOT status STREQUAL "0" OR NOT output MATCHES "certified=true"
    OR NOT output MATCHES "trust_tier_required=proof-backed")
   message(FATAL_ERROR "print-config missing certified/trust_tier_required keys\n${output}${error}")
 endif()
+endif()
 
+if(cli_section STREQUAL "" OR cli_section STREQUAL "lanes")
 # Elimsub race lane experiment gate: default OFF (print-config false,
 # no lane log); SYNSAT_EXPERIMENT_ELIMSUB_LANE=1 turns it on. With the
 # lane enabled a competitive UNSAT is still unverified as-is (the lane
@@ -716,7 +783,7 @@ if(NOT status STREQUAL "20" OR NOT error MATCHES "\"trust_tier\":\"unverified\""
    OR NOT output MATCHES "c UNVERIFIED:")
   message(FATAL_ERROR "elimsub-lane competitive UNSAT without proof must be unverified\n${output}${error}")
 endif()
-set(elimsub_proof "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_elimsub.lrup")
+set(elimsub_proof "${cli_work}/solver_cli_elimsub.lrup")
 file(REMOVE "${elimsub_proof}")
 execute_process(COMMAND "${SOLVER}" --competitive --lrup "${elimsub_proof}" --stats-json "${input}"
                 RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error)
@@ -795,14 +862,14 @@ normalize_race_stdout(killed_unsat_norm "${killed_unsat_output}")
 if(NOT status STREQUAL "20" OR NOT output_norm STREQUAL killed_unsat_norm)
   message(FATAL_ERROR "kissat kill-switch changed tiny competitive UNSAT stdout\n${output}${error}")
 endif()
-set(bogus_kissat "${CMAKE_CURRENT_BINARY_DIR}/no-kissat-here/kissat.exe")
+set(bogus_kissat "${cli_work}/no-kissat-here/kissat.exe")
 execute_process(COMMAND "${SOLVER}" --competitive --kissat "${bogus_kissat}" --stats-json "${input}"
                 RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error)
 if(NOT status STREQUAL "20" OR NOT output MATCHES "s UNSATISFIABLE"
    OR NOT error MATCHES "kissat-lane error: kissat path does not exist")
   message(FATAL_ERROR "bogus --kissat path not diagnosed or verdict changed\n${output}${error}")
 endif()
-set(kissat_lane_proof "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_kissat_lane.lrup")
+set(kissat_lane_proof "${cli_work}/solver_cli_kissat_lane.lrup")
 file(REMOVE "${kissat_lane_proof}")
 execute_process(COMMAND "${SOLVER}" --competitive --kissat "${bogus_kissat}" --lrup "${kissat_lane_proof}" --stats-json "${input}"
                 RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error)
@@ -1037,7 +1104,7 @@ foreach(kissat_name kissat.exe kissat)
   endif()
 endforeach()
 if(beside_kissat)
-  set(php_input "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_php109.cnf")
+  set(php_input "${cli_work}/solver_cli_php109.cnf")
   set(php_cnf "p cnf 90 415\n")
   foreach(pigeon RANGE 0 9)
     set(clause "")
@@ -1072,7 +1139,7 @@ if(beside_kissat)
   # Under --lrup the proof lane's UNSAT (verified or not) is still
   # discarded and re-solved with a checkable synsat proof (existing
   # semantics preserved; the lane emits no proof file).
-  set(proof_lane_proof "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_kissat_proof_lane.lrup")
+  set(proof_lane_proof "${cli_work}/solver_cli_kissat_proof_lane.lrup")
   file(REMOVE "${proof_lane_proof}")
   execute_process(COMMAND "${SOLVER}" --competitive --kissat "${beside_kissat}" --lrup "${proof_lane_proof}" --stats-json "${input}"
                   RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error)
@@ -1105,7 +1172,7 @@ if(beside_kissat)
      OR NOT error MATCHES "kissat-seed-lane requested")
     message(FATAL_ERROR "kissat-seed lane guarded smoke failed\n${output}${error}")
   endif()
-  set(seed_lane_proof "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_kissat_seed_lane.lrup")
+  set(seed_lane_proof "${cli_work}/solver_cli_kissat_seed_lane.lrup")
   file(REMOVE "${seed_lane_proof}")
   execute_process(COMMAND "${SOLVER}" --competitive --kissat "${beside_kissat}" --lrup "${seed_lane_proof}" --stats-json "${input}"
                   RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error)
@@ -1121,10 +1188,12 @@ if(beside_kissat)
     message(FATAL_ERROR "kissat-seed-lane re-solved LRUP proof failed against the original CNF\n${output}${error}")
   endif()
 endif()
+endif()
 
+if(cli_section STREQUAL "" OR cli_section STREQUAL "conflicts")
 # The common DIMACS "%" trailer terminates the clause list; anything after
 # it is ignored. A "%" inside an unterminated clause is still invalid.
-set(percent_input "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_percent.cnf")
+set(percent_input "${cli_work}/solver_cli_percent.cnf")
 file(WRITE "${percent_input}" "p cnf 2 2\n1 2 0\n-1 0\n%\n0\n")
 execute_process(COMMAND "${SOLVER}" "${percent_input}"
                 RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error)
@@ -1141,7 +1210,7 @@ endif()
 # --conflicts: exact plain-search conflict cap, refusal with portfolio and
 # cube modes, and print-config defaults. PHP(8,7) is UNSAT at 3513 conflicts
 # under the default trajectory, which anchors the identity checks.
-set(php "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_php87.cnf")
+set(php "${cli_work}/solver_cli_php87.cnf")
 set(php_text "p cnf 56 204\n")
 foreach(pigeon RANGE 0 7)
   set(clause "")
@@ -1202,16 +1271,18 @@ string(REGEX MATCH "c conflicts ([0-9]+) " _matched3 "${error3}")
 if(NOT status3 STREQUAL "20" OR NOT CMAKE_MATCH_1 OR CMAKE_MATCH_1 STREQUAL cold42)
   message(FATAL_ERROR "seed 43 cold-restart trajectory matches seed 42\n${output3}${error3}")
 endif()
+endif()
 
+if(cli_section STREQUAL "" OR cli_section STREQUAL "phases")
 # --initial-phases: strict Kissat-model seeding (saved_phase_ only).
 # Tiny SAT CNF: clause pairs {1,3}/{-1,3} and {2,4}/{-2,4} force 3/4 true
 # and leave 1/2 free, so the seeded signs show on 1/2 (uniform positive
 # would print "v 1 2 3 4 0"); --no-modes isolates saved_phase_ from
 # target-phase snapshots (spec stage 1). Run twice for determinism, and
 # with --strategy cdcl (explicit plain) once.
-set(phases_cnf "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_phases.cnf")
+set(phases_cnf "${cli_work}/solver_cli_phases.cnf")
 file(WRITE "${phases_cnf}" "p cnf 4 4\n1 3 0\n-1 3 0\n2 4 0\n-2 4 0\n")
-set(phases_ok "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_phases_ok.txt")
+set(phases_ok "${cli_work}/solver_cli_phases_ok.txt")
 file(WRITE "${phases_ok}" "c seeded\nv -1 -2 3 4 0\n")
 execute_process(COMMAND "${SOLVER}" --no-modes --initial-phases "${phases_ok}" "${phases_cnf}"
                 RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error)
@@ -1231,7 +1302,7 @@ if(NOT status STREQUAL "10" OR NOT output MATCHES "v -1 -2 3 4 0")
   message(FATAL_ERROR "--strategy cdcl with phases refused or wrong model (status ${status})\n${output}${error}")
 endif()
 # Short coverage is not an error: vars past the model fall back to polarity.
-set(phases_short "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_phases_short.txt")
+set(phases_short "${cli_work}/solver_cli_phases_short.txt")
 file(WRITE "${phases_short}" "v -1 -2 0\n")
 execute_process(COMMAND "${SOLVER}" --no-modes --initial-phases "${phases_short}" "${phases_cnf}"
                 RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error)
@@ -1240,9 +1311,9 @@ if(NOT status STREQUAL "10" OR NOT output MATCHES "v -1 -2 3 4 0"
   message(FATAL_ERROR "short phases coverage mishandled (status ${status})\n${output}${error}")
 endif()
 # Phases are search guidance only: an UNSAT instance stays UNSAT (exit 20).
-set(phases_unsat "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_phases_unsat.cnf")
+set(phases_unsat "${cli_work}/solver_cli_phases_unsat.cnf")
 file(WRITE "${phases_unsat}" "p cnf 1 2\n1 0\n-1 0\n")
-set(phases_one "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_phases_one.txt")
+set(phases_one "${cli_work}/solver_cli_phases_one.txt")
 file(WRITE "${phases_one}" "v 1 0\n")
 execute_process(COMMAND "${SOLVER}" --no-modes --initial-phases "${phases_one}" "${phases_unsat}"
                 RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error)
@@ -1263,8 +1334,8 @@ function(expect_phases_error phases_path)
     message(FATAL_ERROR "malformed phases ${phases_path} not refused (status ${status})\n${output}${error}")
   endif()
 endfunction()
-set(phases_bad "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_phases_bad.txt")
-expect_phases_error("${CMAKE_CURRENT_BINARY_DIR}/solver_cli_phases_missing.txt")
+set(phases_bad "${cli_work}/solver_cli_phases_bad.txt")
+expect_phases_error("${cli_work}/solver_cli_phases_missing.txt")
 file(WRITE "${phases_bad}" "v 1 2 2 0\n")
 expect_phases_error("${phases_bad}")
 file(WRITE "${phases_bad}" "v 1 3 0\n")
@@ -1290,7 +1361,9 @@ expect_usage_error(--initial-phases "${phases_ok}" --competitive)
 expect_usage_error(--initial-phases "${phases_ok}" --cubes 2)
 expect_usage_error(--initial-phases "${phases_ok}" --strategy competitive)
 expect_usage_error(--initial-phases "${phases_ok}" --strategy cubes)
+endif()
 
+if(cli_section STREQUAL "" OR cli_section STREQUAL "kwrapper")
 # Kissat-wrapper gate (sequential one-core wrapper): opt-in flag only,
 # slice budgets from SYNSAT_KWRAP_*_S env (defaults 1.0/0.5/2.0, only
 # consulted in wrapper mode), competing modes refused, tiny SAT/UNSAT
@@ -1317,7 +1390,7 @@ expect_usage_error(--kissat-wrapper --binary-factor)
 expect_usage_error(--kissat-wrapper --strategy cdcl)
 expect_usage_error(--kissat-wrapper --conflicts 10)
 expect_usage_error(--kissat-wrapper --initial-phases "${phases_ok}")
-expect_usage_error(--kissat-wrapper --proof "${CMAKE_CURRENT_BINARY_DIR}/kwrap.drup")
+expect_usage_error(--kissat-wrapper --proof "${cli_work}/kwrap.drup")
 # Tiny SAT/UNSAT wrapper verdicts (winner slice depends on which
 # external binaries are packaged beside the solver; verdicts and trust
 # tiers do not).
@@ -1369,7 +1442,7 @@ set(ENV{SYNSAT_KWRAP_GF2_S} "")
 # --lrup with the wrapper: an unverified slice UNSAT is discarded and
 # re-solved with proof recording (or slice A proves it directly), so
 # the emitted proof is proof-backed and emitted.
-set(kwrap_proof "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_kwrap.lrup")
+set(kwrap_proof "${cli_work}/solver_cli_kwrap.lrup")
 file(REMOVE "${kwrap_proof}")
 execute_process(COMMAND "${SOLVER}" --kissat-wrapper --kissat "${bogus_kissat}" --lrup "${kwrap_proof}" --stats-json "${input}"
                 RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error)
@@ -1409,7 +1482,7 @@ endif()
 # slice-A refutation whose builder+self-check fit the remaining GF(2)
 # slice budget is proof-backed (prim LRUP here); SYNSAT_KWRAP_GF2_PROOF=0
 # restores the Wave-92 unverified fast accept in the same binary.
-set(kwrap_prim_input "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_kwrap_prim.cnf")
+set(kwrap_prim_input "${cli_work}/solver_cli_kwrap_prim.cnf")
 file(WRITE "${kwrap_prim_input}" "p cnf 2 4\n1 -2 0\n-1 2 0\n1 2 0\n-1 -2 0\n")
 execute_process(COMMAND "${SOLVER}" --kissat-wrapper --print-config "${kwrap_prim_input}"
                 RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error)
@@ -1448,7 +1521,7 @@ endif()
 set(ENV{SYNSAT_KWRAP_GF2_PROOF} "")
 # Super-only tiny instance (four OR-window blocks; see
 # test_xor_gauss_proof.cpp): default wrapper proves via DEFINE+GAUSS.
-set(kwrap_super_input "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_kwrap_super.cnf")
+set(kwrap_super_input "${cli_work}/solver_cli_kwrap_super.cnf")
 file(WRITE "${kwrap_super_input}" "p cnf 12 55
 -1 3 4 5 6 0
 -2 3 4 5 6 0
@@ -1515,7 +1588,9 @@ if(NOT status STREQUAL "20" OR NOT output MATCHES "s UNSATISFIABLE"
    OR output MATCHES "c UNVERIFIED:")
   message(FATAL_ERROR "wrapper gf2 proof-by-default (super) wrong\n${output}${error}")
 endif()
+endif()
 
+if(cli_section STREQUAL "" OR cli_section STREQUAL "diagnose")
 # --diagnose: load + scout only, exit 0, no verdict; deterministic stdout
 # report (enc_* histogram, replicated router fingerprint + tier label,
 # AMO greedy clique-cover scout, XOR detector scout, Farkas detector
@@ -1577,7 +1652,7 @@ if(NOT status STREQUAL "0"
 endif()
 # AMO greedy scout: one size-3 clique from the three pairwise binaries;
 # Farkas detector abstains (rhs 0), labelled scout-only.
-set(diag_amo_input "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_diag_amo.cnf")
+set(diag_amo_input "${cli_work}/solver_cli_diag_amo.cnf")
 file(WRITE "${diag_amo_input}" "p cnf 3 4\n1 2 3 0\n-1 -2 0\n-1 -3 0\n-2 -3 0\n")
 execute_process(COMMAND "${SOLVER}" --diagnose "${diag_amo_input}"
                 RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error)
@@ -1593,7 +1668,9 @@ execute_process(COMMAND "${SOLVER}" --print-config "${sat_input}"
 if(NOT status STREQUAL "0" OR NOT output MATCHES "diagnose=false")
   message(FATAL_ERROR "print-config must default diagnose=false\n${output}${error}")
 endif()
+endif()
 
+if(cli_section STREQUAL "" OR cli_section STREQUAL "retain")
 # Step-1 retain matrix (D1 Farkas cert-text + D2 GF(2) builder retain):
 # --specialists is the deterministic sequential competitive path (the
 # detector stages run synchronously; no race winner timing involved).
@@ -1607,7 +1684,7 @@ endif()
 set(ENV{SYNSAT_NO_FARKAS_CERT_RETAIN} "")
 set(ENV{SYNSAT_NO_GF2_PROOF_RETAIN} "")
 # PHP(3,2): vars x(p,h)=p*2+h+1, 3 ALO rows + 2 AMO groups (9 clauses).
-set(retain_php "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_retain_php32.cnf")
+set(retain_php "${cli_work}/solver_cli_retain_php32.cnf")
 set(retain_php_text "p cnf 6 9\n")
 foreach(p 0 1 2)
   math(EXPR a "${p} * 2 + 1")
@@ -1626,7 +1703,7 @@ foreach(h 0 1)
   endforeach()
 endforeach()
 file(WRITE "${retain_php}" "${retain_php_text}")
-set(retain_farkas_proof "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_retain_farkas.lrup")
+set(retain_farkas_proof "${cli_work}/solver_cli_retain_farkas.lrup")
 file(REMOVE "${retain_farkas_proof}")
 execute_process(COMMAND "${SOLVER}" --specialists --lrup "${retain_farkas_proof}" --stats-json "${retain_php}"
                 RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error)
@@ -1647,7 +1724,7 @@ if(NOT check_status STREQUAL "0"
   message(FATAL_ERROR "step1 Farkas v1 --check-proof round-trip rejected\n${check_output}${check_error}")
 endif()
 # Same retain through --proof (the file is a Farkas cert there too).
-set(retain_farkas_drup "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_retain_farkas.drup")
+set(retain_farkas_drup "${cli_work}/solver_cli_retain_farkas.drup")
 file(REMOVE "${retain_farkas_drup}")
 execute_process(COMMAND "${SOLVER}" --specialists --proof "${retain_farkas_drup}" --stats-json "${retain_php}"
                 RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error)
@@ -1664,7 +1741,7 @@ if(NOT check_status STREQUAL "0" OR NOT check_output MATCHES "\"format\":\"farka
   message(FATAL_ERROR "step1 Farkas --proof --check-proof round-trip rejected\n${check_output}${check_error}")
 endif()
 # --lrup-binary keeps the discard: white-box stderr + recorded re-solve.
-set(retain_farkas_bin "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_retain_farkas.lrupbin")
+set(retain_farkas_bin "${cli_work}/solver_cli_retain_farkas.lrupbin")
 file(REMOVE "${retain_farkas_bin}")
 execute_process(COMMAND "${SOLVER}" --specialists --lrup-binary "${retain_farkas_bin}" --stats-json "${retain_php}"
                 RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error)
@@ -1682,7 +1759,7 @@ if(NOT check_status STREQUAL "0")
   message(FATAL_ERROR "step1 Farkas --lrup-binary re-solved proof rejected\n${check_output}${check_error}")
 endif()
 # Staged mini rphp(3,2) (test_farkas.cpp shape): v1 abstains, staged fires.
-set(retain_rphp "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_retain_rphp32.cnf")
+set(retain_rphp "${cli_work}/solver_cli_retain_rphp32.cnf")
 file(WRITE "${retain_rphp}" "p cnf 18 30
 1 2 3 0
 4 5 6 0
@@ -1715,7 +1792,7 @@ file(WRITE "${retain_rphp}" "p cnf 18 30
 -17 -18 -12 -14 0
 -17 -18 -13 -15 0
 ")
-set(retain_staged_proof "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_retain_staged.lrup")
+set(retain_staged_proof "${cli_work}/solver_cli_retain_staged.lrup")
 file(REMOVE "${retain_staged_proof}")
 execute_process(COMMAND "${SOLVER}" --specialists --lrup "${retain_staged_proof}" --stats-json "${retain_rphp}"
                 RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error)
@@ -1774,9 +1851,9 @@ if(EXISTS "${dispatch_farkas_check}")
   # Leading comment lines before the magic still dispatch (parsers
   # accept them; the sniff skips non-magic comment lines).
   file(READ "${retain_staged_proof}" dispatch_staged_text)
-  file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_dispatch_leading.cert"
+  file(WRITE "${cli_work}/solver_cli_dispatch_leading.cert"
     "c leading comment\n${dispatch_staged_text}")
-  execute_process(COMMAND "${dispatch_farkas_check}" --verify "${retain_rphp}" "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_dispatch_leading.cert"
+  execute_process(COMMAND "${dispatch_farkas_check}" --verify "${retain_rphp}" "${cli_work}/solver_cli_dispatch_leading.cert"
                   RESULT_VARIABLE dispatch_status OUTPUT_VARIABLE dispatch_output ERROR_VARIABLE dispatch_error)
   if(NOT dispatch_status STREQUAL "0" OR NOT dispatch_output MATCHES "\"staged\":true")
     message(FATAL_ERROR "farkas_check auto-dispatch failed with leading comment\n${dispatch_output}${dispatch_error}")
@@ -1812,37 +1889,37 @@ if(EXISTS "${dispatch_farkas_check}")
   if(dispatch_bad_text STREQUAL dispatch_staged_text)
     message(FATAL_ERROR "dispatch row-literal mutation did not apply")
   endif()
-  file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_dispatch_bad_row.cert" "${dispatch_bad_text}")
-  expect_staged_verify_rejected("${retain_rphp}" "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_dispatch_bad_row.cert" "row-literal mutant")
+  file(WRITE "${cli_work}/solver_cli_dispatch_bad_row.cert" "${dispatch_bad_text}")
+  expect_staged_verify_rejected("${retain_rphp}" "${cli_work}/solver_cli_dispatch_bad_row.cert" "row-literal mutant")
   string(REPLACE "term 0 1" "term 0 -1" dispatch_bad_text "${dispatch_staged_text}")
   if(dispatch_bad_text STREQUAL dispatch_staged_text)
     message(FATAL_ERROR "dispatch term-flip mutation did not apply")
   endif()
-  file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_dispatch_bad_term.cert" "${dispatch_bad_text}")
-  expect_staged_verify_rejected("${retain_rphp}" "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_dispatch_bad_term.cert" "term-flip mutant")
+  file(WRITE "${cli_work}/solver_cli_dispatch_bad_term.cert" "${dispatch_bad_text}")
+  expect_staged_verify_rejected("${retain_rphp}" "${cli_work}/solver_cli_dispatch_bad_term.cert" "term-flip mutant")
   string(REGEX MATCH "c formula_id_original ([0-9a-f]+)" _dispatch_id_match "${dispatch_staged_text}")
   if(NOT CMAKE_MATCH_1)
     message(FATAL_ERROR "dispatch staged cert carries no formula_id_original")
   endif()
   string(REPLACE "${CMAKE_MATCH_1}" "0000000000000000000000000000000000000000000000000000000000000000" dispatch_bad_text "${dispatch_staged_text}")
-  file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_dispatch_bad_id.cert" "${dispatch_bad_text}")
-  expect_staged_verify_rejected("${retain_rphp}" "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_dispatch_bad_id.cert" "wrong-formula-id mutant")
+  file(WRITE "${cli_work}/solver_cli_dispatch_bad_id.cert" "${dispatch_bad_text}")
+  expect_staged_verify_rejected("${retain_rphp}" "${cli_work}/solver_cli_dispatch_bad_id.cert" "wrong-formula-id mutant")
   expect_staged_verify_rejected("${retain_php}" "${retain_staged_proof}" "staged cert against wrong CNF")
   string(SUBSTRING "${dispatch_staged_text}" 0 100 dispatch_bad_text)
-  file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_dispatch_truncated.cert" "${dispatch_bad_text}")
-  expect_staged_verify_rejected("${retain_rphp}" "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_dispatch_truncated.cert" "truncated staged cert")
+  file(WRITE "${cli_work}/solver_cli_dispatch_truncated.cert" "${dispatch_bad_text}")
+  expect_staged_verify_rejected("${retain_rphp}" "${cli_work}/solver_cli_dispatch_truncated.cert" "truncated staged cert")
   string(REPLACE "c farkas-cert v2-staged" "c farkas-cert v1" dispatch_bad_text "${dispatch_staged_text}")
   if(dispatch_bad_text STREQUAL dispatch_staged_text)
     message(FATAL_ERROR "dispatch header mutation did not apply")
   endif()
-  file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_dispatch_bad_header.cert" "${dispatch_bad_text}")
-  expect_staged_verify_rejected("${retain_rphp}" "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_dispatch_bad_header.cert" "header-version mutant")
+  file(WRITE "${cli_work}/solver_cli_dispatch_bad_header.cert" "${dispatch_bad_text}")
+  expect_staged_verify_rejected("${retain_rphp}" "${cli_work}/solver_cli_dispatch_bad_header.cert" "header-version mutant")
 else()
   message(STATUS "farkas_check dispatch cases skipped (no farkas_check beside SOLVER)")
 endif()
 # Weighted mini gc(5,3) (test_farkas.cpp shape): v1+staged abstain,
 # weighted fires and serializes as a v1 cert.
-set(retain_gc "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_retain_gc53.cnf")
+set(retain_gc "${cli_work}/solver_cli_retain_gc53.cnf")
 set(retain_gc_text "p cnf 15 29\n")
 foreach(v 0 1 2 3 4)
   math(EXPR a "${v} * 3 + 1")
@@ -1861,7 +1938,7 @@ foreach(edge "0 1" "0 2" "0 3" "1 2" "1 3" "2 3" "0 4" "1 4")
   endforeach()
 endforeach()
 file(WRITE "${retain_gc}" "${retain_gc_text}")
-set(retain_weighted_proof "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_retain_weighted.lrup")
+set(retain_weighted_proof "${cli_work}/solver_cli_retain_weighted.lrup")
 file(REMOVE "${retain_weighted_proof}")
 execute_process(COMMAND "${SOLVER}" --specialists --lrup "${retain_weighted_proof}" --stats-json "${retain_gc}"
                 RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error)
@@ -1880,7 +1957,7 @@ if(NOT check_status STREQUAL "0" OR NOT check_output MATCHES "\"format\":\"farka
 endif()
 # Emit-failure fallback: an unwritable --lrup path fails the cert emit,
 # falls back to discard+re-solve, and the final emission errors (exit 2).
-execute_process(COMMAND "${SOLVER}" --specialists --lrup "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_retain_nodir/proof.lrup" --stats-json "${retain_php}"
+execute_process(COMMAND "${SOLVER}" --specialists --lrup "${cli_work}/solver_cli_retain_nodir/proof.lrup" --stats-json "${retain_php}"
                 RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error)
 if(NOT status STREQUAL "2"
    OR NOT error MATCHES "farkas-lane cert emit failed"
@@ -1889,7 +1966,7 @@ if(NOT status STREQUAL "2"
 endif()
 # Kill switch: no cert retain -> discard + recorded re-solve as before.
 set(ENV{SYNSAT_NO_FARKAS_CERT_RETAIN} "1")
-set(retain_killed_proof "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_retain_killed.lrup")
+set(retain_killed_proof "${cli_work}/solver_cli_retain_killed.lrup")
 file(REMOVE "${retain_killed_proof}")
 execute_process(COMMAND "${SOLVER}" --specialists --lrup "${retain_killed_proof}" --stats-json "${retain_php}"
                 RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error)
@@ -1900,6 +1977,8 @@ if(NOT status STREQUAL "20" OR NOT error MATCHES "\"proof_recorded\":true"
   message(FATAL_ERROR "step1 SYNSAT_NO_FARKAS_CERT_RETAIN=1 must restore discard\n${output}${error}")
 endif()
 set(ENV{SYNSAT_NO_FARKAS_CERT_RETAIN} "")
+endif()
+if(cli_section STREQUAL "" OR cli_section STREQUAL "gf2")
 # GF(2) builder retain (D2): prim text+binary and super text retain are
 # exercised in race mode on the frozen30 lightsout/or_randxor instances
 # (there the CDCL lanes need >>60s while the builders take <0.3s, so the
@@ -1914,13 +1993,13 @@ find_program(retain_python NAMES python3 python)
 if(retain_python)
   get_filename_component(retain_test_dir "${CMAKE_CURRENT_LIST_FILE}" DIRECTORY)
   get_filename_component(retain_src_root "${retain_test_dir}" DIRECTORY)
-  set(retain_lightsout "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_retain_lightsout.cnf")
-  set(retain_randxor "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_retain_randxor.cnf")
+  set(retain_lightsout "${cli_work}/solver_cli_retain_lightsout.cnf")
+  set(retain_randxor "${cli_work}/solver_cli_retain_randxor.cnf")
   # Decompress via a script file (not -c): on Windows the resolved
   # python is often a .bat shim, which CreateProcess cannot launch
   # directly -- cmd /c dispatches it (verified), and a script file
   # avoids all -c quoting through the shim.
-  file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_extract_xz.py"
+  file(WRITE "${cli_work}/solver_cli_extract_xz.py"
     "import lzma,sys\nopen(sys.argv[2],'wb').write(lzma.decompress(open(sys.argv[1],'rb').read()))\n")
   if(WIN32)
     set(retain_python_cmd cmd /c "${retain_python}")
@@ -1933,14 +2012,14 @@ if(retain_python)
     string(REPLACE "|" ";" retain_pair_list "${retain_pair}")
     list(GET retain_pair_list 0 retain_xz_in)
     list(GET retain_pair_list 1 retain_cnf_out)
-    execute_process(COMMAND ${retain_python_cmd} "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_extract_xz.py" "${retain_xz_in}" "${retain_cnf_out}"
+    execute_process(COMMAND ${retain_python_cmd} "${cli_work}/solver_cli_extract_xz.py" "${retain_xz_in}" "${retain_cnf_out}"
                     RESULT_VARIABLE retain_status ERROR_VARIABLE retain_error)
     if(NOT retain_status STREQUAL "0" OR NOT EXISTS "${retain_cnf_out}")
       message(FATAL_ERROR "step1 frozen GF2 extraction failed: ${retain_error}")
     endif()
   endforeach()
   # Prim text retain (lightsout).
-  set(retain_prim_proof "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_retain_prim.lrup")
+  set(retain_prim_proof "${cli_work}/solver_cli_retain_prim.lrup")
   file(REMOVE "${retain_prim_proof}")
   execute_process(COMMAND "${SOLVER}" --competitive --lrup "${retain_prim_proof}" --stats-json "${retain_lightsout}"
                   RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error)
@@ -1959,7 +2038,7 @@ if(retain_python)
     message(FATAL_ERROR "step1 GF2 prim text proof rejected by --check-proof\n${check_output}${check_error}")
   endif()
   # Prim binary retain (lightsout).
-  set(retain_prim_bin "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_retain_prim.lrupbin")
+  set(retain_prim_bin "${cli_work}/solver_cli_retain_prim.lrupbin")
   file(REMOVE "${retain_prim_bin}")
   execute_process(COMMAND "${SOLVER}" --competitive --lrup-binary "${retain_prim_bin}" --stats-json "${retain_lightsout}"
                   RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error)
@@ -1975,7 +2054,7 @@ if(retain_python)
     message(FATAL_ERROR "step1 GF2 prim binary proof rejected by --check-proof\n${check_output}${check_error}")
   endif()
   # Super text retain (or_randxor).
-  set(retain_super_proof "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_retain_super.lrup")
+  set(retain_super_proof "${cli_work}/solver_cli_retain_super.lrup")
   file(REMOVE "${retain_super_proof}")
   execute_process(COMMAND "${SOLVER}" --competitive --lrup "${retain_super_proof}" --stats-json "${retain_randxor}"
                   RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error)
@@ -1995,7 +2074,7 @@ if(retain_python)
   # Super with --lrup-binary: the builder abstains (binary cannot express
   # DEFINE+GAUSS) and the CDCL lanes cannot solve randxor in 5s, so the
   # verdict is UNKNOWN with no GF(2) emission.
-  set(retain_super_bin "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_retain_super.lrupbin")
+  set(retain_super_bin "${cli_work}/solver_cli_retain_super.lrupbin")
   file(REMOVE "${retain_super_bin}")
   execute_process(COMMAND "${SOLVER}" --competitive --lrup-binary "${retain_super_bin}" --time-limit 5 --stats-json "${retain_randxor}"
                   RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error)
@@ -2006,7 +2085,7 @@ if(retain_python)
   # GF(2) kill switch restores fencing: lightsout cannot solve in 5s
   # without the builder, and no GF(2) proof is emitted.
   set(ENV{SYNSAT_NO_GF2_PROOF_RETAIN} "1")
-  execute_process(COMMAND "${SOLVER}" --competitive --lrup "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_retain_gf2_killed.lrup" --time-limit 5 --stats-json "${retain_lightsout}"
+  execute_process(COMMAND "${SOLVER}" --competitive --lrup "${cli_work}/solver_cli_retain_gf2_killed.lrup" --time-limit 5 --stats-json "${retain_lightsout}"
                   RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error)
   if(NOT status STREQUAL "0" OR NOT output MATCHES "s UNKNOWN"
      OR error MATCHES "xor-gauss competitive proof emitted"
@@ -2019,7 +2098,7 @@ else()
 endif()
 # GF(2) under --proof (DRUP): specialist stays fenced, discard+re-solve
 # (tiny prim instance under --competitive; outcome semantics only).
-set(retain_gf2_drup "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_retain_gf2.drup")
+set(retain_gf2_drup "${cli_work}/solver_cli_retain_gf2.drup")
 file(REMOVE "${retain_gf2_drup}")
 execute_process(COMMAND "${SOLVER}" --competitive --proof "${retain_gf2_drup}" --stats-json "${verdict_xor_input}"
                 RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error)
@@ -2034,7 +2113,9 @@ execute_process(COMMAND "${SOLVER}" --check-proof "${verdict_xor_input}" "${reta
 if(NOT check_status STREQUAL "0")
   message(FATAL_ERROR "step1 GF2 --proof re-solved proof rejected\n${check_output}${check_error}")
 endif()
+endif()
 
+if(cli_section STREQUAL "" OR cli_section STREQUAL "dense")
 # R12 dense-cap parse-time diagnostic (F13): a header declaring more
 # than kMaxDenseVariable (1<<24) variables must emit an explicit
 # diagnostic naming the declared count and the cap at parse time
@@ -2048,11 +2129,11 @@ endif()
 # huge count is header-only), and SAT uses --no-model so no
 # 16M-variable model line is printed. The diagnostic fires once per
 # process even though stats-json re-reads the input for enc_*.
-set(dense_cap_over_unsat "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_densecap_over_unsat.cnf")
+set(dense_cap_over_unsat "${cli_work}/solver_cli_densecap_over_unsat.cnf")
 file(WRITE "${dense_cap_over_unsat}" "p cnf 16777217 2\n1 0\n-1 0\n")
-set(dense_cap_over_sat "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_densecap_over_sat.cnf")
+set(dense_cap_over_sat "${cli_work}/solver_cli_densecap_over_sat.cnf")
 file(WRITE "${dense_cap_over_sat}" "p cnf 16777217 1\n1 0\n")
-set(dense_cap_at_unsat "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_densecap_at_unsat.cnf")
+set(dense_cap_at_unsat "${cli_work}/solver_cli_densecap_at_unsat.cnf")
 file(WRITE "${dense_cap_at_unsat}" "p cnf 16777216 2\n1 0\n-1 0\n")
 execute_process(COMMAND "${SOLVER}" --stats-json "${dense_cap_over_unsat}"
                 RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error)
@@ -2102,7 +2183,7 @@ endif()
 # the default build.
 get_filename_component(_solver_cli_src_dir "${CMAKE_CURRENT_LIST_FILE}" DIRECTORY)
 set(r6_xz_fixture "${_solver_cli_src_dir}/data/xz_tiny.cnf.xz")
-set(r6_plain_twin "${CMAKE_CURRENT_BINARY_DIR}/solver_cli_r6_twin.cnf")
+set(r6_plain_twin "${cli_work}/solver_cli_r6_twin.cnf")
 file(WRITE "${r6_plain_twin}" "p cnf 3 3\n1 2 0\n-1 3 0\n2 -3 0\n")
 execute_process(COMMAND "${SOLVER}" --no-model "${r6_plain_twin}"
                 RESULT_VARIABLE r6_plain_status OUTPUT_VARIABLE r6_plain_output ERROR_VARIABLE r6_plain_error)
@@ -2120,4 +2201,11 @@ else()
      OR output MATCHES "s SATISFIABLE")
     message(FATAL_ERROR "R6 default build must reject .xz with remedy exit 2 (${status})\n${output}${error}")
   endif()
+endif()
+endif()
+
+if(cli_section STREQUAL "")
+  message(STATUS "solver_cli: PASS (all sections)")
+else()
+  message(STATUS "solver_cli[${cli_section}]: PASS (single-section run; unset SUBTEST runs all sections)")
 endif()

@@ -672,12 +672,119 @@ include(CTest)
 
 if(BUILD_TESTING)
 if(SYNSAT_BUILD_CLI)
-add_test(NAME test_solver_cli
+# Solver CLI script (tiny CNF probes against synsat + lrup_check).
+#
+# Split into per-section subtests so an ASan Debug timeout is attributable
+# to one workload instead of the whole 2100-line script. Same assertions
+# as the former single test_solver_cli, partitioned only (SUBTEST selection
+# in tests/solver_cli.cmake; unset runs all sections in order):
+#   _basic     usage errors, competitive proof, A2 trust_tier / proof
+#              timing / enc_* summary, R4a --require-proof alias
+#   _fence     R1 fence-don't-refuse transform/proof combinations
+#   _verdict   typed-verdict provenance matrix + golden formula ids
+#   _lanes     elimsub + kissat lane / proof-lane / seed-lane gates
+#              (incl. the beside-solver guarded real-kissat smoke)
+#   _conflicts DIMACS '%' trailer + --conflicts cap / seed determinism
+#   _phases    --initial-phases seeding + fenced-mode refusals
+#   _kwrapper  kissat-wrapper gate + GF(2) slice proof-by-default
+#   _diagnose  --diagnose scout report
+#   _retain    Step-1 Farkas cert retain (v1/staged/weighted) + dispatch
+#   _gf2       GF(2) builder retain races on the frozen30 instances
+#              (incl. the two deliberate --time-limit 5 UNKNOWN runs)
+#              and GF(2) under --proof
+#   _dense     R12 dense-cap diagnostic + R6 .xz input
+# Each subtest uses its own work directory (solver_cli_<name> under the
+# binary dir), so the split entries are parallel-safe. TIMEOUTs are sized
+# from local VS2026 Release per-subtest timings (basic 0.80 s, fence
+# 0.56 s, verdict 0.39 s, lanes 0.64 s, conflicts 0.24 s, phases 0.30 s,
+# kwrapper 0.46 s, diagnose 0.12 s, retain 0.47 s, dense 0.52 s, gf2
+# 12.09 s serial): the small subtests are dominated by per-launch
+# solver/lrup_check process startup (182 execute_process sites across
+# the script, more with loop iterations), which is what ASan Debug
+# makes expensive, while _gf2 is dominated by the two fixed
+# --time-limit 5 runs (10 s of wall time that does not scale with ASan)
+# plus the frozen prim/super races. The whole script took ~120 s
+# borderline under GitHub ASan+UBSan Debug (vs ~21 s local Release for
+# the monolith), so each cap is set above even that former whole-script
+# time -- 180 s generally, 300 s for _gf2 -- giving every subtest
+# comfortably more than its expected ASan section time.
+add_test(NAME test_solver_cli_basic
   COMMAND ${CMAKE_COMMAND} -DSOLVER=$<TARGET_FILE:synsat>
           -DLRUP_CHECK=$<TARGET_FILE:lrup_check>
           -DSYNSAT_WITH_XZ=${SYNSAT_WITH_XZ}
+          -DSUBTEST=basic
           -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/solver_cli.cmake)
-set_tests_properties(test_solver_cli PROPERTIES TIMEOUT 120 LABELS synsat)
+set_tests_properties(test_solver_cli_basic PROPERTIES TIMEOUT 180 LABELS synsat)
+add_test(NAME test_solver_cli_fence
+  COMMAND ${CMAKE_COMMAND} -DSOLVER=$<TARGET_FILE:synsat>
+          -DLRUP_CHECK=$<TARGET_FILE:lrup_check>
+          -DSYNSAT_WITH_XZ=${SYNSAT_WITH_XZ}
+          -DSUBTEST=fence
+          -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/solver_cli.cmake)
+set_tests_properties(test_solver_cli_fence PROPERTIES TIMEOUT 180 LABELS synsat)
+add_test(NAME test_solver_cli_verdict
+  COMMAND ${CMAKE_COMMAND} -DSOLVER=$<TARGET_FILE:synsat>
+          -DLRUP_CHECK=$<TARGET_FILE:lrup_check>
+          -DSYNSAT_WITH_XZ=${SYNSAT_WITH_XZ}
+          -DSUBTEST=verdict
+          -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/solver_cli.cmake)
+set_tests_properties(test_solver_cli_verdict PROPERTIES TIMEOUT 180 LABELS synsat)
+add_test(NAME test_solver_cli_lanes
+  COMMAND ${CMAKE_COMMAND} -DSOLVER=$<TARGET_FILE:synsat>
+          -DLRUP_CHECK=$<TARGET_FILE:lrup_check>
+          -DSYNSAT_WITH_XZ=${SYNSAT_WITH_XZ}
+          -DSUBTEST=lanes
+          -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/solver_cli.cmake)
+set_tests_properties(test_solver_cli_lanes PROPERTIES TIMEOUT 180 LABELS synsat)
+add_test(NAME test_solver_cli_conflicts
+  COMMAND ${CMAKE_COMMAND} -DSOLVER=$<TARGET_FILE:synsat>
+          -DLRUP_CHECK=$<TARGET_FILE:lrup_check>
+          -DSYNSAT_WITH_XZ=${SYNSAT_WITH_XZ}
+          -DSUBTEST=conflicts
+          -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/solver_cli.cmake)
+set_tests_properties(test_solver_cli_conflicts PROPERTIES TIMEOUT 180 LABELS synsat)
+add_test(NAME test_solver_cli_phases
+  COMMAND ${CMAKE_COMMAND} -DSOLVER=$<TARGET_FILE:synsat>
+          -DLRUP_CHECK=$<TARGET_FILE:lrup_check>
+          -DSYNSAT_WITH_XZ=${SYNSAT_WITH_XZ}
+          -DSUBTEST=phases
+          -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/solver_cli.cmake)
+set_tests_properties(test_solver_cli_phases PROPERTIES TIMEOUT 180 LABELS synsat)
+add_test(NAME test_solver_cli_kwrapper
+  COMMAND ${CMAKE_COMMAND} -DSOLVER=$<TARGET_FILE:synsat>
+          -DLRUP_CHECK=$<TARGET_FILE:lrup_check>
+          -DSYNSAT_WITH_XZ=${SYNSAT_WITH_XZ}
+          -DSUBTEST=kwrapper
+          -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/solver_cli.cmake)
+set_tests_properties(test_solver_cli_kwrapper PROPERTIES TIMEOUT 180 LABELS synsat)
+add_test(NAME test_solver_cli_diagnose
+  COMMAND ${CMAKE_COMMAND} -DSOLVER=$<TARGET_FILE:synsat>
+          -DLRUP_CHECK=$<TARGET_FILE:lrup_check>
+          -DSYNSAT_WITH_XZ=${SYNSAT_WITH_XZ}
+          -DSUBTEST=diagnose
+          -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/solver_cli.cmake)
+set_tests_properties(test_solver_cli_diagnose PROPERTIES TIMEOUT 180 LABELS synsat)
+add_test(NAME test_solver_cli_retain
+  COMMAND ${CMAKE_COMMAND} -DSOLVER=$<TARGET_FILE:synsat>
+          -DLRUP_CHECK=$<TARGET_FILE:lrup_check>
+          -DSYNSAT_WITH_XZ=${SYNSAT_WITH_XZ}
+          -DSUBTEST=retain
+          -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/solver_cli.cmake)
+set_tests_properties(test_solver_cli_retain PROPERTIES TIMEOUT 180 LABELS synsat)
+add_test(NAME test_solver_cli_gf2
+  COMMAND ${CMAKE_COMMAND} -DSOLVER=$<TARGET_FILE:synsat>
+          -DLRUP_CHECK=$<TARGET_FILE:lrup_check>
+          -DSYNSAT_WITH_XZ=${SYNSAT_WITH_XZ}
+          -DSUBTEST=gf2
+          -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/solver_cli.cmake)
+set_tests_properties(test_solver_cli_gf2 PROPERTIES TIMEOUT 300 LABELS synsat)
+add_test(NAME test_solver_cli_dense
+  COMMAND ${CMAKE_COMMAND} -DSOLVER=$<TARGET_FILE:synsat>
+          -DLRUP_CHECK=$<TARGET_FILE:lrup_check>
+          -DSYNSAT_WITH_XZ=${SYNSAT_WITH_XZ}
+          -DSUBTEST=dense
+          -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/solver_cli.cmake)
+set_tests_properties(test_solver_cli_dense PROPERTIES TIMEOUT 180 LABELS synsat)
 add_test(NAME test_synthesis_cli
   COMMAND ${CMAKE_COMMAND} -DSYNTH=$<TARGET_FILE:synsat_synth>
           -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/synthesis_cli.cmake)
