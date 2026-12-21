@@ -112,7 +112,8 @@ Every installed header is self-contained (verified by the per-header TUs in
 
 ## Trust tiers (library callers)
 
-Ported from the README trust matrix, as it applies to library use:
+As it applies to library use (CLI wording:
+[`docs/man/synsat.1`](man/synsat.1)):
 
 - A **plain `synsat::Solver` UNSAT with no proof enabled is UNVERIFIED**:
   no checkable certificate against the original clauses was recorded.
@@ -135,8 +136,9 @@ Ported from the README trust matrix, as it applies to library use:
   if you need a verified witness (the CLI does this on some paths only).
 - Modes that disable or fence off proof recording (competitive/transform
   lanes without a proof request, symmetry breaking, feature/binary
-  transforms) produce UNVERIFIED UNSAT by design; see the README matrix
-  for the CLI wording. Bound-conditional claims (archived bounds,
+  transforms) produce UNVERIFIED UNSAT by design; see
+  [`docs/man/synsat.1`](man/synsat.1) for the CLI wording.
+  Bound-conditional claims (archived bounds,
   caller-supplied `--start`) rest on an assumed lower bound, not a proof.
 
 ## Thread safety

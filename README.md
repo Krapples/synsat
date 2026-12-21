@@ -77,7 +77,9 @@ for a proof file: it keeps inprocessing enabled, while `--proof FILE`
 To require a proof-backed UNSAT verdict without writing a proof file,
 add `--require-proof`: `synsat --require-proof examples/tiny_unsat.cnf`
 exits 20 only when the UNSAT verdict is proof-backed, and otherwise
-reports UNKNOWN with exit 0.
+reports UNKNOWN with exit 0. The guarantee is UNSAT-only: SAT is
+unchanged, so SAT with `--no-model` or a truncated model stays exit 10
+unverified (`model_emitted:false` in stats-json).
 
 Trust tiers, in short:
 
@@ -88,7 +90,10 @@ Trust tiers, in short:
   emitted model, not by a certificate.
 - **Conditional:** the claim rests on a lower bound supplied or trusted
   by the caller, as in some `synsat_synth` searches. The synthesis JSON
-  names the tier for each result.
+  names the tier for each result: `bound-conditional` for trusted
+  archived bounds (`--trust-archived-bounds`, not proof-checked), or
+  `search-conditional` for a plain minimum search (solver UNSAT budgets
+  without certificates, and the caller-supplied `--start` bound).
 
 Mode-by-mode trust rules are documented in the man page and in
 [`docs/LIBRARY_API.md`](docs/LIBRARY_API.md).

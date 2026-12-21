@@ -362,8 +362,10 @@ AigBudgetResult solve_aig_minimum_budget(
 // no-reapplication). Single definition shared by the search and the CLI.
 bool symmetry_options_proved_compatible(const AigOptions& options);
 
-// Synthesis trust tiers (analogue of the solver's trust_tier; see README
-// "Trust matrix"). The tier names what the reported claim rests on:
+// Synthesis trust tiers (analogue of the solver's trust_tier; see
+// docs/man/synsat.1, docs/man/synsat_synth.1, and the "Trust tiers
+// (library callers)" section of docs/LIBRARY_API.md). The tier names
+// what the reported claim rests on:
 //   ProofBacked       - recorded certificates back the claim: proof mode
 //                       (produce_proof: DRUP/LRUP budget refutations, checked
 //                       when --check-proofs is on), a checked mathematical
