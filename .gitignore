@@ -1,0 +1,55 @@
+# Build directories
+/build*/
+/cbuild/
+/out/
+Testing/
+
+# CMake / Ninja byproducts
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+CTestTestfile.cmake
+build.ninja
+rules.ninja
+.ninja_deps
+.ninja_log
+compile_commands.json
+
+# Compiled artifacts
+*.exe
+*.obj
+*.lib
+*.pdb
+*.dll
+*.o
+*.a
+
+# Generated proofs
+# Note: tracked fixtures under tests/data/ (e.g. tests/data/lrat_isa/*.lratb)
+# are unaffected by these patterns; new fixtures there can be force-added
+# with `git add -f <path>`.
+*.lratb
+*.cube-lrupb
+*.lrup
+
+# Python
+__pycache__/
+*.py[cod]
+
+# Local research / run outputs
+/research/
+gpu/ablation_runs/
+
+# Local squad evidence, benchmarks, and scratch outputs (regenerable)
+/*-out/
+/*-out*.log
+/synthesis_bundle/
+
+# IDE / OS
+.vs/
+.vscode/
+.idea/
+*.user
+*.tmp
+*~
+.DS_Store

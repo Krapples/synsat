@@ -1,0 +1,4 @@
+* text=auto eol=lf
+certificates/lrat_isa/lrat_isa_export.ll binary
+# Release archives (git archive / GitHub source tarballs): exclude CI config.
+.github/ export-ignore

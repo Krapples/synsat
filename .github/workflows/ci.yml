@@ -1,0 +1,303 @@
+# CI -- windows-latest: configure (Ninja + MSVC), build, ctest.
+#       ubuntu-24.04:   configure (Ninja + g++, SYNSAT_WERROR=ON), build, ctest.
+#
+# STATUS: UNTESTED until first push. This workflow was authored in a local
+# environment without access to a GitHub-hosted runner, so every
+# runner-specific assumption below (preinstalled tools, action availability,
+# VS installation layout, ubuntu package versions) is unverified until the
+# first push to GitHub runs it. Treat the first CI failure as workflow
+# debugging, not necessarily a product-code failure. The Linux job's
+# configure/build/ctest commands were additionally replicated locally in a
+# WSL Debian clone (older g++/cmake than ubuntu-24.04 ships); see the
+# accompanying change report for what that did and did not cover.
+#
+# Toolchain notes (runner assumptions to confirm on first run):
+#   * Runs on windows-latest, i.e. the newest VS2026-or-available MSVC the
+#     hosted image ships (VS2026 if the image provides it, else VS2022).
+#     ilammy/msvc-dev-cmd scans the installed Visual Studio instances and
+#     puts the newest cl/link environment on PATH, which is what CMake's
+#     Ninja generator needs. (microsoft/setup-msbuild is the alternative;
+#     it locates MSBuild/.NET paths but does not set up a cl environment
+#     for Ninja, so msvc-dev-cmd was preferred here.)
+#   * cmake is preinstalled on windows-latest runners. ninja usually is
+#     NOT guaranteed on PATH (Visual Studio bundles one under
+#     CommonExtensions/Microsoft/CMake/Ninja), so the "Ensure Ninja" step
+#     below tries, in order: PATH, the VS-bundled copy, then
+#     `choco install ninja` (chocolatey is preinstalled on the image).
+#   * actions/setup-python provides the Python3 interpreter that CMake
+#     finds via find_package(Python3) for tests/differential_audit.py
+#     (stdlib only, no pip installs needed). It must run BEFORE configure.
+
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: Build and test (windows-latest, Ninja/MSVC)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up Python (for differential audit)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up MSVC environment
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Ensure Ninja is on PATH
+        shell: pwsh
+        run: |
+          if (Get-Command ninja -ErrorAction SilentlyContinue) {
+            ninja --version
+            exit 0
+          }
+          $vsNinja = Get-ChildItem "${env:ProgramFiles}\Microsoft Visual Studio\*\*\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe" -ErrorAction SilentlyContinue |
+            Select-Object -First 1
+          if ($vsNinja) {
+            $env:PATH = "$($vsNinja.DirectoryName);$env:PATH"
+            Add-Content -Path $env:GITHUB_PATH -Value $vsNinja.DirectoryName
+            ninja --version
+            exit 0
+          }
+          choco install ninja -y --no-progress
+          if (Get-Command ninja -ErrorAction SilentlyContinue) {
+            ninja --version
+            exit 0
+          }
+          throw "ninja not found on PATH, in the VS bundle, or via choco"
+
+      - name: Configure (CMake, Ninja, Release)
+        shell: pwsh
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        shell: pwsh
+        run: cmake --build build --parallel
+
+      - name: Python smoke (byte-compile harness and audit)
+        shell: pwsh
+        run: python -m py_compile tools/satcomp_bench.py tests/differential_audit.py
+
+      - name: Test (ctest)
+        shell: pwsh
+        timeout-minutes: 30
+        run: ctest --test-dir build --output-on-failure --parallel
+
+  build-and-test-linux:
+    name: Build and test (ubuntu-24.04, Ninja/g++, WERROR)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up Python (for differential audit)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # cmake/ninja/g++ are preinstalled on ubuntu-24.04 runners, but install
+      # them explicitly so the job does not depend on image contents. clang
+      # is installed for toolchain completeness / future opt-in targets; this
+      # job compiles with g++ (see Configure). python3 is the interpreter
+      # CMake's find_package(Python3) looks for on Linux (setup-python above
+      # also provides one); the differential-audit test is skipped silently
+      # if neither is found, so having one present matters.
+      - name: Install toolchain (cmake, ninja, g++, clang)
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build g++ clang git python3
+
+      # Release + warnings-as-errors for synsat_core (SYNSAT_WERROR adds
+      # -Werror -Wpedantic for GNU/Clang; see CMakeLists.txt). CPU-only build:
+      # SYNSAT_BUILD_LRAT_ISA defaults OFF and is spelled out so a future
+      # default change cannot silently turn this job into a clang-LLVM build.
+      # (GPU/CUDA targets were archived out of tree; see CMakeLists.txt.)
+      - name: Configure (CMake, Ninja, Release, WERROR, CPU-only)
+        env:
+          CC: gcc
+          CXX: g++
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DSYNSAT_WERROR=ON \
+            -DSYNSAT_BUILD_LRAT_ISA=OFF
+
+      - name: Build
+        run: cmake --build build --parallel
+
+      - name: Python smoke (byte-compile harness and audit)
+        run: python3 -m py_compile tools/satcomp_bench.py tests/differential_audit.py
+
+      - name: Test (ctest)
+        timeout-minutes: 30
+        run: ctest --test-dir build --output-on-failure --parallel
+
+  build-and-test-linux-ubsan:
+    name: Build and test (ubuntu-24.04, Ninja/g++, UBSan gating)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up Python (for differential audit)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install toolchain (cmake, ninja, g++)
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build g++ git python3
+
+      # UBSan-only gating job (verified locally in WSL: 21/21 clean, see
+      # asan/report.md in evidence). ASan combined gating is BLOCKED on an
+      # intermittent ASan-amplified segfault under investigation (TSan hunt
+      # queued); do not add -fsanitize=address here until that root cause
+      # is found. Debug build matches the verified local configuration.
+      - name: Configure (CMake, Ninja, Debug, UBSan, CPU-only)
+        env:
+          CC: gcc
+          CXX: g++
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_CXX_FLAGS='-fsanitize=undefined -fno-sanitize-recover=all' \
+            -DCMAKE_C_FLAGS='-fsanitize=undefined -fno-sanitize-recover=all' \
+            -DCMAKE_EXE_LINKER_FLAGS='-fsanitize=undefined' \
+            -DCMAKE_SHARED_LINKER_FLAGS='-fsanitize=undefined' \
+            -DSYNSAT_BUILD_LRAT_ISA=OFF
+
+      - name: Build
+        run: cmake --build build --parallel
+
+      - name: Test (ctest, UBSan halt-on-error)
+        timeout-minutes: 30
+        env:
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        run: ctest --test-dir build --output-on-failure --parallel
+
+  build-and-test-linux-asan:
+    name: Build and test (ubuntu-24.04, Ninja/g++, ASan+UBSan, non-gating)
+    # Non-gating until native-runner qualification: locally (WSL) ASan is
+    # blocked by an environmental PIE/ASLR x sanitizer-shadow interaction
+    # (hello-world reproduces; setarch/-no-pie clean; TSan zero races);
+    # see asan/tsan reports in evidence. On native ubuntu runners the
+    # standard ASLR is expected to behave, but that is UNPROVEN until the
+    # first push runs this job. continue-on-error keeps signal without
+    # blocking; remove it once a full green run is observed natively.
+    continue-on-error: true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up Python (for differential audit)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install toolchain (cmake, ninja, g++)
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build g++ git python3
+
+      - name: Configure (CMake, Ninja, Debug, ASan+UBSan, CPU-only)
+        env:
+          CC: gcc
+          CXX: g++
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_CXX_FLAGS='-fsanitize=address,undefined -fno-sanitize-recover=all' \
+            -DCMAKE_C_FLAGS='-fsanitize=address,undefined -fno-sanitize-recover=all' \
+            -DCMAKE_EXE_LINKER_FLAGS='-fsanitize=address,undefined' \
+            -DCMAKE_SHARED_LINKER_FLAGS='-fsanitize=address,undefined' \
+            -DSYNSAT_BUILD_LRAT_ISA=OFF
+
+      - name: Build
+        run: cmake --build build --parallel
+
+      - name: Test (ctest, sanitizers halt-on-error)
+        timeout-minutes: 30
+        env:
+          ASAN_OPTIONS: halt_on_error=1:detect_leaks=1
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        run: ctest --test-dir build --output-on-failure --parallel
+
+  install-smoke:
+    name: Install smoke (library-only install + consumer)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Install toolchain (cmake, ninja, g++)
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build g++ git
+
+      # Library-only build (SYNSAT_BUILD_CLI=OFF), install to a scratch
+      # prefix, then configure the standalone consumer in tests/consumer
+      # against that prefix ONLY (CMAKE_PREFIX_PATH) and run it. The
+      # consumer also compiles one self-containment TU per installed
+      # header. See docs/LIBRARY_API.md.
+      - name: Configure (library only, Release)
+        env:
+          CC: gcc
+          CXX: g++
+        run: |
+          cmake -S . -B build-lib -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DSYNSAT_BUILD_CLI=OFF \
+            -DSYNSAT_BUILD_LRAT_ISA=OFF
+
+      - name: Build libraries
+        run: cmake --build build-lib --parallel
+
+      - name: Install to scratch prefix
+        run: cmake --install build-lib --prefix "$RUNNER_TEMP/synsat-install"
+
+      - name: Configure consumer against prefix only
+        env:
+          CC: gcc
+          CXX: g++
+        run: |
+          cmake -S tests/consumer -B build-consumer -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/synsat-install"
+
+      - name: Build and run consumer
+        run: |
+          cmake --build build-consumer --parallel
+          ctest --test-dir build-consumer --output-on-failure

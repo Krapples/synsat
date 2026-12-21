@@ -1,0 +1,11 @@
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+find_dependency(Threads)
+if(@SYNSAT_WITH_XZ@)
+  find_dependency(LibLZMA 5.2)
+endif()
+
+include("${CMAKE_CURRENT_LIST_DIR}/synsatTargets.cmake")
+
+check_required_components(synsat)

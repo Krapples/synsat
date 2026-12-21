@@ -1,0 +1,606 @@
+.TH SYNSAT_SYNTH 1 "2026" "synsat 0.10.0" "User Commands"
+.SH NAME
+synsat_synth \- exact AIG circuit synthesis from a truth table
+.SH SYNOPSIS
+.B synsat_synth
+[\fIOPTIONS\fR]
+.br
+.B synsat_synth --help
+.SH DESCRIPTION
+The synsat_synth program searches for a small circuit implementing
+a specified Boolean function. In its main, single\-output mode it
+tries increasing gate budgets from a proved lower bound \-\-start up
+to \-\-max, and reports the first SAT budget as the minimum found
+from that starting bound. A truth\-table bit t is the target value
+at assignment row t; input i is bit i of t (input 0 is the least
+significant bit). Output is JSON, one object per line: per\-budget
+status lines during the search, then a final line. A SAT final
+line carries "steps", "out":[node, inverted] (or a constant
+result), and "gates", where gate i is [truth_table, fanin0,
+fanin1] over node numbers: inputs are nodes 0 to n\-1 and gate i
+drives node n+i. Run
+.B synsat_synth \-\-help
+for the full, authoritative usage. Its two synopsis lines are the
+forms below, assembled from the option registry
+(synthesis/synthesis_options.hpp); the options are then listed in
+registry order.
+.SH OPTIONS
+.PP
+.B Synopsis (main, single-output) and (multi-output):
+.B synsat_synth
+\-\-n N (\-\-tt HEX [\-\-care HEX] | \-\-table\-file PATH) \-\-start LB \-\-max
+K [\-\-no\-cegar] [\-\-initial\-rows N] [\-\-seed N] [\-\-cegar\-order
+random|first|diverse|information\-gain] [\-\-reuse\-cegar\-rows]
+[\-\-cegar\-refine single|batch|all|adaptive] [\-\-cegar\-batch N]
+[\-\-cardinality sequential|pairwise|hybrid|native]
+[\-\-pairwise\-threshold N] [\-\-factored\-mux]
+[\-\-prune\-output\-canalization] [\-\-first\-gate\-bounds]
+[\-\-cofactor\-reader\-caps] [\-\-residual\-frontier] [\-\-reader\-subsets
+N] [\-\-complexity\-bounds] [\-\-fanout\-elimination\-bound]
+[\-\-math\-certificate PATH | \-\-math\-certificate\-db DIR]
+[\-\-certified\-enum4] [\-\-trust\-archived\-bounds] [\-\-bound\-only]
+[\-\-constructive] [\-\-construct\-only] [\-\-recursive\-constructive]
+[\-\-constructive\-attempts N] [\-\-constructive\-extra\-gates 0..3]
+[\-\-witness\-cache PATH] [\-\-search\-profile standard|light|adaptive]
+[\-\-light\-conflicts N] [\-\-recursive\-gate\-elimination]
+[\-\-elimination\-max\-slack N] [\-\-single\-reader\-constraints]
+[\-\-essential\-input\-coverage] [\-\-signed\-paths]
+[\-\-truth\-table\-ops|\-\-no\-truth\-table\-ops] [\-\-prefix\-colex]
+[\-\-fence\-topology] [\-\-filter\-fences] [\-\-fence\-workers N]
+[\-\-portfolio N] [\-\-portfolio\-diversify\-restarts] [\-\-cubes N]
+[\-\-cube\-depth d] [\-\-no\-cube\-split] [\-\-cube\-split\-levels L]
+[\-\-cube\-split\-factor F] [\-\-cube\-split\-min\-seconds S]
+[\-\-cube\-core\-skip] [\-\-cube\-share [\-\-cube\-share\-size N]]
+[\-\-no\-cube\-hard\-defaults] [\-\-cube\-hard\-first] [\-\-cube\-lrup]
+[\-\-no\-blocking\-literals] [\-\-shrink] [\-\-symvar|\-\-no\-symvar]
+[\-\-symgroup|\-\-no\-symgroup] [\-\-symmetry\-limit N] [\-\-auto
+[\-\-auto\-conflicts N]] [\-\-conflict\-budget N] [\-\-time\-limit S]
+[\-\-monotone] [\-\-check\-proofs] [\-\-no\-clause\-minimization]
+[\-\-clause\-subsumption] [\-\-binary\-implication\-simplification]
+[\-\-all\-steps\-used|\-\-no\-all\-steps\-used]
+[\-\-colex\-fanins|\-\-no\-colex\-fanins] [\-\-operator\-order
+native|percy|none] [\-\-no\-basic\-noreapply]
+[\-\-no\-basic\-and\-absorption] [\-\-no\-basic\-or\-absorption]
+[\-\-full\-noreapply] [\-\-signed\-reconvergence\-noreapply]
+[\-\-cegar\-replay ROW,ROW,...] [\-\-trace\-cnf PREFIX]
+[\-\-preallocate\-simulation\-vars|\-\-dynamic\-simulation\-vars]
+[\-\-clause\-order original|short\-first|long\-first|lexicographic]
+[\-\-initial\-variable\-order creation|reverse|role]
+[\-\-initial\-polarity positive|negative] [\-\-reduce
+lbd|size|scope|tiered\-lbd|cadical|kissat] [\-\-inprocess]
+[\-\-reduce\-interval N] [\-\-reduce\-increment N] [\-\-restart
+geometric|luby|dynamic\-lbd] [\-\-proof\-prefix PATH | \-\-lrup\-prefix
+PATH | \-\-lrup\-binary\-prefix PATH] [\-\-aiger\-out FILE]
+[\-\-proof\-timing] [\-\-check\-joined\-drup] [\-\-synthesis\-branching]
+.br
+.B synsat_synth
+\-\-multi\-output \-\-n N \-\-target HEX[/CARE] [\-\-target HEX[/CARE] ...]
+\-\-max K [\-\-basis free\-complement|counted\-not]
+[\-\-component\-support\-bound true] [\-\-quadratic\-profile\-bound true]
+[\-\-conflict\-limit N]
+.PP
+Modes. The main (single\-output) search is the default form: it
+requires \-\-n, either \-\-tt (with optional \-\-care) or \-\-table\-file,
+\-\-start, and \-\-max. \-\-bound\-only instead prints only the
+mathematical lower bound and exits 0 without budgeted search, and
+waives \-\-start and \-\-max. \-\-construct\-only runs only the
+constructive witness search: it requires \-\-max but not \-\-start,
+prints WITNESS and exits 0 when a witness within \-\-max gates is
+found, or NO_WITNESS and exits 1 otherwise. The multi\-output form
+is selected by giving \-\-multi\-output as the very first argument;
+it then requires \-\-n (0..6), one or more \-\-target values, and
+\-\-max, and prints a single JSON line whose "final" field is SAT,
+UNSAT_WITHIN_RANGE, or UNKNOWN. A completed multi\-output run exits
+0 in all three cases; the verdict is in the JSON, not the exit
+status. Proof checking is not a separate mode: \-\-check\-proofs
+(also implied by \-\-cube\-lrup, \-\-math\-certificate,
+\-\-math\-certificate\-db, \-\-check\-joined\-drup, and by \-\-auto when
+proof production is on) enables proof production and checks every
+UNSAT budget certificate with the independent checker before that
+budget is reported as UNSAT; a certificate that fails the check is
+an error (exit 2).
+.PP
+Exit status for synsat_synth is as follows. 0: \-\-help/\-h printed;
+a \-\-bound\-only run completed; a \-\-construct\-only run found a
+witness; a main search finished SAT or UNSAT_WITHIN_RANGE; or a
+multi\-output run completed (any of its three JSON statuses). 1: a
+\-\-construct\-only run found no witness, or a main search finished
+UNKNOWN, including a stop predicted from \-\-time\-limit and an
+exhausted conflict budget in \-\-auto mode. 2: a usage, validation,
+or input/output error, including an unknown option, a missing or
+invalid value, conflicting options, an unreadable \-\-table\-file,
+and any option error in multi\-output mode, where \-\-help is not
+accepted.
+.PP
+Main\-mode options follow in registry order, then the
+multi\-output\-only options. Defaults are those in effect when the
+flag is absent.
+.TP
+.B \-\-multi\-output
+Select the multi\-output sub\-parser (argv[1] only); see the
+multi\-output synopsis line in \-\-help. It must be the first
+argument (argv[1]). In this mode every following token is consumed
+as the value of the preceding option.
+.TP
+.B \-\-help
+Print usage to stderr and exit 0 (also spelled \-h). Accepted only
+by the main parser; after \-\-multi\-output it is not a recognized
+flag and is rejected (exit 2).
+.TP
+.BI \-\-n " N"
+Number of inputs (main: 0..6, or 0..16 with \-\-table\-file;
+multi\-output: 0..6). Default: required. Accepted by both the main
+and multi\-output parsers.
+.TP
+.BI \-\-tt " HEX"
+Truth table as HEX bits (bit t is the target value at assignment
+row t; input i is bit i of t). Default: required (or
+\-\-table\-file). Bits outside the 2^n rows are rejected.
+.TP
+.BI \-\-care " HEX"
+Care mask as HEX bits for \-\-tt rows (default: all rows (full
+mask)). Bits outside the 2^n rows are rejected.
+.TP
+.BI \-\-table\-file " PATH"
+Read one ROW VALUE line per cared row (ROW decimal or hex, VALUE
+0/1; unlisted rows are don't\-care); replaces \-\-tt and \-\-care
+(default: none). Combining it with \-\-care, or with a nonzero \-\-tt,
+is an error. Each ROW must be in range and VALUE must be 0 or 1;
+conflicting values for a row are rejected.
+.TP
+.BI \-\-start " LB"
+Proved lower\-bound starting gate budget (minimum\-only search).
+Default: required (unless \-\-bound\-only/\-\-construct\-only). For
+nontrivial functions, it must be a proved lower bound. The search
+tries increasing budgets from \-\-start and stops at the first SAT
+budget, so it reports a minimum only relative to that proved
+starting bound.
+.TP
+.BI \-\-max " K"
+Maximum gate budget. Default: required (unless \-\-bound\-only in
+main mode). In \-\-construct\-only mode \-\-max is still required;
+\-\-bound\-only waives both \-\-max and \-\-start. Accepted by both the
+main and multi\-output parsers.
+.TP
+.BI \-\-initial\-rows " N"
+Initial CEGAR rows (default: 4).
+.TP
+.BI \-\-seed " N"
+CEGAR row seed (default: 0).
+.TP
+.BI \-\-cegar\-order " random|first|diverse|information\-gain"
+CEGAR row order policy (default: random).
+.TP
+.B \-\-reuse\-cegar\-rows
+Reuse CEGAR rows across budgets (default: off).
+.TP
+.BI \-\-cegar\-refine " single|batch|all|adaptive"
+CEGAR refinement policy (default: all).
+.TP
+.BI \-\-cegar\-batch " N"
+CEGAR batch size (default: 4).
+.TP
+.BI \-\-cegar\-replay " ROW,ROW,..."
+Explicit CEGAR replay rows, inserted in the listed order before
+heuristic selection (default: none).
+.TP
+.BI \-\-trace\-cnf " PREFIX"
+Trace CEGAR CNFs under this output prefix (default: none). It does
+not combine with \-\-auto.
+.TP
+.B \-\-preallocate\-simulation\-vars
+Preallocate all cared\-row simulation variables before the first
+SAT call (default: on).
+.TP
+.B \-\-dynamic\-simulation\-vars
+Do not preallocate simulation variables; allocate them dynamically
+instead. Preallocation is on by default.
+.TP
+.BI \-\-clause\-order " original|short\-first|long\-first|lexicographic"
+Clause insertion order within a formula\-construction batch
+(default: original).
+.TP
+.BI \-\-cardinality " sequential|pairwise|hybrid|native"
+Exactly\-one cardinality encoding (default: sequential).
+.TP
+.BI \-\-pairwise\-threshold " N"
+Input count at or above which the pairwise cardinality encoding is
+used (default: 8).
+.TP
+.B \-\-no\-cegar
+Disable CEGAR row refinement (default: cegar on).
+.TP
+.B \-\-truth\-table\-ops
+Encode operators by truth\-table positions (truth\-table operators)
+(default: auto).
+.TP
+.B \-\-no\-truth\-table\-ops
+Disable truth\-table operators (default: auto).
+.TP
+.B \-\-factored\-mux
+Factor selector\-controlled fanin muxes from shared gate\-operator
+semantics (default: off).
+.TP
+.B \-\-prune\-output\-canalization
+Prune by target\-derived restrictions on the final gate and
+primary\-input fanout (default: off).
+.TP
+.B \-\-first\-gate\-bounds
+Apply first\-gate bounds (default: off).
+.TP
+.B \-\-cofactor\-reader\-caps
+Apply cofactor reader caps (default: off).
+.TP
+.B \-\-residual\-frontier
+Use the residual\-frontier inequality in cofactor reader caps
+(default: off).
+.TP
+.B \-\-complexity\-bounds
+Enable complexity bounds (exhaustive small\-function lookup and
+recursive bounds) (default: off).
+.TP
+.B \-\-fanout\-elimination\-bound
+Generalize elimination to every cared opposite\-output pair; also
+strengthens reader caps (default: off).
+.TP
+.B \-\-trust\-archived\-bounds
+Trust archived bounds without proof checking; also enables
+\-\-complexity\-bounds (default: off). A warning is printed to stderr
+noting that archived four\-input bounds are conditional on
+historical solver verdicts, not checked proofs.
+.TP
+.B \-\-constructive
+Run the constructive witness pre\-search; also enables
+\-\-complexity\-bounds (default: off).
+.TP
+.B \-\-construct\-only
+Run only the constructive search; also enables \-\-constructive and
+\-\-complexity\-bounds (default: off). Requires \-\-max but not
+\-\-start. It cannot be combined with \-\-fence\-topology, a proof
+prefix, or mathematical\-certificate search output. It prints a
+WITNESS result and exits 0, or a NO_WITNESS result and exits 1.
+.TP
+.B \-\-recursive\-constructive
+Enable recursive constructive search; also enables \-\-constructive
+and \-\-complexity\-bounds (default: off).
+.TP
+.BI \-\-constructive\-attempts " N"
+Constructive pre\-search attempt cap (must be positive) (default:
+50000).
+.TP
+.BI \-\-constructive\-extra\-gates " 0..3"
+Extra gates allowed for the constructive search (0..3) (default:
+2).
+.TP
+.BI \-\-witness\-cache " PATH"
+Witness cache path; also enables \-\-complexity\-bounds (default:
+none). On a SAT result, the witness is appended to the cache.
+.TP
+.BI \-\-search\-profile " standard|light|adaptive"
+Search profile (default: standard).
+.TP
+.BI \-\-light\-conflicts " N"
+Conflict limit for the light search profile (must be positive)
+(default: 10000).
+.TP
+.B \-\-bound\-only
+Print only the mathematical lower bound and exit without budgeted
+search (default: off). With \-\-math\-certificate or
+\-\-math\-certificate\-db, the certified bound is reported.
+.TP
+.B \-\-recursive\-gate\-elimination
+Enable recursive gate elimination; also enables
+\-\-complexity\-bounds (default: off).
+.TP
+.BI \-\-elimination\-max\-slack " N"
+Maximum elimination slack (must be nonnegative) (default: 2).
+.TP
+.B \-\-single\-reader\-constraints
+Enable single\-reader constraints (default: off).
+.TP
+.BI \-\-reader\-subsets " N"
+Maximum reader subset size (default: 1).
+.TP
+.B \-\-essential\-input\-coverage
+Require essential\-input coverage (default: off).
+.TP
+.B \-\-signed\-paths
+Enable signed\-path constraints (default: off).
+.TP
+.B \-\-prefix\-colex
+Encode colex order through the sequential fanin selector prefixes
+(default: off).
+.TP
+.B \-\-all\-steps\-used
+Require all steps to be used (minimum\-search constraint) (default:
+on).
+.TP
+.B \-\-no\-all\-steps\-used
+Do not require all steps to be used (default: on).
+.TP
+.B \-\-symvar
+Enable symmetric\-input ordering (Percy symvar) (default: auto).
+.TP
+.B \-\-no\-symvar
+Disable symmetric\-input ordering (default: auto).
+.TP
+.B \-\-auto
+Interleave several solver configurations per budget, Levin\-style
+(auto mode) (default: off). With proof production, \-\-auto implies
+\-\-check\-proofs. It does not combine with \-\-fence\-topology or
+\-\-trace\-cnf.
+.TP
+.BI \-\-conflict\-budget " N"
+Per\-budget cumulative conflict budget across incremental SAT calls
+(0 = none) (default: 0 (none)).
+.TP
+.BI \-\-auto\-conflicts " N"
+Per\-slice conflict budget in \-\-auto mode (default: 20000).
+.TP
+.BI \-\-time\-limit " S"
+Overall time limit in seconds (nonnegative; 0 = none); \-\-auto
+extrapolation stops past it (default: 0 (none)). When the
+predicted next budget would end past the limit, the run reports
+UNKNOWN with reason predicted_time_limit and exits 1.
+.TP
+.B \-\-symgroup
+Enable signed\-symmetry ordering (default: auto).
+.TP
+.B \-\-no\-symgroup
+Disable signed\-symmetry ordering (default: auto).
+.TP
+.BI \-\-symmetry\-limit " N"
+Maximum symmetries considered in symmetry ordering (smallest
+support first) (default: 64).
+.TP
+.B \-\-colex\-fanins
+Enforce colex fanin order (default: on).
+.TP
+.B \-\-no\-colex\-fanins
+Disable colex fanin order (also clears \-\-prefix\-colex) (default:
+on).
+.TP
+.BI \-\-operator\-order " native|percy|none"
+Operator order policy (default: native).
+.TP
+.B \-\-no\-operator\-order
+Disable operator\-order constraints; \-\-operator\-order none has the
+same effect.
+.TP
+.B \-\-no\-basic\-noreapply
+Disable basic no\-reapplication constraints (default: on).
+.TP
+.B \-\-no\-basic\-and\-absorption
+Disable basic AND\-absorption constraints (default: on).
+.TP
+.B \-\-no\-basic\-or\-absorption
+Disable basic OR\-absorption constraints (default: on).
+.TP
+.B \-\-blocking\-literals
+Enable blocking literals (the default; kept for old scripts).
+.TP
+.B \-\-no\-blocking\-literals
+Disable blocking literals (default: on).
+.TP
+.B \-\-shrink
+Enable learned\-clause shrinking (default: off).
+.TP
+.B \-\-no\-shrink
+Disable learned\-clause shrinking (default: off).
+.TP
+.B \-\-synthesis\-branching
+Enable synthesis branching (default: off).
+.TP
+.B \-\-clause\-subsumption
+Enable clause subsumption (default: off).
+.TP
+.B \-\-binary\-implication\-simplification
+Enable binary implication simplification (default: off).
+.TP
+.B \-\-no\-clause\-minimization
+Disable clause minimization (default: on).
+.TP
+.B \-\-fence\-topology
+Enable the topology fence (default: off). A fence run refutes each
+fenced CNF separately and has no combined proof, so combining it
+with proof options is an error. It also does not combine with
+\-\-auto.
+.TP
+.B \-\-filter\-fences
+Skip fences violating higher\-level fanin\-slot capacity (default:
+off).
+.TP
+.BI \-\-fence\-workers " N"
+Topology fence worker pool size (default: 1).
+.TP
+.BI \-\-portfolio " N"
+Portfolio workers per budget (N >= 1) (default: 1).
+.TP
+.B \-\-portfolio\-diversify\-restarts
+Rotate CDCL restarts across portfolio workers (default: off).
+Requires \-\-portfolio N with N >= 2.
+.TP
+.BI \-\-cubes " N"
+Cube workers per budget (0 = off; the internal default is auto)
+(default: auto (\-1; \-\-cubes 0 = off)).
+.TP
+.BI \-\-cube\-depth " d"
+Cube split depth in gates (d >= 1) (default: 2).
+.TP
+.B \-\-no\-cube\-reuse
+Disable per\-thread encoding reuse across cubes (default: on).
+.TP
+.B \-\-no\-cube\-split
+Disable splitting long\-running cubes (default: on).
+.TP
+.B \-\-cube\-hard\-first
+Hand out base cubes in reverse index order (hard cubes first)
+(default: off).
+.TP
+.B \-\-no\-cube\-hard\-defaults
+Disable the hard\-budget cube defaults (default: on).
+.TP
+.B \-\-cube\-core\-skip
+Skip cubes ruled out by a refuting cube's assumption core
+(default: off).
+.TP
+.B \-\-cube\-share
+Share learned clauses between cube workers (default: off).
+.TP
+.B \-\-cube\-share\-live
+Exchange cube clauses live, during search, with adaptive LBD
+filtering; this enables adaptive clause exchange during reusable
+cube solves (default: off).
+.TP
+.BI \-\-cube\-share\-size " N"
+Maximum literals in a shared cube clause (N >= 1; 0 size disables
+internally) (default: 2). A zero size in the internal options
+disables sharing.
+.TP
+.BI \-\-cube\-split\-levels " L"
+Cube split levels in gates deeper (L >= 1) (default: 1).
+.TP
+.BI \-\-cube\-split\-factor " F"
+Cube split factor times the mean finished cube runtime (F >= 0)
+(default: 0).
+.TP
+.BI \-\-cube\-split\-min\-seconds " S"
+Minimum cube runtime in seconds before it may split (S >= 0)
+(default: 1).
+.TP
+.B \-\-full\-noreapply
+Enable full no\-reapplication constraints (default: off).
+.TP
+.B \-\-signed\-reconvergence\-noreapply
+Enable signed\-reconvergence no\-reapplication constraints (default:
+off).
+.TP
+.BI \-\-initial\-variable\-order " creation|reverse|role"
+Initial variable order (default: creation).
+.TP
+.BI \-\-initial\-polarity " positive|negative"
+Initial variable polarity (default: positive).
+.TP
+.B \-\-inprocess
+Enable probing, vivification and subsumption inprocessing at solve
+starts and between rounds (default: off).
+.TP
+.BI \-\-reduce " lbd|size|scope|tiered\-lbd|cadical|kissat"
+Learned\-clause reduction policy (default: lbd).
+.TP
+.BI \-\-reduce\-interval " N"
+Learned\-clause reduction interval (default: 2000).
+.TP
+.BI \-\-reduce\-increment " N"
+Learned\-clause reduction increment (0 = geometric growth)
+(default: 300).
+.TP
+.BI \-\-restart " geometric|luby|dynamic\-lbd"
+Restart policy (default: geometric).
+.TP
+.BI \-\-proof\-prefix " PATH"
+Write DRUP proofs under this output prefix; enables proof
+production (default: none). DRUP and LRUP output are mutually
+exclusive.
+.TP
+.BI \-\-lrup\-prefix " PATH"
+Write ASCII LRUP proofs under this output prefix; enables proof
+production (default: none). ASCII and binary LRUP output are
+mutually exclusive, and LRUP output requires a fixed profile (not
+\-\-auto).
+.TP
+.BI \-\-aiger\-out " FILE"
+Write a SAT witness as ASCII AIGER (.aag); no file is written
+without a witness (default: none). The file is written only on a
+witness\-producing run (normal SAT search or \-\-construct\-only);
+\-\-bound\-only, UNSAT, and UNKNOWN runs write none, and multi\-output
+mode does not accept this flag.
+.TP
+.BI \-\-lrup\-binary\-prefix " PATH"
+Write binary LRUP proofs under this output prefix; enables proof
+production (default: none). Binary LRUP output requires a single
+solver worker.
+.TP
+.B \-\-cube\-lrup
+Keep and check the cube LRUP package; enables proof production and
+proof checking (default: off). Requires a positive \-\-cubes worker
+count.
+.TP
+.BI \-\-math\-certificate " PATH"
+Write a textual mathematical certificate to PATH; enables proof
+production and checking (default: none). Mutually exclusive with
+\-\-math\-certificate\-db.
+.TP
+.BI \-\-math\-certificate\-db " DIR"
+Mathematical\-certificate database directory; enables proof
+production and checking (default: none). Mutually exclusive with
+\-\-math\-certificate. A stored certificate may be reused; the report
+includes a math_certificate_db_hit field when a database is used.
+.TP
+.B \-\-certified\-enum4
+Use the certified four\-input enumeration bounds (default: off).
+Requires \-\-math\-certificate or \-\-math\-certificate\-db.
+.TP
+.B \-\-check\-proofs
+Check every UNSAT budget certificate with the independent checker
+before reporting it; enables proof production (default: off). A
+certificate that fails the check is an error (exit 2), not a
+reported UNSAT budget.
+.TP
+.B \-\-check\-joined\-drup
+Check joined DRUP proofs; also enables \-\-check\-proofs and proof
+production (default: off). Requires fixed DRUP cube splitting; it
+cannot be combined with LRUP output, with cubes off, or with
+\-\-auto.
+.TP
+.B \-\-proof\-timing
+Measure hot proof\-recording code (default: off).
+.TP
+.B \-\-monotone
+Restrict to the monotone AND/OR basis (no free input or output
+negation) (default: off).
+.TP
+.BI \-\-target " HEX[/CARE]"
+Multi\-output target truth table with optional /CARE mask
+(repeatable). Default: required. If /CARE is omitted, all rows for
+\-\-n inputs are cared rows. Multi\-output only.
+.TP
+.BI \-\-conflict\-limit " N"
+Multi\-output conflict limit (0 = none) (default: 0 (none)).
+Multi\-output only.
+.TP
+.BI \-\-component\-support\-bound " true"
+Enable the component\-support bound in multi\-output search (only
+the value true is accepted) (default: off). Any other value is an
+error. Multi\-output only.
+.TP
+.BI \-\-quadratic\-profile\-bound " true"
+Enable the quadratic\-profile bound in multi\-output search (only
+the value true is accepted) (default: off). Any other value is an
+error. Multi\-output only.
+.TP
+.BI \-\-basis " free\-complement|counted\-not"
+Multi\-output gate basis (default: free\-complement). Multi\-output
+only.
+.PP
+Examples. The examples/synthesis_bundle replay bundle proves the
+minimum for PARITY4 (n = 4, truth table 0x6996, optimum 9 gates,
+starting bound 8) end to end. From a clean working directory
+containing parity4.table from that bundle, the starting bound
+alone is:
+.B synsat_synth \-\-n 4 \-\-table\-file parity4.table \-\-bound\-only
+which prints a JSON line with "lower_bound":8 and
+"archived_bounds_enabled":false. The same bound as an
+independently checked mathematical certificate is obtained by:
+.B synsat_synth \-\-n 4 \-\-table\-file parity4.table \-\-bound\-only \-\-math\-certificate parity4.mathcert
+and then checking the written file with:
+.B math_certificate parity4.mathcert
+The optimum witness at nine gates (single worker, non\-CEGAR
+encoding, as pinned by the bundle test) is:
+.B synsat_synth \-\-n 4 \-\-table\-file parity4.table \-\-start 9 \-\-max 9 \-\-no\-cegar \-\-cubes 0 \-\-seed 0 \-\-aiger\-out parity4.aag
+and the refutation at eight gates, with the LRUP proof written
+under the prefix and checked in\-process, is:
+.B synsat_synth \-\-n 4 \-\-table\-file parity4.table \-\-start 8 \-\-max 8 \-\-no\-cegar \-\-cubes 0 \-\-seed 0 \-\-lrup\-prefix unsat8 \-\-check\-proofs
+The eight\-gate proof can then be independently re\-checked with:
+.B lrup_check unsat8.k8.cnf unsat8.k8.lrat
+(exit 0 when the refutation is verified).

@@ -1,0 +1,91 @@
+# Changelog
+
+All notable changes to synsat are documented here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning
+follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html) with
+the 0.x caveat in `docs/LIBRARY_API.md` (the `Stats` layout may change in
+any 0.x release). Release procedure: `docs/RELEASING.md`.
+
+## [Unreleased]
+
+### Added
+
+- Per-phase ns timers behind opt-in `--phase-timing` (plain CDCL only;
+  default off, no search/default change): C++ `Stats` grows
+  append-last 114 -> 119 with `propagate_ns`, `minimize_ns`,
+  `reduce_database_ns` (inclusive of GC, exclusive of proof recording),
+  `garbage_collect_ns` (subset of reduce; never sum the two), and the
+  `phase_timing_enabled` latch. `--stats-json` emits the 5 keys iff
+  the latch is set, so off-state output is unchanged. The fields are
+  diag-only in the sized C/Python API (diag 96 -> 101 fields, 840 B);
+  the legacy 114-field `SynsatStats`/`synsat_get_stats` stays frozen.
+- Sized stats C API: `synsat_get_stats_sized` +
+  `synsat_stats_schema_version` serving frozen core (18 fields) and
+  evolvable diag (101 fields incl. the phase timers above) schemas behind a 4-word header; legacy
+  114-field `SynsatStats`/`synsat_get_stats` frozen byte-for-byte.
+  Python: optional-symbol loading, `get_core_stats()` /
+  `get_diag_stats()` / `stats_dicts()`. `--stats-json` gains additive
+  `"stats_schema":1`. No search/default change.
+- `--require-proof` CLI alias of `--certified` (same internal
+  proof-backed requirement, plus reporting-only `require_proof` in
+  `--stats-json`/`--print-config`). The guarantee is UNSAT-only: under
+  `--certified`/`--require-proof` an UNSAT without a proof-backed tier
+  is demoted to UNKNOWN/exit 0 (`require_proof_demoted:true` in
+  stats-json, no proof file written) instead of being emitted
+  unverified; SAT `--no-model`/truncated stays exit 10 unverified
+  (check `model_emitted:true` for a witness). No default or library/
+  ABI change; no new exit codes.
+
+### Changed
+
+- Docs split: exploratory research findings moved verbatim from
+  `docs/EVIDENCE.md` to new `docs/RESEARCH.md` (indexed from
+  `docs/EVIDENCE.md`); the load-bearing ledger content is unchanged.
+
+## [0.10.0] - 2026-12-19
+
+First release packaged as a library (see `docs/LIBRARY_API.md`), seeded
+from the Wave 119–137 feature waves.
+
+### Added
+
+- Library packaging: exported CMake targets `synsat::synsat_core` and
+  `synsat::synsat_certificates` (plus `synsat::synsat_c_api_shared` when
+  `SYNSAT_BUILD_SHARED_C_API=ON`), installed headers flat under
+  `include/synsat/`, generated `<synsat/version.hpp>`, and a
+  `synsatConfig.cmake` package (`find_package(synsat CONFIG REQUIRED)`).
+  Synthesis stays merged into `synsat_core` (no separate target/option).
+- `SYNSAT_BUILD_CLI` option (default ON top-level, OFF when embedded via
+  FetchContent/subdirectory) guarding all executables and their
+  packaging; `BUILD_TESTING` now comes from `include(CTest)`.
+- C API additions (additive, 25 symbols total): `synsat_version()` and
+  `synsat_stats_size()`, with Python `ctypes` wrappers of the same names.
+- Partition-Farkas family as a competitive lane, default ON (Wave 121–122;
+  kill switch `SYNSAT_NO_FARKAS_LANE=1`), including the weighted Farkas
+  producer/lane (Waves 127/129) and the staged Farkas lane (Waves 123/125).
+- GF(2) Tier-C dependency certificates: standalone checker (Wave 130) and
+  xor-gauss producer wiring so GF(2) inconsistency refutations are
+  proof-backed (Wave 131).
+- Lane observability in `--stats-json` (per-lane conflicts/wall/outcome,
+  `enc_*` encoding summary, satsuma telemetry; Waves 132–133) and the
+  `--diagnose` screen mode (Wave 134).
+- `SYNSAT_KISSAT_PROOF_FRACTION` env knob for the proof-lane partition
+  (default 0.7 unchanged; Wave 135).
+- LP-guidance platform: env-gated (`SYNSAT_LP_GUIDE`) prototype wiring
+  (Wave 136; default off, bit-identical when off).
+- Observational counters: SD0 role census counters, GE work counters and
+  Farkas abstain histogram (Wave 124), phi/lambda checker counters
+  (Wave 126), and the env-gated structural decision census (Wave 119).
+  All are additive `Stats` fields; verdicts unchanged.
+
+### Fixed
+
+- Linux test fixes (Wave 137): binary-mode CNF writer + LF hash pin in
+  the test harness, exec-error pipe for could-not-start, and race-winner
+  stdout normalization. Both Windows and Linux suites green (28/28).
+
+### Notes
+
+- Historical evidence/artifacts that record the 0.9.0 binary (e.g.
+  `tools/frozen30/manifest.json`, `docs/EVIDENCE.md`) are intentionally
+  unchanged: they describe the binary they were measured with.

@@ -1,0 +1,15 @@
+#pragma once
+
+#define SYNSAT_VERSION_MAJOR @PROJECT_VERSION_MAJOR@
+#define SYNSAT_VERSION_MINOR @PROJECT_VERSION_MINOR@
+#define SYNSAT_VERSION_PATCH @PROJECT_VERSION_PATCH@
+#define SYNSAT_VERSION_STRING "@PROJECT_VERSION@"
+
+#ifdef __cplusplus
+namespace synsat {
+inline constexpr int kVersionMajor = SYNSAT_VERSION_MAJOR;
+inline constexpr int kVersionMinor = SYNSAT_VERSION_MINOR;
+inline constexpr int kVersionPatch = SYNSAT_VERSION_PATCH;
+inline constexpr const char* kVersionString = SYNSAT_VERSION_STRING;
+}  // namespace synsat
+#endif

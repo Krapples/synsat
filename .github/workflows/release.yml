@@ -1,0 +1,234 @@
+# Release -- on v* tags: build and test on Windows + Linux, install,
+# package with CPack (ZIP on Windows, TGZ on Linux), checksum, and
+# publish a GitHub release with the CHANGELOG section as notes.
+# Procedure/checklist: docs/RELEASING.md. STATUS: UNTESTED until the
+# first tag push (same caveat as ci.yml).
+
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-package:
+    name: Build, test, package (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            cpack_gen: ZIP
+            shell: pwsh
+          - os: ubuntu-24.04
+            cpack_gen: TGZ
+            shell: bash
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up Python (for differential audit)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up MSVC environment (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Ensure Ninja is on PATH (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (Get-Command ninja -ErrorAction SilentlyContinue) { ninja --version; exit 0 }
+          $vsNinja = Get-ChildItem "${env:ProgramFiles}\Microsoft Visual Studio\*\*\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($vsNinja) {
+            $env:PATH = "$($vsNinja.DirectoryName);$env:PATH"
+            Add-Content -Path $env:GITHUB_PATH -Value $vsNinja.DirectoryName
+            ninja --version; exit 0
+          }
+          throw "ninja not found"
+
+      - name: Ensure Clang is on PATH (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (Get-Command clang -ErrorAction SilentlyContinue) { clang --version; exit 0 }
+          $candidates = @(
+            "${env:ProgramFiles}\LLVM\bin\clang.exe",
+            "${env:ProgramFiles}\Microsoft Visual Studio\*\*\VC\Tools\Llvm\x64\bin\clang.exe"
+          )
+          foreach ($pattern in $candidates) {
+            $found = Get-ChildItem $pattern -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($found) {
+              $env:PATH = "$($found.DirectoryName);$env:PATH"
+              Add-Content -Path $env:GITHUB_PATH -Value $found.DirectoryName
+              clang --version; exit 0
+            }
+          }
+          winget install --id LLVM.LLVM --exact --silent --accept-package-agreements --accept-source-agreements
+          $found = Get-Item "${env:ProgramFiles}\LLVM\bin\clang.exe" -ErrorAction SilentlyContinue
+          if ($found) {
+            $env:PATH = "$($found.DirectoryName);$env:PATH"
+            Add-Content -Path $env:GITHUB_PATH -Value $found.DirectoryName
+            clang --version; exit 0
+          }
+          throw "clang not found; set SYNSAT_LRAT_ISA_CLANG to a clang.exe"
+
+      - name: Set up vcpkg (Windows, pinned)
+        if: runner.os == 'Windows'
+        uses: lukka/run-vcpkg@v11
+        with:
+          vcpkgDirectory: '${{ github.workspace }}/vcpkg'
+          vcpkgGitCommitId: '5e414067b97f3bf65f33057b407bc51e56abf413'
+
+      - name: Install static liblzma via vcpkg (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vcpkg = "${{ github.workspace }}/vcpkg/vcpkg.exe"
+          if (-not (Test-Path $vcpkg)) { throw "vcpkg.exe not found at $vcpkg" }
+          & $vcpkg install liblzma:x64-windows-static-md "--x-install-root=${{ github.workspace }}/vcpkg/installed"
+          if ($LASTEXITCODE -ne 0) { throw "vcpkg install liblzma failed ($LASTEXITCODE)" }
+
+      - name: Install toolchain (Linux)
+        if: runner.os == 'Linux'
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build g++ git python3 clang
+
+      - name: Configure (Release, CPU-only, Windows XZ static via vcpkg)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release `
+            -DSYNSAT_BUILD_LRAT_ISA=ON `
+            -DSYNSAT_WITH_XZ=ON `
+            "-DCMAKE_TOOLCHAIN_FILE=${{ github.workspace }}/vcpkg/scripts/buildsystems/vcpkg.cmake" `
+            -DVCPKG_TARGET_TRIPLET=x64-windows-static-md `
+            "-DVCPKG_INSTALLED_DIR=${{ github.workspace }}/vcpkg/installed"
+
+      - name: Configure (Release, CPU-only)
+        if: runner.os == 'Linux'
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSYNSAT_BUILD_LRAT_ISA=ON
+
+      - name: Build
+        run: cmake --build build --parallel
+
+      - name: Test (ctest)
+        timeout-minutes: 30
+        run: ctest --test-dir build --output-on-failure --parallel
+
+      - name: Package (CPack ${{ matrix.cpack_gen }})
+        run: |
+          cmake --install build --prefix "$PWD/dist"
+          cpack --config build/CPackConfig.cmake -G ${{ matrix.cpack_gen }} -B build
+
+      - name: Verify installed exe is XZ self-contained (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $exe = "dist/bin/synsat.exe"
+          if (-not (Test-Path $exe)) { throw "installed executable not found: $exe" }
+          $dumpbinPath = (Get-Command dumpbin -ErrorAction SilentlyContinue).Source
+          if (-not $dumpbinPath) {
+            $found = Get-ChildItem "${env:ProgramFiles}\Microsoft Visual Studio\*\*\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($found) { $dumpbinPath = $found.FullName }
+          }
+          if (-not $dumpbinPath) { throw "dumpbin not found" }
+          $deps = & $dumpbinPath /dependents $exe
+          if ($LASTEXITCODE -ne 0) { throw "dumpbin failed ($LASTEXITCODE) for $exe" }
+          $deps
+          $lzmaDlls = @($deps | ForEach-Object { if ($_ -match '^\s+(\S*liblzma\S*\.dll)\s*$') { $Matches[1] } })
+          foreach ($dll in $lzmaDlls) {
+            if (-not (Test-Path "dist/bin/$dll")) { throw "$exe depends on $dll which is not bundled in dist/bin (liblzma must be statically linked)" }
+          }
+          Write-Host "self-containment ok: no unbundled liblzma DLL dependency (bundled: $($lzmaDlls -join ', '))"
+          & $exe "tests/data/xz_tiny.cnf.xz"
+          if ($LASTEXITCODE -ne 10) { throw "xz smoke run expected exit 10 (SAT), got $LASTEXITCODE" }
+
+      - name: Collect artifact and checksums (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          mkdir -p release-assets
+          cp build/synsat-*.zip build/synsat-*.tar.gz release-assets/ 2>/dev/null || true
+          cp -r dist release-assets/ 2>/dev/null || true
+          cd release-assets
+          if command -v sha256sum >/dev/null 2>&1; then sha256sum -- * > SHA256SUMS.txt 2>/dev/null || true; fi
+          ls -la
+
+      - name: Collect artifact and checksums (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release-assets | Out-Null
+          Get-ChildItem build -Filter "synsat-*.zip" -ErrorAction SilentlyContinue | Copy-Item -Destination release-assets/
+          Get-ChildItem build -Filter "synsat-*.tar.gz" -ErrorAction SilentlyContinue | Copy-Item -Destination release-assets/
+          if (Test-Path dist) { Copy-Item -Recurse dist release-assets/ }
+          Get-ChildItem release-assets -Recurse -File | ForEach-Object {
+            $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
+            $rel = $_.FullName.Substring((Resolve-Path release-assets).Path.Length + 1) -replace '\\', '/'
+            "$hash  $rel"
+          } | Set-Content release-assets/SHA256SUMS.txt
+          Get-ChildItem -Recurse release-assets | Select-Object FullName, Length
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: synsat-${{ github.ref_name }}-${{ matrix.os }}
+          path: release-assets/
+
+  publish:
+    name: Publish GitHub release
+    needs: build-package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out (for CHANGELOG)
+        uses: actions/checkout@v4
+
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Extract changelog section for this tag
+        run: |
+          python3 - <<'PY'
+          import re, pathlib
+          version = "${{ github.ref_name }}".lstrip("v")
+          text = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          m = re.search(rf"^## \[{re.escape(version)}\].*?(?=^## \[)", text, re.S | re.M)
+          notes = m.group(0) if m else text
+          pathlib.Path("RELEASE_NOTES.md").write_text(notes, encoding="utf-8")
+          print(f"notes for {version}: {len(notes)} bytes")
+          PY
+
+      - name: Checksums for all assets
+        run: |
+          cd release-assets
+          find . -type f ! -name SHA256SUMS.txt -exec sha256sum {} + > SHA256SUMS.txt || true
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${{ github.ref_name }}" release-assets/* \
+            --title "synsat ${{ github.ref_name }}" \
+            --notes-file RELEASE_NOTES.md \
+            --verify-tag

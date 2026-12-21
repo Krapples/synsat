@@ -1,0 +1,21 @@
+# SATCOMP wave-9 stratified sample (16). One filename per line, '#' comments.
+# Buckets: 6x <200KB, 6x 200KB-2MB, 4x 2-20MB. All <60MB xz, none is mrpp_8x8_20_14 / clique_n5_k10 / homer20 / or_randxor.
+# --- small <200KB ---
+e430acf720b63044e5c825a00a76b0eb-rphp_p25_r25.cnf.xz
+7cbc3ce2052ba7c5b501f75af58ab3c4-simon-r22-1.sanitized.cnf.xz
+9fbe200523c648000d71b2c739093aa2-adv_gc_n100_k13_UNSAT_s42.sanitized.cnf.xz
+9aa85c5c114245c182ed6afbe3d8daed-schooltt-5-3-8-2-4-5-10-0.1-0.2-seed4.sanitized.cnf.xz
+a45aefde8bb26edb9634004146d0de89-Circuit_multiplier36.cnf.xz
+043c91001968a1fbd1ef419540fcb396-miles1500.72.sanitized.cnf.xz
+# --- medium 200KB-2MB ---
+09e0775d2b51c49ec1ec4d214ee7c8c8-ntil-90d-37.sanitized.cnf.xz
+0aea4286a11d91ee8fa356d5db046373-gus-md5-08.cnf.xz
+6cfd9ef85d9f6e62dcbb9a4fd9334c90-GreenTao_2-4-5_4231.cnf.xz
+22c8d6aa86d51e15ef5ab37479eda22b-xor_op_n40_d3.cnf.xz
+5faba478cb08194407b5ec957ab08599-schooltt-5-7-11-2-4-1.4-2.6-0.8-0.9-seed2.sanitized.cnf.xz
+276c46723eeb15ec37be224fbbd67574-sha1__zeroOut_18__freeIn_22__seed_0.cnf.xz
+# --- large 2-20MB ---
+9ba8145e0d02318dea5507fc3ba03472-latin_square_10.15.sanitized.cnf.xz
+5553fec254b32349e0e48c7ee1e2d6c7-post-cbmc-aes-ee-r2.cnf.xz
+b69132879ed9ea0c8af1bc1e478d6ec3-128.smt2.cnf.xz
+30e8b47741a4104c01eeea1d00bbce9e-aes_equiv_encry_3_rounds.debugged.cnf.xz

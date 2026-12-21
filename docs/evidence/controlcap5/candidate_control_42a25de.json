@@ -1,0 +1,2699 @@
+{
+  "schema": "candidate_control_42a25de (NOT promoted)",
+  "source_commit_expected": "42a25de65966a631e514b7ca737c9c0c81c8326b",
+  "arms": {
+    "default": "synsat.exe --stats --stats-json --time-limit <cap> (plain default)",
+    "competitive": "synsat.exe --competitive --router-shadow --stats --stats-json --time-limit <cap>"
+  },
+  "median_rule": "--median-under-s 10 --median-reps 3 --no-permute-reps (identity reps)",
+  "summary": {
+    "default": {
+      "solved_count": 14,
+      "solved_expected_match_count": 14,
+      "verdict_mismatches_vs_expected": [],
+      "solved_proof_backed": 12,
+      "solved_proof_backed_sat": 12,
+      "solved_proof_backed_unsat": 0,
+      "solved_unverified": 2,
+      "solved_unverified_sat": 0,
+      "solved_unverified_unsat": 2,
+      "solved_other_tier": 0,
+      "unknown_count": 16,
+      "error_or_missing_count": 0,
+      "error_or_missing_files": [],
+      "par2_s_at_applied_caps": 1155.762,
+      "flips_vs_previous_manifest": [],
+      "gt2x_vs_previous_baseline": []
+    },
+    "competitive": {
+      "solved_count": 26,
+      "solved_expected_match_count": 26,
+      "verdict_mismatches_vs_expected": [],
+      "solved_proof_backed": 15,
+      "solved_proof_backed_sat": 15,
+      "solved_proof_backed_unsat": 0,
+      "solved_unverified": 11,
+      "solved_unverified_sat": 0,
+      "solved_unverified_unsat": 11,
+      "solved_other_tier": 0,
+      "unknown_count": 4,
+      "error_or_missing_count": 0,
+      "error_or_missing_files": [],
+      "par2_s_at_applied_caps": 340.381,
+      "flips_vs_previous_manifest": [],
+      "gt2x_vs_previous_baseline": []
+    },
+    "previous_manifest_solved": {
+      "default": 14,
+      "competitive": 26
+    }
+  },
+  "instances": [
+    {
+      "file": "22c8d6aa86d51e15ef5ab37479eda22b-xor_op_n40_d3.cnf.xz",
+      "family_tag": "xor_affine",
+      "expected_verdict": "UNSAT",
+      "nvars": 3120,
+      "nclauses": 477680,
+      "default": {
+        "solver": "synsat-default",
+        "verdict": "UNKNOWN",
+        "rep_statuses_raw": [
+          "TIMEOUT"
+        ],
+        "baseline_wall_s": null,
+        "runs_wall_s": [
+          30.028
+        ],
+        "rep_verify": [
+          "not-sat"
+        ],
+        "trust_tiers_rep": [
+          "unknown"
+        ],
+        "baseline_trust_tier": "unknown",
+        "cap_applied_s": 30,
+        "cap_source": "manifest:default",
+        "cap_manifest_s": 30,
+        "timeout_cap_s": 30,
+        "timeout_cap_used_s": null,
+        "median_of_3": false,
+        "rep_disagree": false,
+        "previous_verdict": "UNKNOWN",
+        "previous_baseline_s": null,
+        "previous_runs_s": [
+          30.03
+        ],
+        "verify_failures": [],
+        "methods": [
+          ""
+        ]
+      },
+      "competitive": {
+        "solver": "synsat-competitive",
+        "verdict": "UNSAT",
+        "rep_statuses_raw": [
+          "UNSAT",
+          "UNSAT",
+          "UNSAT"
+        ],
+        "baseline_wall_s": 1.006,
+        "runs_wall_s": [
+          1.058,
+          1.006,
+          0.96
+        ],
+        "rep_verify": [
+          "not-sat",
+          "not-sat",
+          "not-sat"
+        ],
+        "trust_tiers_rep": [
+          "unverified",
+          "unverified",
+          "unverified"
+        ],
+        "baseline_trust_tier": "unverified",
+        "cap_applied_s": 60,
+        "cap_source": "manifest:competitive",
+        "cap_manifest_s": 60,
+        "timeout_cap_s": null,
+        "timeout_cap_used_s": null,
+        "median_of_3": true,
+        "rep_disagree": false,
+        "previous_verdict": "UNSAT",
+        "previous_baseline_s": 1.69,
+        "previous_runs_s": [
+          1.69,
+          1.598,
+          1.704
+        ],
+        "verify_failures": [],
+        "methods": [
+          "feature-transform",
+          "feature-transform",
+          "feature-transform"
+        ]
+      }
+    },
+    {
+      "file": "0be1e12a8e7282d1a4e389bb90f6dbc7-or_randxor_k3_n600_m600.cnf.xz",
+      "family_tag": "xor_affine",
+      "expected_verdict": "UNSAT",
+      "nvars": 1200,
+      "nclauses": 8093,
+      "default": {
+        "solver": "synsat-default",
+        "verdict": "UNKNOWN",
+        "rep_statuses_raw": [
+          "TIMEOUT"
+        ],
+        "baseline_wall_s": null,
+        "runs_wall_s": [
+          60.016
+        ],
+        "rep_verify": [
+          "not-sat"
+        ],
+        "trust_tiers_rep": [
+          "unknown"
+        ],
+        "baseline_trust_tier": "unknown",
+        "cap_applied_s": 60,
+        "cap_source": "manifest:default",
+        "cap_manifest_s": 60,
+        "timeout_cap_s": 60,
+        "timeout_cap_used_s": null,
+        "median_of_3": false,
+        "rep_disagree": false,
+        "previous_verdict": "UNKNOWN",
+        "previous_baseline_s": null,
+        "previous_runs_s": [
+          60.035
+        ],
+        "verify_failures": [],
+        "methods": [
+          ""
+        ]
+      },
+      "competitive": {
+        "solver": "synsat-competitive",
+        "verdict": "UNSAT",
+        "rep_statuses_raw": [
+          "UNSAT",
+          "UNSAT",
+          "UNSAT"
+        ],
+        "baseline_wall_s": 0.028,
+        "runs_wall_s": [
+          0.028,
+          0.062,
+          0.027
+        ],
+        "rep_verify": [
+          "not-sat",
+          "not-sat",
+          "not-sat"
+        ],
+        "trust_tiers_rep": [
+          "unverified",
+          "unverified",
+          "unverified"
+        ],
+        "baseline_trust_tier": "unverified",
+        "cap_applied_s": 60,
+        "cap_source": "manifest:competitive",
+        "cap_manifest_s": 60,
+        "timeout_cap_s": null,
+        "timeout_cap_used_s": null,
+        "median_of_3": true,
+        "rep_disagree": false,
+        "previous_verdict": "UNSAT",
+        "previous_baseline_s": 0.028,
+        "previous_runs_s": [
+          0.028,
+          0.028,
+          0.028
+        ],
+        "verify_failures": [],
+        "methods": [
+          "xor-gauss",
+          "xor-gauss",
+          "xor-gauss"
+        ]
+      }
+    },
+    {
+      "file": "0efcbd10294eb001b16b4d126923372f-lightsout_sat_23_unbounded_direct_random50_2_unsat.sanitized.cnf.xz",
+      "family_tag": "xor_affine",
+      "expected_verdict": "UNSAT",
+      "nvars": 529,
+      "nclauses": 7744,
+      "default": {
+        "solver": "synsat-default",
+        "verdict": "UNKNOWN",
+        "rep_statuses_raw": [
+          "TIMEOUT"
+        ],
+        "baseline_wall_s": null,
+        "runs_wall_s": [
+          30.027
+        ],
+        "rep_verify": [
+          "not-sat"
+        ],
+        "trust_tiers_rep": [
+          "unknown"
+        ],
+        "baseline_trust_tier": "unknown",
+        "cap_applied_s": 30,
+        "cap_source": "manifest:default",
+        "cap_manifest_s": 30,
+        "timeout_cap_s": 30,
+        "timeout_cap_used_s": null,
+        "median_of_3": false,
+        "rep_disagree": false,
+        "previous_verdict": "UNKNOWN",
+        "previous_baseline_s": null,
+        "previous_runs_s": [
+          30.026
+        ],
+        "verify_failures": [],
+        "methods": [
+          ""
+        ]
+      },
+      "competitive": {
+        "solver": "synsat-competitive",
+        "verdict": "UNSAT",
+        "rep_statuses_raw": [
+          "UNSAT",
+          "UNSAT",
+          "UNSAT"
+        ],
+        "baseline_wall_s": 0.019,
+        "runs_wall_s": [
+          0.019,
+          0.018,
+          0.019
+        ],
+        "rep_verify": [
+          "not-sat",
+          "not-sat",
+          "not-sat"
+        ],
+        "trust_tiers_rep": [
+          "unverified",
+          "unverified",
+          "unverified"
+        ],
+        "baseline_trust_tier": "unverified",
+        "cap_applied_s": 60,
+        "cap_source": "manifest:competitive",
+        "cap_manifest_s": 60,
+        "timeout_cap_s": null,
+        "timeout_cap_used_s": null,
+        "median_of_3": true,
+        "rep_disagree": false,
+        "previous_verdict": "UNSAT",
+        "previous_baseline_s": 0.024,
+        "previous_runs_s": [
+          0.024,
+          0.024,
+          0.021
+        ],
+        "verify_failures": [],
+        "methods": [
+          "xor-gauss",
+          "xor-gauss",
+          "xor-gauss"
+        ]
+      }
+    },
+    {
+      "file": "7cbc3ce2052ba7c5b501f75af58ab3c4-simon-r22-1.sanitized.cnf.xz",
+      "family_tag": "xor_affine",
+      "expected_verdict": "SAT",
+      "nvars": 3648,
+      "nclauses": 12160,
+      "default": {
+        "solver": "synsat-default",
+        "verdict": "SAT",
+        "rep_statuses_raw": [
+          "SAT",
+          "SAT",
+          "SAT"
+        ],
+        "baseline_wall_s": 0.017,
+        "runs_wall_s": [
+          0.015,
+          0.017,
+          0.018
+        ],
+        "rep_verify": [
+          "ok",
+          "ok",
+          "ok"
+        ],
+        "trust_tiers_rep": [
+          "proof-backed",
+          "proof-backed",
+          "proof-backed"
+        ],
+        "baseline_trust_tier": "proof-backed",
+        "cap_applied_s": 60,
+        "cap_source": "manifest:default",
+        "cap_manifest_s": 60,
+        "timeout_cap_s": null,
+        "timeout_cap_used_s": null,
+        "median_of_3": true,
+        "rep_disagree": false,
+        "previous_verdict": "SAT",
+        "previous_baseline_s": 0.02,
+        "previous_runs_s": [
+          0.02,
+          0.02,
+          0.02
+        ],
+        "verify_failures": [],
+        "methods": [
+          "",
+          "",
+          ""
+        ]
+      },
+      "competitive": {
+        "solver": "synsat-competitive",
+        "verdict": "SAT",
+        "rep_statuses_raw": [
+          "SAT",
+          "SAT",
+          "SAT"
+        ],
+        "baseline_wall_s": 0.026,
+        "runs_wall_s": [
+          0.026,
+          0.026,
+          0.027
+        ],
+        "rep_verify": [
+          "ok",
+          "ok",
+          "ok"
+        ],
+        "trust_tiers_rep": [
+          "proof-backed",
+          "proof-backed",
+          "proof-backed"
+        ],
+        "baseline_trust_tier": "proof-backed",
+        "cap_applied_s": 60,
+        "cap_source": "manifest:competitive",
+        "cap_manifest_s": 60,
+        "timeout_cap_s": null,
+        "timeout_cap_used_s": null,
+        "median_of_3": true,
+        "rep_disagree": false,
+        "previous_verdict": "SAT",
+        "previous_baseline_s": 0.03,
+        "previous_runs_s": [
+          0.03,
+          0.031,
+          0.029
+        ],
+        "verify_failures": [],
+        "methods": [
+          "default-clone",
+          "default-clone",
+          "default-clone"
+        ]
+      }
+    },
+    {
+      "file": "2fcd8533eba981967292f1b6e41f7433-simon-r20-0.sanitized.cnf.xz",
+      "family_tag": "xor_affine",
+      "expected_verdict": "SAT",
+      "nvars": 3328,
+      "nclauses": 11072,
+      "default": {
+        "solver": "synsat-default",
+        "verdict": "SAT",
+        "rep_statuses_raw": [
+          "SAT",
+          "SAT",
+          "SAT"
+        ],
+        "baseline_wall_s": 0.014,
+        "runs_wall_s": [
+          0.014,
+          0.052,
+          0.014
+        ],
+        "rep_verify": [
+          "ok",
+          "ok",
+          "ok"
+        ],
+        "trust_tiers_rep": [
+          "proof-backed",
+          "proof-backed",
+          "proof-backed"
+        ],
+        "baseline_trust_tier": "proof-backed",
+        "cap_applied_s": 60,
+        "cap_source": "manifest:default",
+        "cap_manifest_s": 60,
+        "timeout_cap_s": null,
+        "timeout_cap_used_s": null,
+        "median_of_3": true,
+        "rep_disagree": false,
+        "previous_verdict": "SAT",
+        "previous_baseline_s": 0.021,
+        "previous_runs_s": [
+          0.02,
+          0.021,
+          0.043
+        ],
+        "verify_failures": [],
+        "methods": [
+          "",
+          "",
+          ""
+        ]
+      },
+      "competitive": {
+        "solver": "synsat-competitive",
+        "verdict": "SAT",
+        "rep_statuses_raw": [
+          "SAT",
+          "SAT",
+          "SAT"
+        ],
+        "baseline_wall_s": 0.024,
+        "runs_wall_s": [
+          0.024,
+          0.024,
+          0.025
+        ],
+        "rep_verify": [
+          "ok",
+          "ok",
+          "ok"
+        ],
+        "trust_tiers_rep": [
+          "proof-backed",
+          "proof-backed",
+          "proof-backed"
+        ],
+        "baseline_trust_tier": "proof-backed",
+        "cap_applied_s": 60,
+        "cap_source": "manifest:competitive",
+        "cap_manifest_s": 60,
+        "timeout_cap_s": null,
+        "timeout_cap_used_s": null,
+        "median_of_3": true,
+        "rep_disagree": false,
+        "previous_verdict": "SAT",
+        "previous_baseline_s": 0.027,
+        "previous_runs_s": [
+          0.027,
+          0.028,
+          0.025
+        ],
+        "verify_failures": [],
+        "methods": [
+          "default-clone",
+          "default-clone",
+          "default-clone"
+        ]
+      }
+    },
+    {
+      "file": "ba7732774961fdf7508a998a41bd5366-factorize-1022117.sanitized.cnf.xz",
+      "family_tag": "factorization_circuit",
+      "expected_verdict": "UNSAT",
+      "nvars": 2520,
+      "nclauses": 8297,
+      "default": {
+        "solver": "synsat-default",
+        "verdict": "UNKNOWN",
+        "rep_statuses_raw": [
+          "TIMEOUT"
+        ],
+        "baseline_wall_s": null,
+        "runs_wall_s": [
+          30.013
+        ],
+        "rep_verify": [
+          "not-sat"
+        ],
+        "trust_tiers_rep": [
+          "unknown"
+        ],
+        "baseline_trust_tier": "unknown",
+        "cap_applied_s": 30,
+        "cap_source": "manifest:default",
+        "cap_manifest_s": 30,
+        "timeout_cap_s": 30,
+        "timeout_cap_used_s": null,
+        "median_of_3": false,
+        "rep_disagree": false,
+        "previous_verdict": "UNKNOWN",
+        "previous_baseline_s": null,
+        "previous_runs_s": [
+          30.019
+        ],
+        "verify_failures": [],
+        "methods": [
+          ""
+        ]
+      },
+      "competitive": {
+        "solver": "synsat-competitive",
+        "verdict": "UNSAT",
+        "rep_statuses_raw": [
+          "UNSAT"
+        ],
+        "baseline_wall_s": 19.072,
+        "runs_wall_s": [
+          19.072
+        ],
+        "rep_verify": [
+          "not-sat"
+        ],
+        "trust_tiers_rep": [
+          "unverified"
+        ],
+        "baseline_trust_tier": "unverified",
+        "cap_applied_s": 60,
+        "cap_source": "manifest:competitive",
+        "cap_manifest_s": 60,
+        "timeout_cap_s": null,
+        "timeout_cap_used_s": null,
+        "median_of_3": false,
+        "rep_disagree": false,
+        "previous_verdict": "UNSAT",
+        "previous_baseline_s": 19.293,
+        "previous_runs_s": [
+          19.293
+        ],
+        "verify_failures": [],
+        "methods": [
+          "kissat-lane"
+        ]
+      }
+    },
+    {
+      "file": "0922feab75c35d04d9b8df69013a6df0-toughsat_22bits_0.cnf.xz",
+      "family_tag": "factorization_circuit",
+      "expected_verdict": "SAT",
+      "nvars": 600,
+      "nclauses": 16802,
+      "default": {
+        "solver": "synsat-default",
+        "verdict": "SAT",
+        "rep_statuses_raw": [
+          "SAT"
+        ],
+        "baseline_wall_s": 12.772,
+        "runs_wall_s": [
+          12.772
+        ],
+        "rep_verify": [
+          "ok"
+        ],
+        "trust_tiers_rep": [
+          "proof-backed"
+        ],
+        "baseline_trust_tier": "proof-backed",
+        "cap_applied_s": 60,
+        "cap_source": "manifest:default",
+        "cap_manifest_s": 60,
+        "timeout_cap_s": null,
+        "timeout_cap_used_s": null,
+        "median_of_3": false,
+        "rep_disagree": false,
+        "previous_verdict": "SAT",
+        "previous_baseline_s": 12.337,
+        "previous_runs_s": [
+          12.337
+        ],
+        "verify_failures": [],
+        "methods": [
+          ""
+        ]
+      },
+      "competitive": {
+        "solver": "synsat-competitive",
+        "verdict": "SAT",
+        "rep_statuses_raw": [
+          "SAT",
+          "SAT",
+          "SAT"
+        ],
+        "baseline_wall_s": 8.095,
+        "runs_wall_s": [
+          8.095,
+          0.648,
+          8.27
+        ],
+        "rep_verify": [
+          "ok",
+          "ok",
+          "ok"
+        ],
+        "trust_tiers_rep": [
+          "proof-backed",
+          "proof-backed",
+          "proof-backed"
+        ],
+        "baseline_trust_tier": "proof-backed",
+        "cap_applied_s": 60,
+        "cap_source": "manifest:competitive",
+        "cap_manifest_s": 60,
+        "timeout_cap_s": null,
+        "timeout_cap_used_s": null,
+        "median_of_3": true,
+        "rep_disagree": false,
+        "previous_verdict": "SAT",
+        "previous_baseline_s": 8.267,
+        "previous_runs_s": [
+          8.267,
+          8.252,
+          8.277
+        ],
+        "verify_failures": [],
+        "methods": [
+          "satsuma-lane",
+          "portfolio-stable",
+          "satsuma-lane"
+        ]
+      }
+    },
+    {
+      "file": "0aea4286a11d91ee8fa356d5db046373-gus-md5-08.cnf.xz",
+      "family_tag": "factorization_circuit",
+      "expected_verdict": "UNSAT",
+      "nvars": 69397,
+      "nclauses": 226300,
+      "default": {
+        "solver": "synsat-default",
+        "verdict": "UNKNOWN",
+        "rep_statuses_raw": [
+          "TIMEOUT"
+        ],
+        "baseline_wall_s": null,
+        "runs_wall_s": [
+          30.032
+        ],
+        "rep_verify": [
+          "not-sat"
+        ],
+        "trust_tiers_rep": [
+          "unknown"
+        ],
+        "baseline_trust_tier": "unknown",
+        "cap_applied_s": 30,
+        "cap_source": "manifest:default",
+        "cap_manifest_s": 30,
+        "timeout_cap_s": 30,
+        "timeout_cap_used_s": null,
+        "median_of_3": false,
+        "rep_disagree": false,
+        "previous_verdict": "UNKNOWN",
+        "previous_baseline_s": null,
+        "previous_runs_s": [
+          30.031
+        ],
+        "verify_failures": [],
+        "methods": [
+          ""
+        ]
+      },
+      "competitive": {
+        "solver": "synsat-competitive",
+        "verdict": "UNKNOWN",
+        "rep_statuses_raw": [
+          "TIMEOUT"
+        ],
+        "baseline_wall_s": null,
+        "runs_wall_s": [
+          30.176
+        ],
+        "rep_verify": [
+          "not-sat"
+        ],
+        "trust_tiers_rep": [
+          "unknown"
+        ],
+        "baseline_trust_tier": "unknown",
+        "cap_applied_s": 30,
+        "cap_source": "manifest:competitive",
+        "cap_manifest_s": 30,
+        "timeout_cap_s": 30,
+        "timeout_cap_used_s": null,
+        "median_of_3": false,
+        "rep_disagree": false,
+        "previous_verdict": "UNKNOWN",
+        "previous_baseline_s": null,
+        "previous_runs_s": [
+          30.193
+        ],
+        "verify_failures": [],
+        "methods": [
+          ""
+        ]
+      }
+    },
+    {
+      "file": "6d815089fb4095208754622b4c44a8f7-Carry_Bits_Fast_12.cnf.cnf.xz",
+      "family_tag": "factorization_circuit",
+      "expected_verdict": "SAT",
+      "nvars": 5892,
+      "nclauses": 23367,
+      "default": {
+        "solver": "synsat-default",
+        "verdict": "UNKNOWN",
+        "rep_statuses_raw": [
+          "TIMEOUT"
+        ],
+        "baseline_wall_s": null,
+        "runs_wall_s": [
+          60.024
+        ],
+        "rep_verify": [
+          "not-sat"
+        ],
+        "trust_tiers_rep": [
+          "unknown"
+        ],
+        "baseline_trust_tier": "unknown",
+        "cap_applied_s": 60,
+        "cap_source": "manifest:default",
+        "cap_manifest_s": 60,
+        "timeout_cap_s": 60,
+        "timeout_cap_used_s": null,
+        "median_of_3": false,
+        "rep_disagree": false,
+        "previous_verdict": "UNKNOWN",
+        "previous_baseline_s": null,
+        "previous_runs_s": [
+          60.027
+        ],
+        "verify_failures": [],
+        "methods": [
+          ""
+        ]
+      },
+      "competitive": {
+        "solver": "synsat-competitive",
+        "verdict": "SAT",
+        "rep_statuses_raw": [
+          "SAT",
+          "SAT",
+          "SAT"
+        ],
+        "baseline_wall_s": 2.5,
+        "runs_wall_s": [
+          2.531,
+          2.49,
+          2.5
+        ],
+        "rep_verify": [
+          "ok",
+          "ok",
+          "ok"
+        ],
+        "trust_tiers_rep": [
+          "proof-backed",
+          "proof-backed",
+          "proof-backed"
+        ],
+        "baseline_trust_tier": "proof-backed",
+        "cap_applied_s": 60,
+        "cap_source": "manifest:competitive",
+        "cap_manifest_s": 60,
+        "timeout_cap_s": null,
+        "timeout_cap_used_s": null,
+        "median_of_3": true,
+        "rep_disagree": false,
+        "previous_verdict": "SAT",
+        "previous_baseline_s": 2.951,
+        "previous_runs_s": [
+          2.924,
+          2.951,
+          3.083
+        ],
+        "verify_failures": [],
+        "methods": [
+          "preprocessed-cdcl",
+          "preprocessed-cdcl",
+          "preprocessed-cdcl"
+        ]
+      }
+    },
+    {
+      "file": "15456f0d13b26f0b4b21525ef7d0d711-clique_n5_k10.sanitized.cnf.xz",
+      "family_tag": "symmetry_php",
+      "expected_verdict": "UNSAT",
+      "nvars": 450,
+      "nclauses": 20035,
+      "default": {
+        "solver": "synsat-default",
+        "verdict": "UNKNOWN",
+        "rep_statuses_raw": [
+          "TIMEOUT"
+        ],
+        "baseline_wall_s": null,
+        "runs_wall_s": [
+          30.019
+        ],
+        "rep_verify": [
+          "not-sat"
+        ],
+        "trust_tiers_rep": [
+          "unknown"
+        ],
+        "baseline_trust_tier": "unknown",
+        "cap_applied_s": 30,
+        "cap_source": "manifest:default",
+        "cap_manifest_s": 30,
+        "timeout_cap_s": 30,
+        "timeout_cap_used_s": null,
+        "median_of_3": false,
+        "rep_disagree": false,
+        "previous_verdict": "UNKNOWN",
+        "previous_baseline_s": null,
+        "previous_runs_s": [
+          30.023
+        ],
+        "verify_failures": [],
+        "methods": [
+          ""
+        ]
+      },
+      "competitive": {
+        "solver": "synsat-competitive",
+        "verdict": "UNSAT",
+        "rep_statuses_raw": [
+          "UNSAT",
+          "UNSAT",
+          "UNSAT"
+        ],
+        "baseline_wall_s": 2.11,
+        "runs_wall_s": [
+          2.058,
+          2.178,
+          2.11
+        ],
+        "rep_verify": [
+          "not-sat",
+          "not-sat",
+          "not-sat"
+        ],
+        "trust_tiers_rep": [
+          "unverified",
+          "unverified",
+          "unverified"
+        ],
+        "baseline_trust_tier": "unverified",
+        "cap_applied_s": 30,
+        "cap_source": "manifest:competitive",
+        "cap_manifest_s": 30,
+        "timeout_cap_s": null,
+        "timeout_cap_used_s": null,
+        "median_of_3": true,
+        "rep_disagree": false,
+        "previous_verdict": "UNSAT",
+        "previous_baseline_s": 2.681,
+        "previous_runs_s": [
+          2.656,
+          2.865,
+          2.681
+        ],
+        "verify_failures": [],
+        "methods": [
+          "satsuma-lane",
+          "satsuma-lane",
+          "satsuma-lane"
+        ]
+      }
+    },
+    {
+      "file": "805a742eb8b4e0df3561ca8e0670670b-homer20.shuffled.cnf.xz",
+      "family_tag": "symmetry_php",
+      "expected_verdict": "UNSAT",
+      "nvars": 440,
+      "nclauses": 4220,
+      "default": {
+        "solver": "synsat-default",
+        "verdict": "UNKNOWN",
+        "rep_statuses_raw": [
+          "TIMEOUT"
+        ],
+        "baseline_wall_s": null,
+        "runs_wall_s": [
+          30.024
+        ],
+        "rep_verify": [
+          "not-sat"
+        ],
+        "trust_tiers_rep": [
+          "unknown"
+        ],
+        "baseline_trust_tier": "unknown",
+        "cap_applied_s": 30,
+        "cap_source": "manifest:default",
+        "cap_manifest_s": 30,
+        "timeout_cap_s": 30,
+        "timeout_cap_used_s": null,
+        "median_of_3": false,
+        "rep_disagree": false,
+        "previous_verdict": "UNKNOWN",
+        "previous_baseline_s": null,
+        "previous_runs_s": [
+          30.023
+        ],
+        "verify_failures": [],
+        "methods": [
+          ""
+        ]
+      },
+      "competitive": {
+        "solver": "synsat-competitive",
+        "verdict": "UNSAT",
+        "rep_statuses_raw": [
+          "UNSAT",
+          "UNSAT",
+          "UNSAT"
+        ],
+        "baseline_wall_s": 0.061,
+        "runs_wall_s": [
+          0.062,
+          0.06,
+          0.061
+        ],
+        "rep_verify": [
+          "not-sat",
+          "not-sat",
+          "not-sat"
+        ],
+        "trust_tiers_rep": [
+          "unverified",
+          "unverified",
+          "unverified"
+        ],
+        "baseline_trust_tier": "unverified",
+        "cap_applied_s": 30,
+        "cap_source": "manifest:competitive",
+        "cap_manifest_s": 30,
+        "timeout_cap_s": null,
+        "timeout_cap_used_s": null,
+        "median_of_3": true,
+        "rep_disagree": false,
+        "previous_verdict": "UNSAT",
+        "previous_baseline_s": 0.122,
+        "previous_runs_s": [
+          0.109,
+          0.125,
+          0.122
+        ],
+        "verify_failures": [],
+        "methods": [
+          "satsuma-lane",
+          "satsuma-lane",
+          "satsuma-lane"
+        ]
+      }
+    },
+    {
+      "file": "e430acf720b63044e5c825a00a76b0eb-rphp_p25_r25.cnf.xz",
+      "family_tag": "symmetry_php",
+      "expected_verdict": "UNSAT",
+      "nvars": 1250,
+      "nclauses": 15375,
+      "default": {
+        "solver": "synsat-default",
+        "verdict": "UNKNOWN",
+        "rep_statuses_raw": [
+          "TIMEOUT"
+        ],
+        "baseline_wall_s": null,
+        "runs_wall_s": [
+          30.028
+        ],
+        "rep_verify": [
+          "not-sat"
+        ],
+        "trust_tiers_rep": [
+          "unknown"
+        ],
+        "baseline_trust_tier": "unknown",
+        "cap_applied_s": 30,
+        "cap_source": "manifest:default",
+        "cap_manifest_s": 30,
+        "timeout_cap_s": 30,
+        "timeout_cap_used_s": null,
+        "median_of_3": false,
+        "rep_disagree": false,
+        "previous_verdict": "UNKNOWN",
+        "previous_baseline_s": null,
+        "previous_runs_s": [
+          30.089
+        ],
+        "verify_failures": [],
+        "methods": [
+          ""
+        ]
+      },
+      "competitive": {
+        "solver": "synsat-competitive",
+        "verdict": "UNSAT",
+        "rep_statuses_raw": [
+          "UNSAT",
+          "UNSAT",
+          "UNSAT"
+        ],
+        "baseline_wall_s": 0.157,
+        "runs_wall_s": [
+          0.157,
+          0.171,
+          0.14
+        ],
+        "rep_verify": [
+          "not-sat",
+          "not-sat",
+          "not-sat"
+        ],
+        "trust_tiers_rep": [
+          "unverified",
+          "unverified",
+          "unverified"
+        ],
+        "baseline_trust_tier": "unverified",
+        "cap_applied_s": 60,
+        "cap_source": "manifest:competitive",
+        "cap_manifest_s": 60,
+        "timeout_cap_s": null,
+        "timeout_cap_used_s": null,
+        "median_of_3": true,
+        "rep_disagree": false,
+        "previous_verdict": "UNSAT",
+        "previous_baseline_s": 0.187,
+        "previous_runs_s": [
+          0.187,
+          0.17,
+          0.204
+        ],
+        "verify_failures": [],
+        "methods": [
+          "satsuma-lane",
+          "satsuma-lane",
+          "satsuma-lane"
+        ]
+      }
+    },
+    {
+      "file": "f83424f869b61931d720f93e5a12df3c-php_sudoku_p20_h19.sanitized.cnf.xz",
+      "family_tag": "symmetry_php",
+      "expected_verdict": "UNSAT",
+      "nvars": 380,
+      "nclauses": 7050,
+      "default": {
+        "solver": "synsat-default",
+        "verdict": "UNKNOWN",
+        "rep_statuses_raw": [
+          "TIMEOUT"
+        ],
+        "baseline_wall_s": null,
+        "runs_wall_s": [
+          30.027
+        ],
+        "rep_verify": [
+          "not-sat"
+        ],
+        "trust_tiers_rep": [
+          "unknown"
+        ],
+        "baseline_trust_tier": "unknown",
+        "cap_applied_s": 30,
+        "cap_source": "manifest:default",
+        "cap_manifest_s": 30,
+        "timeout_cap_s": 30,
+        "timeout_cap_used_s": null,
+        "median_of_3": false,
+        "rep_disagree": false,
+        "previous_verdict": "UNKNOWN",
+        "previous_baseline_s": null,
+        "previous_runs_s": [
+          30.033
+        ],
+        "verify_failures": [],
+        "methods": [
+          ""
+        ]
+      },
+      "competitive": {
+        "solver": "synsat-competitive",
+        "verdict": "UNSAT",
+        "rep_statuses_raw": [
+          "UNSAT",
+          "UNSAT",
+          "UNSAT"
+        ],
+        "baseline_wall_s": 0.078,
+        "runs_wall_s": [
+          0.077,
+          0.108,
+          0.078
+        ],
+        "rep_verify": [
+          "not-sat",
+          "not-sat",
+          "not-sat"
+        ],
+        "trust_tiers_rep": [
+          "unverified",
+          "unverified",
+          "unverified"
+        ],
+        "baseline_trust_tier": "unverified",
+        "cap_applied_s": 60,
+        "cap_source": "manifest:competitive",
+        "cap_manifest_s": 60,
+        "timeout_cap_s": null,
+        "timeout_cap_used_s": null,
+        "median_of_3": true,
+        "rep_disagree": false,
+        "previous_verdict": "UNSAT",
+        "previous_baseline_s": 0.094,
+        "previous_runs_s": [
+          0.095,
+          0.094,
+          0.093
+        ],
+        "verify_failures": [],
+        "methods": [
+          "satsuma-lane",
+          "satsuma-lane",
+          "satsuma-lane"
+        ]
+      }
+    },
+    {
+      "file": "15e666a42158e3304fc3979de28a5e44-adv_gc_n200_k12_UNSAT_s42.sanitized.cnf.xz",
+      "family_tag": "crafted_graph",
+      "expected_verdict": "UNSAT",
+      "nvars": 4600,
+      "nclauses": 43812,
+      "default": {
+        "solver": "synsat-default",
+        "verdict": "UNKNOWN",
+        "rep_statuses_raw": [
+          "TIMEOUT"
+        ],
+        "baseline_wall_s": null,
+        "runs_wall_s": [
+          30.024
+        ],
+        "rep_verify": [
+          "not-sat"
+        ],
+        "trust_tiers_rep": [
+          "unknown"
+        ],
+        "baseline_trust_tier": "unknown",
+        "cap_applied_s": 30,
+        "cap_source": "manifest:default",
+        "cap_manifest_s": 30,
+        "timeout_cap_s": 30,
+        "timeout_cap_used_s": null,
+        "median_of_3": false,
+        "rep_disagree": false,
+        "previous_verdict": "UNKNOWN",
+        "previous_baseline_s": null,
+        "previous_runs_s": [
+          30.021
+        ],
+        "verify_failures": [],
+        "methods": [
+          ""
+        ]
+      },
+      "competitive": {
+        "solver": "synsat-competitive",
+        "verdict": "UNSAT",
+        "rep_statuses_raw": [
+          "UNSAT"
+        ],
+        "baseline_wall_s": 13.162,
+        "runs_wall_s": [
+          13.162
+        ],
+        "rep_verify": [
+          "not-sat"
+        ],
+        "trust_tiers_rep": [
+          "unverified"
+        ],
+        "baseline_trust_tier": "unverified",
+        "cap_applied_s": 60,
+        "cap_source": "manifest:competitive",
+        "cap_manifest_s": 60,
+        "timeout_cap_s": null,
+        "timeout_cap_used_s": null,
+        "median_of_3": false,
+        "rep_disagree": false,
+        "previous_verdict": "UNSAT",
+        "previous_baseline_s": 14.565,
+        "previous_runs_s": [
+          14.565
+        ],
+        "verify_failures": [],
+        "methods": [
+          "kissat-lane"
+        ]
+      }
+    },
+    {
+      "file": "1397d1d4d8d831069a2cdf911321da07-adv_gc_n300_k10_UNSAT_s42.sanitized.cnf.xz",
+      "family_tag": "crafted_graph",
+      "expected_verdict": "UNSAT",
+      "nvars": 5700,
+      "nclauses": 42890,
+      "default": {
+        "solver": "synsat-default",
+        "verdict": "UNSAT",
+        "rep_statuses_raw": [
+          "UNSAT"
+        ],
+        "baseline_wall_s": 39.465,
+        "runs_wall_s": [
+          39.465
+        ],
+        "rep_verify": [
+          "not-sat"
+        ],
+        "trust_tiers_rep": [
+          "unverified"
+        ],
+        "baseline_trust_tier": "unverified",
+        "cap_applied_s": 60,
+        "cap_source": "manifest:default",
+        "cap_manifest_s": 60,
+        "timeout_cap_s": null,
+        "timeout_cap_used_s": null,
+        "median_of_3": false,
+        "rep_disagree": false,
+        "previous_verdict": "UNSAT",
+        "previous_baseline_s": 43.391,
+        "previous_runs_s": [
+          43.391
+        ],
+        "verify_failures": [],
+        "methods": [
+          ""
+        ]
+      },
+      "competitive": {
+        "solver": "synsat-competitive",
+        "verdict": "UNSAT",
+        "rep_statuses_raw": [
+          "UNSAT",
+          "UNSAT",
+          "UNSAT"
+        ],
+        "baseline_wall_s": 1.765,
+        "runs_wall_s": [
+          1.729,
+          1.765,
+          1.81
+        ],
+        "rep_verify": [
+          "not-sat",
+          "not-sat",
+          "not-sat"
+        ],
+        "trust_tiers_rep": [
+          "unverified",
+          "unverified",
+          "unverified"
+        ],
+        "baseline_trust_tier": "unverified",
+        "cap_applied_s": 60,
+        "cap_source": "manifest:competitive",
+        "cap_manifest_s": 60,
+        "timeout_cap_s": null,
+        "timeout_cap_used_s": null,
+        "median_of_3": true,
+        "rep_disagree": false,
+        "previous_verdict": "UNSAT",
+        "previous_baseline_s": 2.041,
+        "previous_runs_s": [
+          2.071,
+          2.041,
+          2.023
+        ],
+        "verify_failures": [],
+        "methods": [
+          "binary-factor",
+          "binary-factor",
+          "binary-factor"
+        ]
+      }
+    },
+    {
+      "file": "1fac905143027e3bf0932c09f427aa15-adv_gc_n100_k10_UNSAT_s42.sanitized.cnf.xz",
+      "family_tag": "crafted_graph",
+      "expected_verdict": "UNSAT",
+      "nvars": 1900,
+      "nclauses": 14440,
+      "default": {
+        "solver": "synsat-default",
+        "verdict": "UNSAT",
+        "rep_statuses_raw": [
+          "UNSAT"
+        ],
+        "baseline_wall_s": 11.581,
+        "runs_wall_s": [
+          11.581
+        ],
+        "rep_verify": [
+          "not-sat"
+        ],
+        "trust_tiers_rep": [
+          "unverified"
+        ],
+        "baseline_trust_tier": "unverified",
+        "cap_applied_s": 60,
+        "cap_source": "manifest:default",
+        "cap_manifest_s": 60,
+        "timeout_cap_s": null,
+        "timeout_cap_used_s": null,
+        "median_of_3": false,
+        "rep_disagree": false,
+        "previous_verdict": "UNSAT",
+        "previous_baseline_s": 12.625,
+        "previous_runs_s": [
+          12.625
+        ],
+        "verify_failures": [],
+        "methods": [
+          ""
+        ]
+      },
+      "competitive": {
+        "solver": "synsat-competitive",
+        "verdict": "UNSAT",
+        "rep_statuses_raw": [
+          "UNSAT",
+          "UNSAT",
+          "UNSAT"
+        ],
+        "baseline_wall_s": 0.615,
+        "runs_wall_s": [
+          0.609,
+          0.655,
+          0.615
+        ],
+        "rep_verify": [
+          "not-sat",
+          "not-sat",
+          "not-sat"
+        ],
+        "trust_tiers_rep": [
+          "unverified",
+          "unverified",
+          "unverified"
+        ],
+        "baseline_trust_tier": "unverified",
+        "cap_applied_s": 60,
+        "cap_source": "manifest:competitive",
+        "cap_manifest_s": 60,
+        "timeout_cap_s": null,
+        "timeout_cap_used_s": null,
+        "median_of_3": true,
+        "rep_disagree": false,
+        "previous_verdict": "UNSAT",
+        "previous_baseline_s": 0.782,
+        "previous_runs_s": [
+          0.782,
+          0.866,
+          0.766
+        ],
+        "verify_failures": [],
+        "methods": [
+          "kissat-lane",
+          "kissat-lane",
+          "kissat-lane"
+        ]
+      }
+    },
+    {
+      "file": "33c8aca6a52d10e040da959439834d6a-SDP_96_14_3612.sanitized.cnf.xz",
+      "family_tag": "crafted_graph",
+      "expected_verdict": "SAT",
+      "nvars": 41734,
+      "nclauses": 62284,
+      "default": {
+        "solver": "synsat-default",
+        "verdict": "UNKNOWN",
+        "rep_statuses_raw": [
+          "TIMEOUT"
+        ],
+        "baseline_wall_s": null,
+        "runs_wall_s": [
+          30.025
+        ],
+        "rep_verify": [
+          "not-sat"
+        ],
+        "trust_tiers_rep": [
+          "unknown"
+        ],
+        "baseline_trust_tier": "unknown",
+        "cap_applied_s": 30,
+        "cap_source": "manifest:default",
+        "cap_manifest_s": 30,
+        "timeout_cap_s": 30,
+        "timeout_cap_used_s": null,
+        "median_of_3": false,
+        "rep_disagree": false,
+        "previous_verdict": "UNKNOWN",
+        "previous_baseline_s": null,
+        "previous_runs_s": [
+          30.039
+        ],
+        "verify_failures": [],
+        "methods": [
+          ""
+        ]
+      },
+      "competitive": {
+        "solver": "synsat-competitive",
+        "verdict": "SAT",
+        "rep_statuses_raw": [
+          "SAT"
+        ],
+        "baseline_wall_s": 13.718,
+        "runs_wall_s": [
+          13.718
+        ],
+        "rep_verify": [
+          "ok"
+        ],
+        "trust_tiers_rep": [
+          "proof-backed"
+        ],
+        "baseline_trust_tier": "proof-backed",
+        "cap_applied_s": 60,
+        "cap_source": "manifest:competitive",
+        "cap_manifest_s": 60,
+        "timeout_cap_s": null,
+        "timeout_cap_used_s": null,
+        "median_of_3": false,
+        "rep_disagree": false,
+        "previous_verdict": "SAT",
+        "previous_baseline_s": 14.92,
+        "previous_runs_s": [
+          14.92
+        ],
+        "verify_failures": [],
+        "methods": [
+          "kissat-lane"
+        ]
+      }
+    },
+    {
+      "file": "37fa67bd34cc613f3fc6954cdee943c1-SDP_106_15_2616.sanitized.cnf.xz",
+      "family_tag": "crafted_graph",
+      "expected_verdict": "SAT",
+      "nvars": 52675,
+      "nclauses": 78594,
+      "default": {
+        "solver": "synsat-default",
+        "verdict": "UNKNOWN",
+        "rep_statuses_raw": [
+          "TIMEOUT"
+        ],
+        "baseline_wall_s": null,
+        "runs_wall_s": [
+          30.029
+        ],
+        "rep_verify": [
+          "not-sat"
+        ],
+        "trust_tiers_rep": [
+          "unknown"
+        ],
+        "baseline_trust_tier": "unknown",
+        "cap_applied_s": 30,
+        "cap_source": "manifest:default",
+        "cap_manifest_s": 30,
+        "timeout_cap_s": 30,
+        "timeout_cap_used_s": null,
+        "median_of_3": false,
+        "rep_disagree": false,
+        "previous_verdict": "UNKNOWN",
+        "previous_baseline_s": null,
+        "previous_runs_s": [
+          30.051
+        ],
+        "verify_failures": [],
+        "methods": [
+          ""
+        ]
+      },
+      "competitive": {
+        "solver": "synsat-competitive",
+        "verdict": "UNKNOWN",
+        "rep_statuses_raw": [
+          "TIMEOUT"
+        ],
+        "baseline_wall_s": null,
+        "runs_wall_s": [
+          30.227
+        ],
+        "rep_verify": [
+          "not-sat"
+        ],
+        "trust_tiers_rep": [
+          "unknown"
+        ],
+        "baseline_trust_tier": "unknown",
+        "cap_applied_s": 30,
+        "cap_source": "manifest:competitive",
+        "cap_manifest_s": 30,
+        "timeout_cap_s": 30,
+        "timeout_cap_used_s": null,
+        "median_of_3": false,
+        "rep_disagree": false,
+        "previous_verdict": "UNKNOWN",
+        "previous_baseline_s": null,
+        "previous_runs_s": [
+          30.198
+        ],
+        "verify_failures": [],
+        "methods": [
+          ""
+        ]
+      }
+    },
+    {
+      "file": "09637d3bd641b4d733666a862e8918ea-mrpp_8x8_20_14.cnf.xz",
+      "family_tag": "crafted_graph",
+      "expected_verdict": "SAT",
+      "nvars": 12662,
+      "nclauses": 102387,
+      "default": {
+        "solver": "synsat-default",
+        "verdict": "SAT",
+        "rep_statuses_raw": [
+          "SAT",
+          "SAT",
+          "SAT"
+        ],
+        "baseline_wall_s": 6.28,
+        "runs_wall_s": [
+          6.453,
+          6.197,
+          6.28
+        ],
+        "rep_verify": [
+          "ok",
+          "ok",
+          "ok"
+        ],
+        "trust_tiers_rep": [
+          "proof-backed",
+          "proof-backed",
+          "proof-backed"
+        ],
+        "baseline_trust_tier": "proof-backed",
+        "cap_applied_s": 60,
+        "cap_source": "manifest:default",
+        "cap_manifest_s": 60,
+        "timeout_cap_s": null,
+        "timeout_cap_used_s": null,
+        "median_of_3": true,
+        "rep_disagree": false,
+        "previous_verdict": "SAT",
+        "previous_baseline_s": 7.745,
+        "previous_runs_s": [
+          7.745,
+          7.393,
+          7.884
+        ],
+        "verify_failures": [],
+        "methods": [
+          "",
+          "",
+          ""
+        ]
+      },
+      "competitive": {
+        "solver": "synsat-competitive",
+        "verdict": "SAT",
+        "rep_statuses_raw": [
+          "SAT",
+          "SAT",
+          "SAT"
+        ],
+        "baseline_wall_s": 6.323,
+        "runs_wall_s": [
+          6.323,
+          6.422,
+          6.31
+        ],
+        "rep_verify": [
+          "ok",
+          "ok",
+          "ok"
+        ],
+        "trust_tiers_rep": [
+          "proof-backed",
+          "proof-backed",
+          "proof-backed"
+        ],
+        "baseline_trust_tier": "proof-backed",
+        "cap_applied_s": 60,
+        "cap_source": "manifest:competitive",
+        "cap_manifest_s": 60,
+        "timeout_cap_s": null,
+        "timeout_cap_used_s": null,
+        "median_of_3": true,
+        "rep_disagree": false,
+        "previous_verdict": "SAT",
+        "previous_baseline_s": 7.217,
+        "previous_runs_s": [
+          7.727,
+          7.217,
+          6.116
+        ],
+        "verify_failures": [],
+        "methods": [
+          "seqbest-cdcl",
+          "seqbest-cdcl",
+          "seqbest-cdcl"
+        ]
+      }
+    },
+    {
+      "file": "117b99ffa16d21cb4ccb1c66829b0c7e-adv_gc_n50_k14_UNSAT_s42.sanitized.cnf.xz",
+      "family_tag": "crafted_graph",
+      "expected_verdict": "UNSAT",
+      "nvars": 1350,
+      "nclauses": 15166,
+      "default": {
+        "solver": "synsat-default",
+        "verdict": "UNKNOWN",
+        "rep_statuses_raw": [
+          "TIMEOUT"
+        ],
+        "baseline_wall_s": null,
+        "runs_wall_s": [
+          30.019
+        ],
+        "rep_verify": [
+          "not-sat"
+        ],
+        "trust_tiers_rep": [
+          "unknown"
+        ],
+        "baseline_trust_tier": "unknown",
+        "cap_applied_s": 30,
+        "cap_source": "manifest:default",
+        "cap_manifest_s": 30,
+        "timeout_cap_s": 30,
+        "timeout_cap_used_s": null,
+        "median_of_3": false,
+        "rep_disagree": false,
+        "previous_verdict": "UNKNOWN",
+        "previous_baseline_s": null,
+        "previous_runs_s": [
+          30.031
+        ],
+        "verify_failures": [],
+        "methods": [
+          ""
+        ]
+      },
+      "competitive": {
+        "solver": "synsat-competitive",
+        "verdict": "UNKNOWN",
+        "rep_statuses_raw": [
+          "TIMEOUT"
+        ],
+        "baseline_wall_s": null,
+        "runs_wall_s": [
+          30.065
+        ],
+        "rep_verify": [
+          "not-sat"
+        ],
+        "trust_tiers_rep": [
+          "unknown"
+        ],
+        "baseline_trust_tier": "unknown",
+        "cap_applied_s": 30,
+        "cap_source": "manifest:competitive",
+        "cap_manifest_s": 30,
+        "timeout_cap_s": 30,
+        "timeout_cap_used_s": null,
+        "median_of_3": false,
+        "rep_disagree": false,
+        "previous_verdict": "UNKNOWN",
+        "previous_baseline_s": null,
+        "previous_runs_s": [
+          30.054
+        ],
+        "verify_failures": [],
+        "methods": [
+          ""
+        ]
+      }
+    },
+    {
+      "file": "2b8cac8e1f5cad04696004e7fbf5cf2e-ntil-90d-34.sanitized.cnf.xz",
+      "family_tag": "industrial_scheduling",
+      "expected_verdict": "SAT",
+      "nvars": 289,
+      "nclauses": 242594,
+      "default": {
+        "solver": "synsat-default",
+        "verdict": "SAT",
+        "rep_statuses_raw": [
+          "SAT",
+          "SAT",
+          "SAT"
+        ],
+        "baseline_wall_s": 0.68,
+        "runs_wall_s": [
+          0.677,
+          0.68,
+          0.717
+        ],
+        "rep_verify": [
+          "ok",
+          "ok",
+          "ok"
+        ],
+        "trust_tiers_rep": [
+          "proof-backed",
+          "proof-backed",
+          "proof-backed"
+        ],
+        "baseline_trust_tier": "proof-backed",
+        "cap_applied_s": 60,
+        "cap_source": "manifest:default",
+        "cap_manifest_s": 60,
+        "timeout_cap_s": null,
+        "timeout_cap_used_s": null,
+        "median_of_3": true,
+        "rep_disagree": false,
+        "previous_verdict": "SAT",
+        "previous_baseline_s": 0.689,
+        "previous_runs_s": [
+          0.689,
+          0.665,
+          0.761
+        ],
+        "verify_failures": [],
+        "methods": [
+          "",
+          "",
+          ""
+        ]
+      },
+      "competitive": {
+        "solver": "synsat-competitive",
+        "verdict": "SAT",
+        "rep_statuses_raw": [
+          "SAT",
+          "SAT",
+          "SAT"
+        ],
+        "baseline_wall_s": 0.966,
+        "runs_wall_s": [
+          0.99,
+          0.966,
+          0.935
+        ],
+        "rep_verify": [
+          "ok",
+          "ok",
+          "ok"
+        ],
+        "trust_tiers_rep": [
+          "proof-backed",
+          "proof-backed",
+          "proof-backed"
+        ],
+        "baseline_trust_tier": "proof-backed",
+        "cap_applied_s": 60,
+        "cap_source": "manifest:competitive",
+        "cap_manifest_s": 60,
+        "timeout_cap_s": null,
+        "timeout_cap_used_s": null,
+        "median_of_3": true,
+        "rep_disagree": false,
+        "previous_verdict": "SAT",
+        "previous_baseline_s": 0.928,
+        "previous_runs_s": [
+          0.885,
+          0.928,
+          0.981
+        ],
+        "verify_failures": [],
+        "methods": [
+          "default-clone",
+          "default-clone",
+          "default-clone"
+        ]
+      }
+    },
+    {
+      "file": "5faba478cb08194407b5ec957ab08599-schooltt-5-7-11-2-4-1.4-2.6-0.8-0.9-seed2.sanitized.cnf.xz",
+      "family_tag": "industrial_scheduling",
+      "expected_verdict": "SAT",
+      "nvars": 70581,
+      "nclauses": 1424854,
+      "default": {
+        "solver": "synsat-default",
+        "verdict": "UNKNOWN",
+        "rep_statuses_raw": [
+          "TIMEOUT"
+        ],
+        "baseline_wall_s": null,
+        "runs_wall_s": [
+          30.056
+        ],
+        "rep_verify": [
+          "not-sat"
+        ],
+        "trust_tiers_rep": [
+          "unknown"
+        ],
+        "baseline_trust_tier": "unknown",
+        "cap_applied_s": 30,
+        "cap_source": "manifest:default",
+        "cap_manifest_s": 30,
+        "timeout_cap_s": 30,
+        "timeout_cap_used_s": null,
+        "median_of_3": false,
+        "rep_disagree": false,
+        "previous_verdict": "UNKNOWN",
+        "previous_baseline_s": null,
+        "previous_runs_s": [
+          30.058
+        ],
+        "verify_failures": [],
+        "methods": [
+          ""
+        ]
+      },
+      "competitive": {
+        "solver": "synsat-competitive",
+        "verdict": "SAT",
+        "rep_statuses_raw": [
+          "SAT"
+        ],
+        "baseline_wall_s": 16.844,
+        "runs_wall_s": [
+          16.844
+        ],
+        "rep_verify": [
+          "ok"
+        ],
+        "trust_tiers_rep": [
+          "proof-backed"
+        ],
+        "baseline_trust_tier": "proof-backed",
+        "cap_applied_s": 30,
+        "cap_source": "manifest:competitive",
+        "cap_manifest_s": 30,
+        "timeout_cap_s": null,
+        "timeout_cap_used_s": null,
+        "median_of_3": false,
+        "rep_disagree": false,
+        "previous_verdict": "SAT",
+        "previous_baseline_s": 17.755,
+        "previous_runs_s": [
+          17.755
+        ],
+        "verify_failures": [],
+        "methods": [
+          "kissat-lane"
+        ]
+      }
+    },
+    {
+      "file": "6add7e416c1126607afeb2666af330ac-constraints_16_0.5_1.sanitized.cnf.xz",
+      "family_tag": "industrial_scheduling",
+      "expected_verdict": "UNSAT",
+      "nvars": 2240,
+      "nclauses": 53398,
+      "default": {
+        "solver": "synsat-default",
+        "verdict": "UNKNOWN",
+        "rep_statuses_raw": [
+          "TIMEOUT"
+        ],
+        "baseline_wall_s": null,
+        "runs_wall_s": [
+          30.018
+        ],
+        "rep_verify": [
+          "not-sat"
+        ],
+        "trust_tiers_rep": [
+          "unknown"
+        ],
+        "baseline_trust_tier": "unknown",
+        "cap_applied_s": 30,
+        "cap_source": "manifest:default",
+        "cap_manifest_s": 30,
+        "timeout_cap_s": 30,
+        "timeout_cap_used_s": null,
+        "median_of_3": false,
+        "rep_disagree": false,
+        "previous_verdict": "UNKNOWN",
+        "previous_baseline_s": null,
+        "previous_runs_s": [
+          30.021
+        ],
+        "verify_failures": [],
+        "methods": [
+          ""
+        ]
+      },
+      "competitive": {
+        "solver": "synsat-competitive",
+        "verdict": "UNKNOWN",
+        "rep_statuses_raw": [
+          "TIMEOUT"
+        ],
+        "baseline_wall_s": null,
+        "runs_wall_s": [
+          30.141
+        ],
+        "rep_verify": [
+          "not-sat"
+        ],
+        "trust_tiers_rep": [
+          "unknown"
+        ],
+        "baseline_trust_tier": "unknown",
+        "cap_applied_s": 30,
+        "cap_source": "manifest:competitive",
+        "cap_manifest_s": 30,
+        "timeout_cap_s": 30,
+        "timeout_cap_used_s": null,
+        "median_of_3": false,
+        "rep_disagree": false,
+        "previous_verdict": "UNKNOWN",
+        "previous_baseline_s": null,
+        "previous_runs_s": [
+          30.123
+        ],
+        "verify_failures": [],
+        "methods": [
+          ""
+        ]
+      }
+    },
+    {
+      "file": "8db998d5fd64f85a1847115208f73873-Medium-result_b14.af_285.sanitized.cnf.xz",
+      "family_tag": "industrial_scheduling",
+      "expected_verdict": "SAT",
+      "nvars": 4165,
+      "nclauses": 7173053,
+      "default": {
+        "solver": "synsat-default",
+        "verdict": "SAT",
+        "rep_statuses_raw": [
+          "SAT",
+          "SAT",
+          "SAT"
+        ],
+        "baseline_wall_s": 1.138,
+        "runs_wall_s": [
+          1.116,
+          1.138,
+          1.21
+        ],
+        "rep_verify": [
+          "ok",
+          "ok",
+          "ok"
+        ],
+        "trust_tiers_rep": [
+          "proof-backed",
+          "proof-backed",
+          "proof-backed"
+        ],
+        "baseline_trust_tier": "proof-backed",
+        "cap_applied_s": 60,
+        "cap_source": "manifest:default",
+        "cap_manifest_s": 60,
+        "timeout_cap_s": null,
+        "timeout_cap_used_s": null,
+        "median_of_3": true,
+        "rep_disagree": false,
+        "previous_verdict": "SAT",
+        "previous_baseline_s": 1.243,
+        "previous_runs_s": [
+          1.243,
+          1.334,
+          1.235
+        ],
+        "verify_failures": [],
+        "methods": [
+          "",
+          "",
+          ""
+        ]
+      },
+      "competitive": {
+        "solver": "synsat-competitive",
+        "verdict": "SAT",
+        "rep_statuses_raw": [
+          "SAT",
+          "SAT",
+          "SAT"
+        ],
+        "baseline_wall_s": 4.009,
+        "runs_wall_s": [
+          4.009,
+          3.968,
+          4.046
+        ],
+        "rep_verify": [
+          "ok",
+          "ok",
+          "ok"
+        ],
+        "trust_tiers_rep": [
+          "proof-backed",
+          "proof-backed",
+          "proof-backed"
+        ],
+        "baseline_trust_tier": "proof-backed",
+        "cap_applied_s": 60,
+        "cap_source": "manifest:competitive",
+        "cap_manifest_s": 60,
+        "timeout_cap_s": null,
+        "timeout_cap_used_s": null,
+        "median_of_3": true,
+        "rep_disagree": false,
+        "previous_verdict": "SAT",
+        "previous_baseline_s": 7.902,
+        "previous_runs_s": [
+          7.418,
+          7.902,
+          7.976
+        ],
+        "verify_failures": [],
+        "methods": [
+          "kissat-lane",
+          "kissat-lane",
+          "kissat-lane"
+        ]
+      }
+    },
+    {
+      "file": "af8248aa34c4803bfc0add954cf2e620-sembuster_4200.af_72.sanitized.cnf.xz",
+      "family_tag": "industrial_scheduling",
+      "expected_verdict": "SAT",
+      "nvars": 8400,
+      "nclauses": 3941000,
+      "default": {
+        "solver": "synsat-default",
+        "verdict": "SAT",
+        "rep_statuses_raw": [
+          "SAT",
+          "SAT",
+          "SAT"
+        ],
+        "baseline_wall_s": 0.722,
+        "runs_wall_s": [
+          0.728,
+          0.722,
+          0.72
+        ],
+        "rep_verify": [
+          "ok",
+          "ok",
+          "ok"
+        ],
+        "trust_tiers_rep": [
+          "proof-backed",
+          "proof-backed",
+          "proof-backed"
+        ],
+        "baseline_trust_tier": "proof-backed",
+        "cap_applied_s": 60,
+        "cap_source": "manifest:default",
+        "cap_manifest_s": 60,
+        "timeout_cap_s": null,
+        "timeout_cap_used_s": null,
+        "median_of_3": true,
+        "rep_disagree": false,
+        "previous_verdict": "SAT",
+        "previous_baseline_s": 0.898,
+        "previous_runs_s": [
+          0.898,
+          0.825,
+          1.032
+        ],
+        "verify_failures": [],
+        "methods": [
+          "",
+          "",
+          ""
+        ]
+      },
+      "competitive": {
+        "solver": "synsat-competitive",
+        "verdict": "SAT",
+        "rep_statuses_raw": [
+          "SAT",
+          "SAT",
+          "SAT"
+        ],
+        "baseline_wall_s": 2.36,
+        "runs_wall_s": [
+          2.36,
+          2.465,
+          2.348
+        ],
+        "rep_verify": [
+          "ok",
+          "ok",
+          "ok"
+        ],
+        "trust_tiers_rep": [
+          "proof-backed",
+          "proof-backed",
+          "proof-backed"
+        ],
+        "baseline_trust_tier": "proof-backed",
+        "cap_applied_s": 60,
+        "cap_source": "manifest:competitive",
+        "cap_manifest_s": 60,
+        "timeout_cap_s": null,
+        "timeout_cap_used_s": null,
+        "median_of_3": true,
+        "rep_disagree": false,
+        "previous_verdict": "SAT",
+        "previous_baseline_s": 5.816,
+        "previous_runs_s": [
+          5.816,
+          5.565,
+          5.926
+        ],
+        "verify_failures": [],
+        "methods": [
+          "seqbest-cdcl",
+          "seqbest-cdcl",
+          "seqbest-cdcl"
+        ]
+      }
+    },
+    {
+      "file": "2bb63853a9b8b9b9327a142210a9f437-Medium-result_b30.af_61.sanitized.cnf.xz",
+      "family_tag": "industrial_scheduling",
+      "expected_verdict": "SAT",
+      "nvars": 3896,
+      "nclauses": 2918848,
+      "default": {
+        "solver": "synsat-default",
+        "verdict": "SAT",
+        "rep_statuses_raw": [
+          "SAT",
+          "SAT",
+          "SAT"
+        ],
+        "baseline_wall_s": 0.621,
+        "runs_wall_s": [
+          0.635,
+          0.621,
+          0.619
+        ],
+        "rep_verify": [
+          "ok",
+          "ok",
+          "ok"
+        ],
+        "trust_tiers_rep": [
+          "proof-backed",
+          "proof-backed",
+          "proof-backed"
+        ],
+        "baseline_trust_tier": "proof-backed",
+        "cap_applied_s": 60,
+        "cap_source": "manifest:default",
+        "cap_manifest_s": 60,
+        "timeout_cap_s": null,
+        "timeout_cap_used_s": null,
+        "median_of_3": true,
+        "rep_disagree": false,
+        "previous_verdict": "SAT",
+        "previous_baseline_s": 0.906,
+        "previous_runs_s": [
+          0.998,
+          0.905,
+          0.906
+        ],
+        "verify_failures": [],
+        "methods": [
+          "",
+          "",
+          ""
+        ]
+      },
+      "competitive": {
+        "solver": "synsat-competitive",
+        "verdict": "SAT",
+        "rep_statuses_raw": [
+          "SAT",
+          "SAT",
+          "SAT"
+        ],
+        "baseline_wall_s": 1.866,
+        "runs_wall_s": [
+          1.848,
+          1.897,
+          1.866
+        ],
+        "rep_verify": [
+          "ok",
+          "ok",
+          "ok"
+        ],
+        "trust_tiers_rep": [
+          "proof-backed",
+          "proof-backed",
+          "proof-backed"
+        ],
+        "baseline_trust_tier": "proof-backed",
+        "cap_applied_s": 60,
+        "cap_source": "manifest:competitive",
+        "cap_manifest_s": 60,
+        "timeout_cap_s": null,
+        "timeout_cap_used_s": null,
+        "median_of_3": true,
+        "rep_disagree": false,
+        "previous_verdict": "SAT",
+        "previous_baseline_s": 1.994,
+        "previous_runs_s": [
+          2.122,
+          1.994,
+          1.953
+        ],
+        "verify_failures": [],
+        "methods": [
+          "seqbest-cdcl",
+          "seqbest-cdcl",
+          "seqbest-cdcl"
+        ]
+      }
+    },
+    {
+      "file": "97af3e49faef7cf67794928b6690b67c-Medium-result_b29.af_78.sanitized.cnf.xz",
+      "family_tag": "trivial_sanity",
+      "expected_verdict": "SAT",
+      "nvars": 1180,
+      "nclauses": 635898,
+      "default": {
+        "solver": "synsat-default",
+        "verdict": "SAT",
+        "rep_statuses_raw": [
+          "SAT",
+          "SAT",
+          "SAT"
+        ],
+        "baseline_wall_s": 0.105,
+        "runs_wall_s": [
+          0.098,
+          0.107,
+          0.105
+        ],
+        "rep_verify": [
+          "ok",
+          "ok",
+          "ok"
+        ],
+        "trust_tiers_rep": [
+          "proof-backed",
+          "proof-backed",
+          "proof-backed"
+        ],
+        "baseline_trust_tier": "proof-backed",
+        "cap_applied_s": 60,
+        "cap_source": "manifest:default",
+        "cap_manifest_s": 60,
+        "timeout_cap_s": null,
+        "timeout_cap_used_s": null,
+        "median_of_3": true,
+        "rep_disagree": false,
+        "previous_verdict": "SAT",
+        "previous_baseline_s": 0.112,
+        "previous_runs_s": [
+          0.11,
+          0.112,
+          0.119
+        ],
+        "verify_failures": [],
+        "methods": [
+          "",
+          "",
+          ""
+        ]
+      },
+      "competitive": {
+        "solver": "synsat-competitive",
+        "verdict": "SAT",
+        "rep_statuses_raw": [
+          "SAT",
+          "SAT",
+          "SAT"
+        ],
+        "baseline_wall_s": 0.367,
+        "runs_wall_s": [
+          0.367,
+          0.369,
+          0.358
+        ],
+        "rep_verify": [
+          "ok",
+          "ok",
+          "ok"
+        ],
+        "trust_tiers_rep": [
+          "proof-backed",
+          "proof-backed",
+          "proof-backed"
+        ],
+        "baseline_trust_tier": "proof-backed",
+        "cap_applied_s": 60,
+        "cap_source": "manifest:competitive",
+        "cap_manifest_s": 60,
+        "timeout_cap_s": null,
+        "timeout_cap_used_s": null,
+        "median_of_3": true,
+        "rep_disagree": false,
+        "previous_verdict": "SAT",
+        "previous_baseline_s": 0.408,
+        "previous_runs_s": [
+          0.396,
+          0.408,
+          0.425
+        ],
+        "verify_failures": [],
+        "methods": [
+          "seqbest-cdcl",
+          "default-clone",
+          "default-clone"
+        ]
+      }
+    },
+    {
+      "file": "e1292f8d651e022362630d34fef69312-Medium-result_b30.af_80.sanitized.cnf.xz",
+      "family_tag": "trivial_sanity",
+      "expected_verdict": "SAT",
+      "nvars": 1948,
+      "nclauses": 1458450,
+      "default": {
+        "solver": "synsat-default",
+        "verdict": "SAT",
+        "rep_statuses_raw": [
+          "SAT",
+          "SAT",
+          "SAT"
+        ],
+        "baseline_wall_s": 0.232,
+        "runs_wall_s": [
+          0.232,
+          0.229,
+          0.241
+        ],
+        "rep_verify": [
+          "ok",
+          "ok",
+          "ok"
+        ],
+        "trust_tiers_rep": [
+          "proof-backed",
+          "proof-backed",
+          "proof-backed"
+        ],
+        "baseline_trust_tier": "proof-backed",
+        "cap_applied_s": 60,
+        "cap_source": "manifest:default",
+        "cap_manifest_s": 60,
+        "timeout_cap_s": null,
+        "timeout_cap_used_s": null,
+        "median_of_3": true,
+        "rep_disagree": false,
+        "previous_verdict": "SAT",
+        "previous_baseline_s": 0.243,
+        "previous_runs_s": [
+          0.255,
+          0.243,
+          0.241
+        ],
+        "verify_failures": [],
+        "methods": [
+          "",
+          "",
+          ""
+        ]
+      },
+      "competitive": {
+        "solver": "synsat-competitive",
+        "verdict": "SAT",
+        "rep_statuses_raw": [
+          "SAT",
+          "SAT",
+          "SAT"
+        ],
+        "baseline_wall_s": 0.924,
+        "runs_wall_s": [
+          0.916,
+          0.924,
+          0.929
+        ],
+        "rep_verify": [
+          "ok",
+          "ok",
+          "ok"
+        ],
+        "trust_tiers_rep": [
+          "proof-backed",
+          "proof-backed",
+          "proof-backed"
+        ],
+        "baseline_trust_tier": "proof-backed",
+        "cap_applied_s": 60,
+        "cap_source": "manifest:competitive",
+        "cap_manifest_s": 60,
+        "timeout_cap_s": null,
+        "timeout_cap_used_s": null,
+        "median_of_3": true,
+        "rep_disagree": false,
+        "previous_verdict": "SAT",
+        "previous_baseline_s": 1.028,
+        "previous_runs_s": [
+          0.979,
+          1.073,
+          1.028
+        ],
+        "verify_failures": [],
+        "methods": [
+          "default-clone",
+          "default-clone",
+          "seqbest-cdcl"
+        ]
+      }
+    },
+    {
+      "file": "9ef9243ff051b32795890fccd6c3f6b2-sum_of_3_cubes_50_bits_91.cnf.xz",
+      "family_tag": "trivial_sanity",
+      "expected_verdict": "SAT",
+      "nvars": 43977,
+      "nclauses": 215320,
+      "default": {
+        "solver": "synsat-default",
+        "verdict": "SAT",
+        "rep_statuses_raw": [
+          "SAT",
+          "SAT",
+          "SAT"
+        ],
+        "baseline_wall_s": 1.46,
+        "runs_wall_s": [
+          1.489,
+          1.46,
+          1.458
+        ],
+        "rep_verify": [
+          "ok",
+          "ok",
+          "ok"
+        ],
+        "trust_tiers_rep": [
+          "proof-backed",
+          "proof-backed",
+          "proof-backed"
+        ],
+        "baseline_trust_tier": "proof-backed",
+        "cap_applied_s": 60,
+        "cap_source": "manifest:default",
+        "cap_manifest_s": 60,
+        "timeout_cap_s": null,
+        "timeout_cap_used_s": null,
+        "median_of_3": true,
+        "rep_disagree": false,
+        "previous_verdict": "SAT",
+        "previous_baseline_s": 1.674,
+        "previous_runs_s": [
+          1.647,
+          1.674,
+          1.721
+        ],
+        "verify_failures": [],
+        "methods": [
+          "",
+          "",
+          ""
+        ]
+      },
+      "competitive": {
+        "solver": "synsat-competitive",
+        "verdict": "SAT",
+        "rep_statuses_raw": [
+          "SAT",
+          "SAT",
+          "SAT"
+        ],
+        "baseline_wall_s": 1.683,
+        "runs_wall_s": [
+          1.683,
+          1.671,
+          1.72
+        ],
+        "rep_verify": [
+          "ok",
+          "ok",
+          "ok"
+        ],
+        "trust_tiers_rep": [
+          "proof-backed",
+          "proof-backed",
+          "proof-backed"
+        ],
+        "baseline_trust_tier": "proof-backed",
+        "cap_applied_s": 60,
+        "cap_source": "manifest:competitive",
+        "cap_manifest_s": 60,
+        "timeout_cap_s": null,
+        "timeout_cap_used_s": null,
+        "median_of_3": true,
+        "rep_disagree": false,
+        "previous_verdict": "SAT",
+        "previous_baseline_s": 2.126,
+        "previous_runs_s": [
+          2.126,
+          1.998,
+          2.857
+        ],
+        "verify_failures": [],
+        "methods": [
+          "default-clone",
+          "default-clone",
+          "default-clone"
+        ]
+      }
+    },
+    {
+      "file": "6cd46641ebd4c840b8f116d14ca17dfd-sembuster_7500.af_74.sanitized.cnf.xz",
+      "family_tag": "trivial_sanity",
+      "expected_verdict": "SAT",
+      "nvars": 7500,
+      "nclauses": 6265000,
+      "default": {
+        "solver": "synsat-default",
+        "verdict": "SAT",
+        "rep_statuses_raw": [
+          "SAT",
+          "SAT",
+          "SAT"
+        ],
+        "baseline_wall_s": 0.675,
+        "runs_wall_s": [
+          0.675,
+          0.676,
+          0.67
+        ],
+        "rep_verify": [
+          "ok",
+          "ok",
+          "ok"
+        ],
+        "trust_tiers_rep": [
+          "proof-backed",
+          "proof-backed",
+          "proof-backed"
+        ],
+        "baseline_trust_tier": "proof-backed",
+        "cap_applied_s": 60,
+        "cap_source": "manifest:default",
+        "cap_manifest_s": 60,
+        "timeout_cap_s": null,
+        "timeout_cap_used_s": null,
+        "median_of_3": true,
+        "rep_disagree": false,
+        "previous_verdict": "SAT",
+        "previous_baseline_s": 0.794,
+        "previous_runs_s": [
+          0.771,
+          0.794,
+          0.797
+        ],
+        "verify_failures": [],
+        "methods": [
+          "",
+          "",
+          ""
+        ]
+      },
+      "competitive": {
+        "solver": "synsat-competitive",
+        "verdict": "SAT",
+        "rep_statuses_raw": [
+          "SAT",
+          "SAT",
+          "SAT"
+        ],
+        "baseline_wall_s": 2.603,
+        "runs_wall_s": [
+          2.559,
+          2.659,
+          2.603
+        ],
+        "rep_verify": [
+          "ok",
+          "ok",
+          "ok"
+        ],
+        "trust_tiers_rep": [
+          "proof-backed",
+          "proof-backed",
+          "proof-backed"
+        ],
+        "baseline_trust_tier": "proof-backed",
+        "cap_applied_s": 60,
+        "cap_source": "manifest:competitive",
+        "cap_manifest_s": 60,
+        "timeout_cap_s": null,
+        "timeout_cap_used_s": null,
+        "median_of_3": true,
+        "rep_disagree": false,
+        "previous_verdict": "SAT",
+        "previous_baseline_s": 7.969,
+        "previous_runs_s": [
+          2.76,
+          7.969,
+          8.19
+        ],
+        "verify_failures": [],
+        "methods": [
+          "default-clone",
+          "seqbest-cdcl",
+          "default-clone"
+        ]
+      }
+    }
+  ]
+}
