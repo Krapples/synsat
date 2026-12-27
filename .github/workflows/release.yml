@@ -136,7 +136,7 @@ jobs:
           cmake --install build --prefix "$PWD/dist"
           cpack --config build/CPackConfig.cmake -G ${{ matrix.cpack_gen }} -B build
 
-      - name: Verify installed exe is XZ self-contained (Windows)
+      - name: Verify installed exe is self-contained and runs (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
@@ -156,8 +156,10 @@ jobs:
             if (-not (Test-Path "dist/bin/$dll")) { throw "$exe depends on $dll which is not bundled in dist/bin (liblzma must be statically linked)" }
           }
           Write-Host "self-containment ok: no unbundled liblzma DLL dependency (bundled: $($lzmaDlls -join ', '))"
-          & $exe "tests/data/xz_tiny.cnf.xz"
-          if ($LASTEXITCODE -ne 10) { throw "xz smoke run expected exit 10 (SAT), got $LASTEXITCODE" }
+          # Default synsat.exe is the C solver (cfull), which rejects .xz
+          # input; .xz is a C++-solver feature (SYNSAT_CPP_SOLVER=ON).
+          & $exe "examples/tiny_sat.cnf"
+          if ($LASTEXITCODE -ne 10) { throw "plain CNF smoke run expected exit 10 (SAT), got $LASTEXITCODE" }
 
       - name: Collect artifact and checksums (Linux)
         if: runner.os == 'Linux'
