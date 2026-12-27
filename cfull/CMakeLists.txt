@@ -119,4 +119,10 @@ if(BUILD_TESTING)
     INTERPROCEDURAL_OPTIMIZATION OFF
   )
   add_test(NAME test_cf_io COMMAND test_cf_io)
+  add_executable(test_cf_incremental tests/test_cf_incremental.c)
+  target_link_libraries(test_cf_incremental PRIVATE cfull_lib)
+  set_target_properties(test_cf_incremental PROPERTIES
+    INTERPROCEDURAL_OPTIMIZATION OFF
+  )
+  add_test(NAME test_cf_incremental COMMAND test_cf_incremental)
 endif()

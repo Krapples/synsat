@@ -15,18 +15,18 @@
  * model; the CLI (synsat_cfull) is single-solver-per-process by
  * construction. Shared mutable state found by audit (file:line as of this
  * contract; re-audit after refactors):
- *   - cf_solver.c:265 g_sort_ctx: the qsort comparator context pointer.
- *     Comparators cf_cmp_stamp (cf_solver.c:266), cf_cmp_int_worse
- *     (cf_solver.c:2115) and cf_cmp_activity_var (cf_solver.c:2131)
+ *   - cf_solver.c:311 g_sort_ctx: the qsort comparator context pointer.
+ *     Comparators cf_cmp_stamp (cf_solver.c:312), cf_cmp_int_worse
+ *     (cf_solver.c:2226) and cf_cmp_activity_var (cf_solver.c:2242)
  *     read it. Call sites save/restore it around qsort
- *     (cf_solver.c:272-275, 2158-2162, 2377-2380). The save/restore
+ *     (cf_solver.c:318-321, 2269-2273, 2488-2491). The save/restore
  *     pattern assumes no interleaving: a concurrent sort on another
  *     solver, or a nested sort, corrupts the context mid-comparison.
  *   - cf_vec.h:30-32 cfp_malloc/cfp_calloc/cfp_realloc: process-global
  *     allocator function pointers (defined cf_solver.c:35-37). Repointing
  *     them (the OOM-injection test does) is process-global and must not
  *     race with any concurrent solve.
- *   - cf_solver.c:1660-1661: cf_dwarf_toggles lazy env caches (function-
+ *   - cf_solver.c:1771-1772: cf_dwarf_toggles lazy env caches (function-
  *     local statics state/exact_v/cheap_v), initialized unsynchronized on
  *     first use; concurrent first calls race on the cache writes (values
  *     derive from the same environment, but the race is not sanctioned).
@@ -42,6 +42,9 @@
  * Environment variables are read via getenv/_dupenv_s (dwarf toggles,
  * SYNSAT_MAX_DECOMPRESSED_BYTES); mutating the process environment
  * concurrently with solves is the caller's responsibility.
+ * Phase 2a additions (assumption-core stamps/stacks, variable scopes,
+ * metadata scratch) are per-CfSolver fields; they add no new
+ * process-global mutable state.
  * No reentrancy refactor is planned; embedders needing parallelism run
  * one process per solver. */
 #ifndef CFULL_CF_SOLVER_H
@@ -71,9 +74,29 @@
 #endif
 
 enum { CF_RESULT_UNKNOWN = 0, CF_RESULT_SAT = 10, CF_RESULT_UNSAT = 20 };
+/* cf_solve_with_assumptions rejection (out-of-range literal / NULL buffer
+ * with n > 0 / NULL solver). Returned before any solver state change. */
+enum { CF_SOLVE_INVALID = -5 };
 enum { CF_TIER_CORE = 0, CF_TIER_ACTIVE = 1, CF_TIER_DISPOSABLE = 2 };
 enum { CF_VAR_INACTIVE = 0, CF_VAR_ACTIVE = 1, CF_VAR_REFERENCED = 2 };
-enum { CF_ORDER_CREATION = 0, CF_ORDER_REVERSE = 1 };
+enum { CF_ORDER_CREATION = 0, CF_ORDER_REVERSE = 1, CF_ORDER_ROLE_PRIORITY = 2 };
+
+/* Variable roles/scopes (cdcl VarRole/VariableScope, synsat.hpp:49-63).
+ * Stored per variable by cf_set_variable_scope; Unknown/-1/-1 defaults. */
+enum {
+  CF_ROLE_UNKNOWN = 0,
+  CF_ROLE_GATE_OPERATION = 1,
+  CF_ROLE_FANIN_SELECTOR = 2,
+  CF_ROLE_TRUTH_VALUE = 3,
+  CF_ROLE_GATE_ARGUMENT = 4,
+  CF_ROLE_READ_OR_USE = 5,
+  CF_ROLE_AUXILIARY = 6
+};
+typedef struct {
+  uint8_t role; /* CF_ROLE_* */
+  int32_t gate;
+  int32_t row;
+} CfVarScope;
 
 typedef struct {
   double recent_activity;
@@ -119,6 +142,8 @@ typedef struct CfSolver {
   CfBinaryStrengtheningLimits binary_strengthening;
   bool clause_shrinking;
   bool initial_polarity_positive;
+  bool synthesis_branching; /* role-multiplier scoring (synsat.hpp:780) */
+  bool scope_metadata_dirty; /* Scope-policy clause metadata is stale */
   uint64_t conflict_limit;
   uint64_t propagation_limit;
 #if defined(_WIN32)
@@ -142,6 +167,8 @@ typedef struct CfSolver {
   CfIntVec live_long_learned;
   CfClauseMeta* scope_meta; /* Scope policy only; len == clauses_len while active */
   size_t scope_meta_len, scope_meta_cap;
+  CfIntVec metadata_gates; /* compute_clause_metadata scratch (reused) */
+  CfIntVec metadata_rows;
   CfIntVec minimize_membership; /* int32 storing literal, truthy test */
   CfU8Vec literal_marks;
   CfU32Vec minimize_visit;
@@ -208,7 +235,15 @@ typedef struct CfSolver {
   CfI8Vec initial_phases; /* pending per-var phases; empty = unset
                              (synsat.hpp:1032 initial_phases_) */
   CfU8Vec variable_active;
+  CfVarScope* variable_scope; /* len == variable_count (grown in ensure) */
+  size_t variable_scope_len, variable_scope_cap;
   CfIntVec assumption_by_level;
+  CfIntVec assumption_core; /* core of last UNSAT-under-assumptions solve */
+  CfU32Vec core_seen;
+  uint32_t core_stamp;
+  CfU32Vec assumption_seen;
+  uint32_t assumption_stamp;
+  CfIntVec core_stack;
   CfIntVec model;
 
   /* VMTF queue */
@@ -342,6 +377,52 @@ CfStatus cf_ensure_variable(CfSolver* s, int32_t variable, bool active);
  * (CF_PROP_OOM) on terminal allocation/config failure. */
 int cf_solve(CfSolver* s);
 
+/* Solve under assumptions (cdcl Solver::solve(assumptions),
+ * synsat.cpp:3844-3887): assumption literals are pushed in order as
+ * decisions above level 0; 0 literals are skipped; an already-true
+ * assumption opens no level. Returns CF_RESULT_* (UNKNOWN on interrupt /
+ * per-solve limit), CF_PROP_OOM on terminal failure, or CF_SOLVE_INVALID
+ * for a NULL solver, (n > 0 && assumptions == NULL), or any literal with
+ * |lit| > CF_KMAX_VARIABLE (INT32_MIN included) -- the invalid form makes
+ * NO solver state change (cdcl throws before touching solve state). */
+int cf_solve_with_assumptions(CfSolver* s, const int32_t* assumptions, size_t n);
+
+/* Model / assumption core of the last solve (signed literals indexed by
+ * variable-1; Solver::model()/assumption_core(), synsat.hpp:559-560).
+ * cf_model is non-empty only after SAT; cf_assumption_core only after an
+ * UNSAT-under-assumptions solve (empty when the clauses alone refute, on
+ * SAT, and on UNKNOWN). Contents are in cdcl walk order (deduped by
+ * literal), NOT assumption order. Pointers stay valid until the next
+ * solve; out_len may be NULL. */
+const int32_t* cf_model(const CfSolver* s, size_t* out_len);
+const int32_t* cf_assumption_core(const CfSolver* s, size_t* out_len);
+
+/* Per-solve limits (Solver::set_limits, synsat.cpp:1869): 0 = unlimited.
+ * Counts are relative to each solve's start counters, so the setter may
+ * be re-armed between incremental solves (CEGAR remaining-budget). */
+void cf_set_limits(CfSolver* s, uint64_t conflict_limit, uint64_t propagation_limit);
+
+/* Variable active flag (Solver::set_variable_active, synsat.cpp:1846):
+ * 1-based; ensures the variable first. A Referenced variable (occurring
+ * in an added clause) keeps its flag -- the call is a CF_OK no-op.
+ * Inactive variables are excluded from branching but remain assignable
+ * via propagation, assumptions, and the model. */
+CfStatus cf_set_variable_active(CfSolver* s, int32_t variable, bool active);
+
+/* Variable scope (Solver::set_variable_scope, synsat.cpp:968): role is a
+ * CF_ROLE_* value (validated 0..6), gate/row arbitrary (C++ defaults -1).
+ * Ensures the variable first, stores the scope, refreshes the heap score
+ * in place (sifting under synthesis branching / RolePriority), and marks
+ * Scope-policy clause metadata dirty (recomputed once at next solve).
+ * variable <= 0 returns CF_INVALID with no state change (C++ is silent). */
+CfStatus cf_set_variable_scope(CfSolver* s, int32_t variable, int32_t role,
+                               int32_t gate, int32_t row);
+
+/* Synthesis branching (Solver::set_synthesis_branching, synsat.cpp:1133):
+ * enables per-role score multipliers in branching scores and rebuilds
+ * the heap. Off (default) leaves plain-activity scores bit-identical. */
+void cf_set_synthesis_branching(CfSolver* s, bool enabled);
+
 /* Test hooks (owned-API propagate oracle scenarios, plan 3.6.1). */
 int32_t cf_propagate_now(CfSolver* s);
 bool cf_enqueue_pub(CfSolver* s, int32_t literal, int32_t reason);
@@ -362,6 +443,7 @@ bool cf_trail_reserve_one(CfSolver* s);
 int32_t cf_literal_index_of(int32_t literal);
 bool cf_solver_is_interrupted(const CfSolver* s);
 void cf_solver_interrupt(CfSolver* s);
+void cf_clear_interrupt(CfSolver* s); /* Solver::clear_interrupt */
 
 #if defined(__clang__)
 #pragma clang diagnostic pop

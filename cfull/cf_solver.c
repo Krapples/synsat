@@ -90,6 +90,13 @@ bool cf_solver_is_interrupted(const CfSolver* s) {
   return atomic_load_explicit(&s->interrupted, memory_order_relaxed) != 0;
 #endif
 }
+void cf_clear_interrupt(CfSolver* s) {
+#if defined(_WIN32)
+  _InterlockedExchange(&s->interrupted, 0);
+#else
+  atomic_store_explicit(&s->interrupted, 0, memory_order_relaxed);
+#endif
+}
 
 static int64_t cf_abs64(int32_t lit) { int64_t v = lit; return v < 0 ? -v : v; }
 static int32_t cf_abs_lit(int32_t lit) { return (int32_t)cf_abs64(lit); }
@@ -111,11 +118,50 @@ int32_t cf_literal_value_pub(const CfSolver* s, int32_t literal) { return cf_lit
 int cf_decision_level_pub(const CfSolver* s) { return cf_decision_level(s); }
 
 /* ---------- heap ---------- */
+/* synsat.cpp:493-504 role_multiplier (Unknown/default 1.00). Applied only
+ * under synthesis branching (synsat.cpp:507-515); multiplier is a pure
+ * function of the stored role, so no per-variable cache is kept. */
+static double cf_role_multiplier(int32_t role) {
+  switch (role) {
+    case CF_ROLE_GATE_OPERATION: return 1.10;
+    case CF_ROLE_FANIN_SELECTOR: return 1.06;
+    case CF_ROLE_GATE_ARGUMENT: return 1.03;
+    case CF_ROLE_TRUTH_VALUE: return 1.00;
+    case CF_ROLE_READ_OR_USE: return 0.94;
+    case CF_ROLE_AUXILIARY: return 0.88;
+    default: return 1.00;
+  }
+}
 static double cf_branching_score(const CfSolver* s, int32_t variable) {
-  return s->variable_activity.data[variable];
+  double activity = s->variable_activity.data[variable];
+  if (!s->synthesis_branching) return activity;
+  int32_t role = CF_ROLE_UNKNOWN;
+  if (variable >= 0 && (size_t)variable < s->variable_scope_len)
+    role = s->variable_scope[variable].role;
+  double multiplier = cf_role_multiplier(role);
+  return activity * multiplier + 0.001 * multiplier;
+}
+/* synsat.cpp:472-490 RolePriority rank (GateOperation best). */
+static int cf_role_rank(const CfSolver* s, int32_t variable) {
+  int32_t role = CF_ROLE_UNKNOWN;
+  if (variable >= 0 && (size_t)variable < s->variable_scope_len)
+    role = s->variable_scope[variable].role;
+  switch (role) {
+    case CF_ROLE_GATE_OPERATION: return 0;
+    case CF_ROLE_FANIN_SELECTOR: return 1;
+    case CF_ROLE_TRUTH_VALUE: return 2;
+    case CF_ROLE_GATE_ARGUMENT: return 3;
+    case CF_ROLE_READ_OR_USE: return 4;
+    case CF_ROLE_AUXILIARY: return 5;
+    default: return 6;
+  }
 }
 static bool cf_heap_tie_higher(const CfSolver* s, int32_t left, int32_t right) {
   if (s->initial_order == CF_ORDER_REVERSE) return left > right;
+  if (s->initial_order == CF_ORDER_ROLE_PRIORITY) {
+    int left_rank = cf_role_rank(s, left), right_rank = cf_role_rank(s, right);
+    if (left_rank != right_rank) return left_rank < right_rank;
+  }
   return left < right;
 }
 static bool cf_heap_entry_higher(const CfSolver* s, const CfHeapEntry* l, const CfHeapEntry* r) {
@@ -508,6 +554,9 @@ static void cf_ensure_rollback(CfSolver* s, int32_t old_count) {
   s->target_phase.len = (size_t)old_count;
   s->best_phase.len = (size_t)old_count;
   s->variable_active.len = (size_t)old_count;
+  s->variable_scope_len = (size_t)old_count;
+  s->core_seen.len = (size_t)old_count;
+  s->assumption_seen.len = 2 * (size_t)old_count;
   s->assumption_by_level.len = (size_t)old_count + 1;
   s->vmtf_prev.len = (size_t)old_count;
   s->vmtf_next.len = (size_t)old_count;
@@ -580,6 +629,24 @@ static bool cf_ensure_variable_bool(CfSolver* s, int32_t variable, bool active) 
       s->variable_active.len = v;
     }
   }
+  /* Variable scopes (synsat.cpp:240 default VariableScope{}). */
+  if (ok) {
+    void* next = cf_grow_bytes(s->variable_scope, &s->variable_scope_cap, v,
+                               sizeof(CfVarScope));
+    if (next == NULL) ok = false;
+    else {
+      s->variable_scope = (CfVarScope*)next;
+      for (size_t i = (size_t)old_count; i < v; i++) {
+        s->variable_scope[i].role = CF_ROLE_UNKNOWN;
+        s->variable_scope[i].gate = -1;
+        s->variable_scope[i].row = -1;
+      }
+      s->variable_scope_len = v;
+    }
+  }
+  /* Assumption-core walk stamps (synsat.cpp:3586-3591, 3617-3618). */
+  ok = ok && cf_u32vec_resize(&s->core_seen, v);
+  ok = ok && cf_u32vec_resize(&s->assumption_seen, 2 * v);
   ok = ok && cf_intvec_resize(&s->assumption_by_level, v + 1);
   if (ok && s->clause_subsumption) ok = cf_subocc_resize(s, 2 * v);
   if (ok) {
@@ -891,22 +958,66 @@ static void cf_flush_all_clause_uses(CfSolver* s) {
     if (!s->clauses[id].deleted) cf_flush_clause_uses(s, (int32_t)id);
 }
 
-/* Scope metadata (synsat.cpp:839-869). The plain CLI path never assigns
- * variable scopes (the header reserve uses the default VariableScope{},
- * synsat.hpp:65-69: role Unknown, gate/row -1) and cfull exposes no scope
- * setter, so role/gate/row fold to those defaults: every valid literal is
- * role 0 (Unknown), gate_scope == row_scope == 0. */
+/* Scope metadata (synsat.cpp:706-736): distinct gate/row counts over the
+ * clause literals' variable scopes plus the per-role histogram. Variables
+ * without a stored scope (never ensured past variable_scope_len) read as
+ * the C++ default VariableScope{Unknown,-1,-1}, so the plain CLI path
+ * (no scopes ever set) folds every literal to role 0 with scopes 0 --
+ * identical to the pre-Phase-2a stub. Scratch vectors are reused across
+ * calls; on allocation failure the entry is zeroed (role_kinds 0 makes
+ * the Scope-reduce recompute guard retry it) and the sticky terminal
+ * error is set, mirroring other void helpers (cf_refresh_used_clause). */
+static int cf_cmp_int_plain(const void* a, const void* b) {
+  int32_t x = *(const int32_t*)a, y = *(const int32_t*)b;
+  return x < y ? -1 : x > y ? 1 : 0;
+}
+static size_t cf_count_distinct_sorted(CfIntVec* v) {
+  size_t n = 0;
+  if (v->len > 1) qsort(v->data, v->len, sizeof(int32_t), cf_cmp_int_plain);
+  for (size_t i = 0; i < v->len; i++)
+    if (i == 0 || v->data[i] != v->data[i - 1]) n++;
+  return n;
+}
 static void cf_compute_clause_metadata(CfSolver* s, int32_t clause_id) {
   CfClauseMeta* meta = &s->scope_meta[clause_id];
+  CfIntVec* gates = &s->metadata_gates;
+  CfIntVec* rows = &s->metadata_rows;
+  bool roles[7] = {false, false, false, false, false, false, false};
   memset(meta, 0, sizeof(*meta));
+  gates->len = 0;
+  rows->len = 0;
   const int32_t* literals = s->arena + s->clauses[clause_id].offset;
   uint32_t size = s->clauses[clause_id].size;
   for (uint32_t i = 0; i < size; i++) {
     int32_t variable = cf_abs_lit(literals[i]) - 1;
     if (variable < 0 || variable >= s->variable_count) continue;
-    meta->role_histogram[0]++;
+    int32_t role = CF_ROLE_UNKNOWN, gate = -1, row = -1;
+    if ((size_t)variable < s->variable_scope_len) {
+      role = s->variable_scope[variable].role;
+      gate = s->variable_scope[variable].gate;
+      row = s->variable_scope[variable].row;
+    }
+    if (role >= 0 && role < 7) {
+      roles[role] = true;
+      meta->role_histogram[role]++;
+    }
+    if (gate >= 0 && !CfIntVec_push(gates, gate)) {
+      s->callback_oom = true;
+      s->terminal_error = true;
+      memset(meta, 0, sizeof(*meta));
+      return;
+    }
+    if (row >= 0 && !CfIntVec_push(rows, row)) {
+      s->callback_oom = true;
+      s->terminal_error = true;
+      memset(meta, 0, sizeof(*meta));
+      return;
+    }
   }
-  meta->role_kinds = meta->role_histogram[0] > 0 ? 1 : 0;
+  meta->gate_scope = (int32_t)cf_count_distinct_sorted(gates);
+  meta->row_scope = (int32_t)cf_count_distinct_sorted(rows);
+  for (int r = 0; r < 7; r++)
+    if (roles[r]) meta->role_kinds++;
 }
 
 /* ---------- attach ---------- */
@@ -2776,9 +2887,103 @@ oom:
   return CF_OOM;
 }
 
+/* ---------- assumption core (synsat.cpp:3585-3644) ---------- */
+/* Explicit-stack implication walk from a conflict: every decision-level
+ * variable reached whose reason is -1 is an assumption; it is reported
+ * once (literal-index stamp), in walk order. Level-0 variables stop the
+ * walk. Reverse-push + mark-at-pop reproduces the recursive pre-order.
+ * Allocation failure sets the sticky terminal error; false means the
+ * triggering solve must return CF_PROP_OOM instead of a verdict. */
+static bool cf_begin_core_walk(CfSolver* s) {
+  if (s->core_seen.len < (size_t)s->variable_count) {
+    if (!cf_u32vec_resize(&s->core_seen, (size_t)s->variable_count)) {
+      s->callback_oom = true;
+      s->terminal_error = true;
+      return false;
+    }
+  }
+  if (++s->core_stamp == 0) {
+    if (s->core_seen.len > 0)
+      memset(s->core_seen.data, 0, s->core_seen.len * sizeof(uint32_t));
+    s->core_stamp = 1;
+  }
+  return true;
+}
+static void cf_collect_core_from_variable(CfSolver* s, int32_t start) {
+  CfIntVec* stack = &s->core_stack;
+  stack->len = 0;
+  if (!CfIntVec_push(stack, start)) {
+    s->callback_oom = true;
+    s->terminal_error = true;
+    return;
+  }
+  while (stack->len > 0) {
+    int32_t variable = stack->data[--stack->len];
+    if (variable < 0 || variable >= s->variable_count ||
+        s->core_seen.data[variable] == s->core_stamp)
+      continue;
+    s->core_seen.data[variable] = s->core_stamp;
+    int level = s->info[variable].level;
+    if (level <= 0) continue;
+    int32_t reason = s->info[variable].reason;
+    if (reason < 0) {
+      if ((size_t)level < s->assumption_by_level.len) {
+        int32_t assumption = s->assumption_by_level.data[level];
+        if (assumption != 0) {
+          size_t index = (size_t)cf_literal_index_of(assumption);
+          size_t seen_size = 2 * (size_t)s->variable_count;
+          if (s->assumption_seen.len < seen_size &&
+              !cf_u32vec_resize(&s->assumption_seen, seen_size)) {
+            s->callback_oom = true;
+            s->terminal_error = true;
+            return;
+          }
+          if (s->assumption_seen.data[index] != s->assumption_stamp) {
+            s->assumption_seen.data[index] = s->assumption_stamp;
+            if (!CfIntVec_push(&s->assumption_core, assumption)) {
+              s->callback_oom = true;
+              s->terminal_error = true;
+              return;
+            }
+          }
+        }
+      }
+      continue;
+    }
+    for (int32_t position = (int32_t)cf_clause_size(s, reason) - 1; position >= 0;
+         --position) {
+      int32_t literal = cf_clause_lit(s, reason, (size_t)position);
+      if (cf_lit_value(s, literal) < 0) {
+        if (!CfIntVec_push(stack, cf_abs_lit(literal) - 1)) {
+          s->callback_oom = true;
+          s->terminal_error = true;
+          return;
+        }
+      }
+    }
+  }
+}
+static void cf_collect_core_from_clause(CfSolver* s, int32_t clause_id) {
+  if (clause_id < 0) return;
+  if (!cf_begin_core_walk(s)) return;
+  uint32_t size = cf_clause_size(s, clause_id);
+  for (uint32_t position = 0; position < size; position++) {
+    int32_t literal = cf_clause_lit(s, clause_id, position);
+    if (cf_lit_value(s, literal) < 0)
+      cf_collect_core_from_variable(s, cf_abs_lit(literal) - 1);
+  }
+}
+
 /* ---------- solve ---------- */
-static int cf_solve_internal(CfSolver* s) {
+static int cf_solve_internal(CfSolver* s, const int32_t* assumptions, size_t n_assumptions) {
   s->model.len = 0;
+  s->assumption_core.len = 0;
+  if (++s->assumption_stamp == 0) {
+    if (s->assumption_seen.len > 0)
+      memset(s->assumption_seen.data, 0,
+             s->assumption_seen.len * sizeof(uint32_t));
+    s->assumption_stamp = 1;
+  }
   if (s->terminal_error) return CF_PROP_OOM;
   if (!s->consistent) { s->last_result = CF_RESULT_UNSAT; return CF_RESULT_UNSAT; }
   cf_cancel_until(s, 0);
@@ -2788,7 +2993,52 @@ static int cf_solve_internal(CfSolver* s) {
     if (sst == CF_OOM) return CF_PROP_OOM;
     if (sst != CF_OK) return CF_PROP_CONFIG;
   }
+  /* Scope-policy clause metadata refresh (synsat.cpp:3773-3777): scopes
+   * set since the last solve mark it dirty; recompute once here. */
+  if (s->scope_metadata_dirty) {
+    if (s->scope_meta_len < s->clauses_len) {
+      void* next = cf_grow_bytes(s->scope_meta, &s->scope_meta_cap,
+                                 s->clauses_len ? s->clauses_len : 1,
+                                 sizeof(CfClauseMeta));
+      if (next == NULL) { s->callback_oom = true; s->terminal_error = true; return CF_PROP_OOM; }
+      s->scope_meta = (CfClauseMeta*)next;
+      memset(s->scope_meta + s->scope_meta_len, 0,
+             (s->clauses_len - s->scope_meta_len) * sizeof(CfClauseMeta));
+      s->scope_meta_len = s->clauses_len;
+    }
+    for (size_t id = 0; id < s->clauses_len; id++)
+      cf_compute_clause_metadata(s, (int32_t)id);
+    s->scope_metadata_dirty = false;
+    if (s->terminal_error || s->callback_oom) return CF_PROP_OOM;
+  }
+  /* assumption_by_level reset (synsat.cpp:3762 assign(1,0)); capacity kept. */
+  if (!CfIntVec_reserve(&s->assumption_by_level, 1)) {
+    s->callback_oom = true;
+    s->terminal_error = true;
+    return CF_PROP_OOM;
+  }
+  s->assumption_by_level.len = 1;
+  s->assumption_by_level.data[0] = 0;
   uint64_t start_conflicts = s->stats.conflicts;
+  /* Pending root units learned under assumptions at a backtrack level
+   * above 0 (synsat.cpp:3804-3818): consequences of the clauses alone,
+   * re-enqueued at the root; a false one refutes the clause set itself
+   * (empty core). Deleted clauses are skipped (GC remaps live ones). */
+  for (size_t i = 0; i < s->pending_len; i++) {
+    CfPendingUnit unit = s->pending_root_units[i];
+    if (unit.clause < 0 || (size_t)unit.clause >= s->clauses_len) continue;
+    if (s->clauses[unit.clause].deleted) continue;
+    if (cf_lit_value(s, unit.lit) < 0) {
+      s->consistent = false;
+      s->last_result = CF_RESULT_UNSAT;
+      s->pending_len = 0;
+      return CF_RESULT_UNSAT;
+    }
+    if (!cf_enqueue(s, unit.lit, unit.clause) &&
+        (s->terminal_error || s->callback_oom))
+      return CF_PROP_OOM;
+  }
+  s->pending_len = 0;
   uint64_t start_propagations = s->stats.propagations;
   int32_t conflict = cf_propagate_now(s);
   if (conflict == CF_ABORTED) return CF_RESULT_UNKNOWN;
@@ -2799,7 +3049,62 @@ static int cf_solve_internal(CfSolver* s) {
     s->last_result = CF_RESULT_UNSAT;
     return CF_RESULT_UNSAT;
   }
-  const int assumption_level = cf_decision_level(s);
+  int assumption_level = cf_decision_level(s);
+  /* Push assumptions as decisions (synsat.cpp:3844-3887). Already-true
+   * assumptions open no level; an already-false one (root or propagated)
+   * collects the implied assumptions plus itself as the core. Every UNSAT
+   * exit collects BEFORE cancel_until(0) (the walk reads the live trail)
+   * and leaves learned clauses intact for the next incremental solve. */
+  if (n_assumptions > 0) {
+    for (size_t ai = 0; ai < n_assumptions; ai++) {
+      int32_t literal = assumptions[ai];
+      if (literal == 0) continue;
+      if (!cf_ensure_variable_bool(s, cf_abs_lit(literal), true))
+        return CF_PROP_OOM;
+      int value = cf_lit_value(s, literal);
+      if (value > 0) continue;
+      if (value < 0) {
+        if (!cf_begin_core_walk(s)) return CF_PROP_OOM;
+        cf_collect_core_from_variable(s, cf_abs_lit(literal) - 1);
+        if (!CfIntVec_push(&s->assumption_core, literal) ||
+            s->terminal_error || s->callback_oom)
+          return CF_PROP_OOM;
+        cf_cancel_until(s, 0);
+        s->last_result = CF_RESULT_UNSAT;
+        return CF_RESULT_UNSAT;
+      }
+      if (!cf_new_decision_level_bool(s)) return CF_PROP_OOM;
+      int level = cf_decision_level(s);
+      if (!cf_intvec_resize(&s->assumption_by_level, (size_t)level + 1)) {
+        s->callback_oom = true;
+        s->terminal_error = true;
+        return CF_PROP_OOM;
+      }
+      s->assumption_by_level.data[level] = literal;
+      if (!cf_enqueue(s, literal, -1)) {
+        if (s->terminal_error || s->callback_oom) return CF_PROP_OOM;
+        if (!CfIntVec_push(&s->assumption_core, literal)) {
+          s->callback_oom = true;
+          s->terminal_error = true;
+          return CF_PROP_OOM;
+        }
+        cf_cancel_until(s, 0);
+        s->last_result = CF_RESULT_UNSAT;
+        return CF_RESULT_UNSAT;
+      }
+      conflict = cf_propagate_now(s);
+      if (conflict == CF_ABORTED) { cf_cancel_until(s, 0); return CF_RESULT_UNKNOWN; }
+      if (conflict == CF_PROP_OOM) return CF_PROP_OOM;
+      if (conflict >= 0) {
+        cf_collect_core_from_clause(s, conflict);
+        if (s->terminal_error || s->callback_oom) return CF_PROP_OOM;
+        cf_cancel_until(s, 0);
+        s->last_result = CF_RESULT_UNSAT;
+        return CF_RESULT_UNSAT;
+      }
+    }
+    assumption_level = cf_decision_level(s);
+  }
   s->conflicts_since_restart = 0;
   for (;;) {
     if (cf_solver_is_interrupted(s)) { cf_cancel_until(s, 0); return CF_RESULT_UNKNOWN; }
@@ -2813,6 +3118,11 @@ static int cf_solve_internal(CfSolver* s) {
       if (s->callback_oom || s->terminal_error) return CF_PROP_OOM;
       if (cf_decision_level(s) <= assumption_level) {
         bool root_conflict = cf_decision_level(s) == 0;
+        /* synsat.cpp:3912: collect while the trail is live; on the plain
+         * path (assumption_level 0) every variable is at level 0 and the
+         * walk stops immediately, leaving the core empty. */
+        cf_collect_core_from_clause(s, conflict);
+        if (s->terminal_error || s->callback_oom) return CF_PROP_OOM;
         cf_cancel_until(s, 0);
         s->last_result = CF_RESULT_UNSAT;
         if (root_conflict) s->consistent = false;
@@ -2855,6 +3165,10 @@ static int cf_solve_internal(CfSolver* s) {
         s->pending_root_units[s->pending_len++] = unit;
       }
       if (!cf_enqueue(s, asserting, learned_id)) {
+        if (s->terminal_error || s->callback_oom) return CF_PROP_OOM;
+        /* synsat.cpp:3985/3993: a failed asserting enqueue collects the
+         * core from the learned clause before backtracking. */
+        cf_collect_core_from_clause(s, learned_id);
         if (s->terminal_error || s->callback_oom) return CF_PROP_OOM;
         cf_cancel_until(s, 0);
         s->last_result = CF_RESULT_UNSAT;
@@ -2959,7 +3273,7 @@ static int cf_solve_internal(CfSolver* s) {
   }
 }
 
-int cf_solve(CfSolver* s) {
+static int cf_solve_common(CfSolver* s, const int32_t* assumptions, size_t n) {
   if (s->terminal_error) return CF_PROP_OOM;
   if (!s->diag_timing_active) {
     s->diag_timing_active = true;
@@ -2967,11 +3281,86 @@ int cf_solve(CfSolver* s) {
     s->diag_segment_conflicts = s->stats.conflicts;
     s->diag_segment_propagations = s->stats.propagations;
   }
-  int result = cf_solve_internal(s);
+  int result = cf_solve_internal(s, assumptions, n);
   cf_diag_flush(s);
   s->diag_timing_active = false;
   cf_diag_finalize_excursion(s);
   return result;
+}
+
+int cf_solve(CfSolver* s) { return cf_solve_common(s, NULL, 0); }
+
+int cf_solve_with_assumptions(CfSolver* s, const int32_t* assumptions, size_t n) {
+  if (s == NULL) return CF_SOLVE_INVALID;
+  if (n > 0 && assumptions == NULL) return CF_SOLVE_INVALID;
+  /* Pre-validate every literal before touching solve state (cdcl solve()
+   * throws invalid_argument here, synsat.cpp:3663-3665; kMaxVariable is
+   * INT_MAX/2+1 == CF_KMAX_VARIABLE, synsat.cpp:104). Literals inside the
+   * dense cap pass and let ensure() judge, as add_clause does. */
+  for (size_t i = 0; i < n; i++) {
+    int32_t literal = assumptions[i];
+    if (literal == 0) continue;
+    if (cf_abs64(literal) > CF_KMAX_VARIABLE) return CF_SOLVE_INVALID;
+  }
+  return cf_solve_common(s, assumptions, n);
+}
+
+const int32_t* cf_model(const CfSolver* s, size_t* out_len) {
+  if (out_len != NULL) *out_len = s != NULL ? s->model.len : 0;
+  return s != NULL ? s->model.data : NULL;
+}
+const int32_t* cf_assumption_core(const CfSolver* s, size_t* out_len) {
+  if (out_len != NULL) *out_len = s != NULL ? s->assumption_core.len : 0;
+  return s != NULL ? s->assumption_core.data : NULL;
+}
+void cf_set_limits(CfSolver* s, uint64_t conflict_limit, uint64_t propagation_limit) {
+  if (s == NULL) return;
+  s->conflict_limit = conflict_limit;
+  s->propagation_limit = propagation_limit;
+}
+void cf_set_synthesis_branching(CfSolver* s, bool enabled) {
+  if (s == NULL || s->synthesis_branching == enabled) return;
+  s->synthesis_branching = enabled;
+  cf_rebuild_heap(s);
+}
+CfStatus cf_set_variable_active(CfSolver* s, int32_t variable, bool active) {
+  if (s == NULL || variable <= 0) return CF_INVALID;
+  if (!cf_ensure_variable_bool(s, variable, true)) return CF_OOM;
+  size_t index = (size_t)(variable - 1);
+  if (s->variable_active.data[index] == CF_VAR_REFERENCED) return CF_OK;
+  s->variable_active.data[index] = active ? CF_VAR_ACTIVE : CF_VAR_INACTIVE;
+  if (active) {
+    if (!cf_add_heap_entry(s, variable - 1)) {
+      s->callback_oom = true;
+      s->terminal_error = true;
+      return CF_OOM;
+    }
+    cf_vmtf_note_unassigned(s, variable - 1);
+  } else {
+    cf_remove_heap_entry(s, variable - 1);
+  }
+  return CF_OK;
+}
+CfStatus cf_set_variable_scope(CfSolver* s, int32_t variable, int32_t role,
+                               int32_t gate, int32_t row) {
+  if (s == NULL || variable <= 0) return CF_INVALID;
+  if (role < CF_ROLE_UNKNOWN || role > CF_ROLE_AUXILIARY) return CF_INVALID;
+  if (!cf_ensure_variable_bool(s, variable, true)) return CF_OOM;
+  size_t index = (size_t)(variable - 1);
+  s->variable_scope[index].role = (uint8_t)role;
+  s->variable_scope[index].gate = gate;
+  s->variable_scope[index].row = row;
+  int32_t position = s->heap_position.data[index];
+  if (position >= 0) {
+    s->heap_storage[(size_t)position].score = cf_branching_score(s, variable - 1);
+    if (s->synthesis_branching || s->initial_order == CF_ORDER_ROLE_PRIORITY) {
+      cf_sift_heap_up(s, (size_t)position);
+      cf_sift_heap_down(s, (size_t)s->heap_position.data[index]);
+    }
+  }
+  if (s->reduce_policy == CF_RED_SCOPE && s->clauses_len > 0)
+    s->scope_metadata_dirty = true;
+  return CF_OK;
 }
 
 /* ---------- test hooks ---------- */
@@ -3222,7 +3611,12 @@ void cf_free(CfSolver* s) {
   CfI8Vec_free(&s->best_phase);
   CfI8Vec_free(&s->initial_phases);
   CfU8Vec_free(&s->variable_active);
+  free(s->variable_scope);
   CfIntVec_free(&s->assumption_by_level);
+  CfIntVec_free(&s->assumption_core);
+  CfU32Vec_free(&s->core_seen);
+  CfU32Vec_free(&s->assumption_seen);
+  CfIntVec_free(&s->core_stack);
   CfIntVec_free(&s->model);
   CfIntVec_free(&s->vmtf_prev);
   CfIntVec_free(&s->vmtf_next);
@@ -3233,6 +3627,8 @@ void cf_free(CfSolver* s) {
   CfIntVec_free(&s->reduce_candidates);
   free(s->reduce_generic);
   free(s->scope_meta);
+  CfIntVec_free(&s->metadata_gates);
+  CfIntVec_free(&s->metadata_rows);
   free(s->gc_compact_meta);
   free(s->gc_remap);
   free(s->gc_compact_clauses);
