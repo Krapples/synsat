@@ -1,8 +1,8 @@
 /* cs_bounds.c - mechanical C port of synthesis/complexity_bounds.cpp.
  * The C++ unordered_map memoizations become a small open-addressing map;
  * observable results (bounds and emitted certificate text) are unchanged.
- * certified_first_gate_floors is deferred with the math checker slice
- * (it generates and then checks certificates). */
+ * certified_first_gate_floors lives with the math checker/store slice
+ * (cs_math_store.c / cfcert cf_math: it generates and then checks). */
 #include "cs_bounds.h"
 
 #include "cs_data.h"

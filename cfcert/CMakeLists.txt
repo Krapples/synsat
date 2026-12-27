@@ -33,6 +33,7 @@ add_library(cfcert_lib STATIC
   cf_lrup.c
   cf_lrup_binary.c
   cf_drup.c
+  cf_math.c
   ../cfull/cf_dimacs.c
   ../cfull/cf_sha256.c
 )
@@ -72,6 +73,18 @@ add_executable(lrup_binary_cf cf_lrup_binary_main.c)
 target_link_libraries(lrup_binary_cf PRIVATE cfcert_lib)
 set_target_properties(lrup_binary_cf PROPERTIES
   OUTPUT_NAME lrup_binary_cf
+  INTERPROCEDURAL_OPTIMIZATION OFF
+)
+
+# Transition output name: math_certificate_cf, so the C++ math_certificate
+# target keeps its name until the C++ checkers go. The checker is
+# generator-free (standalone cf_math.c); the math store lives in csynth/
+# (synth_c_lib) next to the cs_bounds generator and links cfcert_lib -
+# see csynth/cs_math_store.h.
+add_executable(math_certificate_cf cf_math_check_main.c)
+target_link_libraries(math_certificate_cf PRIVATE cfcert_lib)
+set_target_properties(math_certificate_cf PROPERTIES
+  OUTPUT_NAME math_certificate_cf
   INTERPROCEDURAL_OPTIMIZATION OFF
 )
 
@@ -124,4 +137,50 @@ if(BUILD_TESTING)
     INTERPROCEDURAL_OPTIMIZATION OFF
   )
   add_test(NAME test_cfcert_drup_hash COMMAND test_cfcert_drup_hash)
+
+  # Math checker (cf_math.c) unit tests: hand-written certificates from
+  # tests/test_math_certificate.cpp (small4/read/max/eliminate/fanout/
+  # npn/root tamper cases, first-gate floor) plus the frozen generator
+  # fixtures under tests/data/math_*.math.
+  add_executable(test_cfcert_math tests/test_cfcert_math.c)
+  target_link_libraries(test_cfcert_math PRIVATE cfcert_lib)
+  set_target_properties(test_cfcert_math PROPERTIES
+    INTERPROCEDURAL_OPTIMIZATION OFF
+  )
+  add_test(NAME test_cfcert_math COMMAND test_cfcert_math)
+
+  # Math store + generator roundtrip tests. The store lives in csynth/
+  # (placement decision in csynth/cs_math_store.h); this test compiles
+  # the csynth generator/store sources and cfull/cf_tempfile.c directly
+  # (the same trick cfcert_lib uses for ../cfull sources, so standalone
+  # `cmake -S cfcert` keeps working) and links cfcert_lib for the
+  # checker. It is deliberately not linked against synth_c_lib: in the
+  # root build csynth/ is added after cfcert/, so that target does not
+  # exist yet when this directory is processed.
+  add_executable(test_cfcert_math_store
+    tests/test_cfcert_math_store.c
+    ../csynth/cs_math_store.c
+    ../csynth/cs_bounds.c
+    ../csynth/cs_data.c
+    ../cfull/cf_tempfile.c
+  )
+  target_include_directories(test_cfcert_math_store PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../csynth)
+  target_link_libraries(test_cfcert_math_store PRIVATE cfcert_lib)
+  if(NOT MSVC)
+    target_link_libraries(test_cfcert_math_store PRIVATE m)
+  endif()
+  set_target_properties(test_cfcert_math_store PROPERTIES
+    INTERPROCEDURAL_OPTIMIZATION OFF
+  )
+  add_test(NAME test_cfcert_math_store COMMAND test_cfcert_math_store)
+  set_tests_properties(test_cfcert_math_store PROPERTIES TIMEOUT 600)
+
+  # CLI parity for math_certificate_cf (exact JSON + exit codes).
+  add_test(NAME test_cfcert_math_cli
+    COMMAND ${CMAKE_COMMAND}
+            -DEXE=$<TARGET_FILE:math_certificate_cf>
+            -DDATA_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/data
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/math_cli.cmake)
+  set_tests_properties(test_cfcert_math_cli PROPERTIES TIMEOUT 120)
 endif()

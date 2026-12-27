@@ -23,16 +23,33 @@ else()
 endif()
 
 # Solver-free core: AIGER export, complexity bounds (+ math-certificate
-# generator), constructive search, converted data tables. The SAT-search
-# encoder (Phase 7) is intentionally absent in SYN-1.
-add_library(synth_c_lib STATIC
+# generator), constructive search, converted data tables, and the math
+# store (cs_math_store.c, Phase 4 remainder). The SAT-search encoder
+# (Phase 7) is intentionally absent. The store needs the cf_math
+# checker and cf_tempfile: cf_tempfile.c is compiled in directly
+# (mirroring cfcert's direct compilation of cfull sources); for the
+# checker, the root build links cfcert_lib (added before csynth/), and
+# a standalone csynth build compiles ../cfcert/cf_math.c directly.
+set(_synth_c_sources
   cs_synth.c
   cs_aiger.c
   cs_bounds.c
   cs_constructive.c
   cs_data.c
+  cs_math_store.c
+  ../cfull/cf_tempfile.c
 )
+if(NOT TARGET cfcert_lib)
+  list(APPEND _synth_c_sources ../cfcert/cf_math.c)
+endif()
+add_library(synth_c_lib STATIC ${_synth_c_sources})
 target_include_directories(synth_c_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_include_directories(synth_c_lib PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/../cfcert
+  ${CMAKE_CURRENT_SOURCE_DIR}/../cfull)
+if(TARGET cfcert_lib)
+  target_link_libraries(synth_c_lib PUBLIC cfcert_lib)
+endif()
 target_compile_features(synth_c_lib PUBLIC c_std_17)
 set_target_properties(synth_c_lib PROPERTIES
   INTERPROCEDURAL_OPTIMIZATION OFF
