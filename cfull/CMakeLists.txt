@@ -53,8 +53,33 @@ add_library(cfull_lib STATIC
   cf_decompress.c
   cf_tempfile.c
   cf_mt64.c
+  cf_memory_info.c
 )
 target_include_directories(cfull_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+# Native .xz input (Phase 3 PLT, plan R5): SYNSAT_WITH_XZ retargeted from
+# synsat_core to cfull_lib (the C++ core also keeps its link until the
+# deletion phase; both link liblzma when ON). In the root build the root
+# CMakeLists XZ block already ran find_package(LibLZMA) before this
+# add_subdirectory, so only the define/link land here; in a standalone
+# cfull build the find happens here. The option is declared in the root
+# build first (re-declaring is a no-op for an existing cache entry).
+option(SYNSAT_WITH_XZ "Read .xz-compressed CNF natively via liblzma (default OFF)" OFF)
+if(SYNSAT_WITH_XZ)
+  if(NOT TARGET LibLZMA::LibLZMA)
+    find_package(LibLZMA 5.2 REQUIRED)
+  endif()
+  target_compile_definitions(cfull_lib PRIVATE SYNSAT_HAVE_LIBLZMA=1)
+  target_link_libraries(cfull_lib PUBLIC LibLZMA::LibLZMA)
+  # MSVC + static liblzma needs LZMA_API_STATIC (see the root CMakeLists
+  # XZ block); skipped only for a genuinely shared imported library.
+  if(WIN32)
+    get_target_property(_cfull_liblzma_type LibLZMA::LibLZMA TYPE)
+    if(NOT _cfull_liblzma_type STREQUAL "SHARED_LIBRARY")
+      target_compile_definitions(cfull_lib PRIVATE LZMA_API_STATIC=1)
+    endif()
+  endif()
+  message(STATUS "cfull: native .xz input enabled (LibLZMA ${LIBLZMA_VERSION})")
+endif()
 if(NOT MSVC)
   target_link_libraries(cfull_lib PUBLIC m)
 endif()
@@ -115,10 +140,19 @@ if(BUILD_TESTING)
   add_test(NAME test_cf_oom COMMAND test_cf_oom)
   add_executable(test_cf_io tests/test_cf_io.c)
   target_link_libraries(test_cf_io PRIVATE cfull_lib)
+  if(SYNSAT_WITH_XZ)
+    target_compile_definitions(test_cf_io PRIVATE SYNSAT_HAVE_LIBLZMA=1)
+  endif()
   set_target_properties(test_cf_io PROPERTIES
     INTERPROCEDURAL_OPTIMIZATION OFF
   )
   add_test(NAME test_cf_io COMMAND test_cf_io)
+  add_executable(test_cf_memory_info tests/test_cf_memory_info.c)
+  target_link_libraries(test_cf_memory_info PRIVATE cfull_lib)
+  set_target_properties(test_cf_memory_info PROPERTIES
+    INTERPROCEDURAL_OPTIMIZATION OFF
+  )
+  add_test(NAME test_cf_memory_info COMMAND test_cf_memory_info)
   add_executable(test_cf_incremental tests/test_cf_incremental.c)
   target_link_libraries(test_cf_incremental PRIVATE cfull_lib)
   set_target_properties(test_cf_incremental PROPERTIES

@@ -1,9 +1,10 @@
-/* cf_decompress.c - transliteration of the gzip path of
- * cdcl/decompress.cpp (BitReader/MemberWriter/Huffman/inflate/member
- * loop + magic dispatch + temp-file decompression), with cdcl/temp_file.cpp
- * exclusive-create via cf_tempfile. The .xz inflate path stays rejected
- * exactly as in the default SYNSAT_WITH_XZ=OFF baseline build. Error
- * strings match decompress.cpp byte-for-byte. */
+/* cf_decompress.c - transliteration of cdcl/decompress.cpp (the gzip
+ * path: BitReader/MemberWriter/Huffman/inflate/member loop; the .xz
+ * path under SYNSAT_HAVE_LIBLZMA: decompress_xz; magic dispatch +
+ * temp-file decompression), with cdcl/temp_file.cpp exclusive-create
+ * via cf_tempfile. Without liblzma the .xz path stays rejected exactly
+ * as in the default SYNSAT_WITH_XZ=OFF baseline build. Error strings
+ * match decompress.cpp byte-for-byte. */
 #if defined(__clang__)
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunsafe-buffer-usage"
@@ -11,6 +12,10 @@
 #endif
 #include "cf_decompress.h"
 #include "cf_tempfile.h"
+
+#ifdef SYNSAT_HAVE_LIBLZMA
+#include <lzma.h>
+#endif
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -681,6 +686,113 @@ bool cf_decompress_gzip_stream(FILE* input, FILE* output, char* error, size_t er
   return ok;
 }
 
+#ifdef SYNSAT_HAVE_LIBLZMA
+/* Inflate every .xz stream in `input` to `output` (decompress_xz).
+ * LZMA_CONCATENATED decodes concatenated .xz streams in one lzma_code()
+ * sequence and returns LZMA_STREAM_END only under LZMA_FINISH at EOF,
+ * so a garbage tail errors instead of silently truncating (mirror of
+ * the gzip trailing-bytes rule). The cumulative cap is checked BEFORE
+ * fwrite, mirroring MemberWriter::push_byte, and never resets across
+ * streams. LZMA_IGNORE_CHECK is never set, so per-stream integrity
+ * checks are verified (mirror of gzip trailers). */
+bool cf_decompress_xz_stream(FILE* input, FILE* output, char* error, size_t error_cap) {
+  uint64_t limit = 0;
+  lzma_stream strm = LZMA_STREAM_INIT;
+  unsigned char in_buffer[1 << 16];
+  unsigned char out_buffer[1 << 16];
+  uint64_t cumulative = 0;
+  bool input_eof = false;
+  bool ok = false;
+  lzma_ret ret = LZMA_OK;
+  if (error != NULL && error_cap > 0) error[0] = '\0';
+  if (!cf_resolve_decompressed_limit(&limit, error, error_cap)) return false;
+  if (lzma_stream_decoder(&strm, (uint64_t)CF_XZ_DECODER_MEM_LIMIT_BYTES,
+                          LZMA_CONCATENATED) != LZMA_OK) {
+    cf_set_error(error, error_cap, "xz decoder initialization failed");
+    return false;
+  }
+  for (;;) {
+    size_t got;
+    size_t produced;
+    uint64_t produced64;
+    if (strm.avail_in == 0 && !input_eof) {
+      got = fread(in_buffer, 1, sizeof(in_buffer), input);
+      if (got > 0) {
+        strm.next_in = in_buffer;
+        strm.avail_in = got;
+      } else if (ferror(input) != 0) {
+        cf_set_error(error, error_cap, "error reading xz input");
+        break;
+      } else {
+        input_eof = true;
+      }
+    }
+    strm.next_out = out_buffer;
+    strm.avail_out = sizeof(out_buffer);
+    ret = lzma_code(&strm, input_eof ? LZMA_FINISH : LZMA_RUN);
+    produced = sizeof(out_buffer) - strm.avail_out;
+    produced64 = (uint64_t)produced;
+    if (produced > 0) {
+      if (cumulative > limit || produced64 > limit - cumulative) {
+        cf_set_error(error, error_cap,
+                     "xz decompressed size exceeds limit of %llu bytes (cumulative across all "
+                     "xz streams; see %s)",
+                     (unsigned long long)limit, cf_max_decompressed_bytes_env_var);
+        break;
+      }
+      if (fwrite(out_buffer, 1, produced, output) != produced) {
+        cf_set_error(error, error_cap, "error writing temporary decompressed CNF");
+        break;
+      }
+      cumulative += produced64;
+    }
+    if (ret == LZMA_STREAM_END) {
+      const size_t leftover = strm.avail_in;
+      if (leftover != 0) {
+        cf_set_error(error, error_cap, "corrupt xz input: trailing bytes after final xz stream");
+        break;
+      }
+      ok = true;
+      break;
+    }
+    if (ret != LZMA_OK) {
+      if (ret == LZMA_MEMLIMIT_ERROR) {
+        cf_set_error(error, error_cap,
+                     "xz decoder memory limit of %llu bytes exceeded; decompress the .xz input "
+                     "externally (xz -d or 7z x) and supply the .cnf",
+                     (unsigned long long)CF_XZ_DECODER_MEM_LIMIT_BYTES);
+      } else if (ret == LZMA_MEM_ERROR) {
+        cf_set_error(error, error_cap, "xz decoder out of memory");
+      } else if (ret == LZMA_UNSUPPORTED_CHECK) {
+        cf_set_error(error, error_cap, "corrupt xz input: unsupported integrity check");
+      } else if (input_eof && (ret == LZMA_BUF_ERROR || ret == LZMA_DATA_ERROR)) {
+        /* FINISH with no further progress possible means the stream
+         * ended early; liblzma reports this as BUF_ERROR, and some
+         * offsets surface as DATA_ERROR only at the final check. */
+        if (ret == LZMA_BUF_ERROR) {
+          cf_set_error(error, error_cap, "truncated xz input: unexpected end of xz stream");
+        } else {
+          cf_set_error(error, error_cap, "corrupt xz input: integrity check failed");
+        }
+      } else if (ret == LZMA_FORMAT_ERROR || ret == LZMA_OPTIONS_ERROR ||
+                 ret == LZMA_DATA_ERROR) {
+        cf_set_error(error, error_cap, "corrupt xz input: invalid or corrupt xz stream");
+      } else {
+        cf_set_error(error, error_cap, "corrupt xz input: decoder error");
+      }
+      break;
+    }
+    if (input_eof && strm.avail_in == 0 && produced == 0) {
+      /* No progress at EOF without STREAM_END would loop forever. */
+      cf_set_error(error, error_cap, "truncated xz input: unexpected end of xz stream");
+      break;
+    }
+  }
+  lzma_end(&strm);
+  return ok;
+}
+#endif /* SYNSAT_HAVE_LIBLZMA */
+
 /* ---- magic dispatch + temporary decompression (open_input_file /
  * create_temporary_output / decompress_to_temporary / open_cnf_file) ---- */
 static FILE* cf_fopen_binary(const char* path, const char* mode) {
@@ -718,12 +830,18 @@ static bool cf_create_temporary_output(char* temp_path, size_t temp_cap, FILE** 
   return true;
 }
 
-static bool cf_decompress_to_temporary(FILE* input, char* temp_path, size_t temp_cap, char* error,
-                                       size_t error_cap) {
+static bool cf_decompress_to_temporary(FILE* input, bool is_xz, char* temp_path, size_t temp_cap,
+                                       char* error, size_t error_cap) {
   FILE* output = NULL;
   bool ok;
   if (!cf_create_temporary_output(temp_path, temp_cap, &output, error, error_cap)) return false;
+#ifdef SYNSAT_HAVE_LIBLZMA
+  ok = is_xz ? cf_decompress_xz_stream(input, output, error, error_cap)
+             : cf_decompress_gzip_stream(input, output, error, error_cap);
+#else
+  (void)is_xz; /* xz never reaches here without liblzma (rejected at peek) */
   ok = cf_decompress_gzip_stream(input, output, error, error_cap);
+#endif
   if (ok && fflush(output) != 0) {
     cf_set_error(error, error_cap, "error writing temporary decompressed CNF");
     ok = false;
@@ -747,6 +865,7 @@ bool cf_open_cnf_input(const char* path, CfCnfInput* out, char* error, size_t er
   unsigned char magic[6];
   size_t peeked;
   bool is_gzip;
+  bool is_xz = false;
   if (error != NULL && error_cap > 0) error[0] = '\0';
   if (out != NULL) {
     out->file = NULL;
@@ -770,6 +889,9 @@ bool cf_open_cnf_input(const char* path, CfCnfInput* out, char* error, size_t er
   memset(magic, 0, sizeof(magic));
   peeked = fread(magic, 1, sizeof(magic), file);
   if (peeked == sizeof(kXzMagic) && memcmp(magic, kXzMagic, sizeof(kXzMagic)) == 0) {
+#ifdef SYNSAT_HAVE_LIBLZMA
+    is_xz = true;
+#else
     /* Default build (SYNSAT_WITH_XZ=OFF): reject with the remedy. */
     fclose(file);
     cf_set_error(error, error_cap,
@@ -777,14 +899,15 @@ bool cf_open_cnf_input(const char* path, CfCnfInput* out, char* error, size_t er
                  "(xz -d or 7z x) or supply the .gz twin (read natively)",
                  shown);
     return false;
+#endif
   }
-  is_gzip = (peeked >= 2 && magic[0] == 0x1f && magic[1] == 0x8b);
+  is_gzip = !is_xz && (peeked >= 2 && magic[0] == 0x1f && magic[1] == 0x8b);
   if (fseek(file, 0, SEEK_SET) != 0) {
     fclose(file);
     cf_set_error(error, error_cap, "cannot open input: %s (seekable file required)", shown);
     return false;
   }
-  if (!is_gzip) {
+  if (!is_gzip && !is_xz) {
     out->file = file;
     out->is_temporary = false;
     return true;
@@ -792,8 +915,8 @@ bool cf_open_cnf_input(const char* path, CfCnfInput* out, char* error, size_t er
   {
     char temp_path[sizeof(out->temp_path)];
     FILE* reopened;
-    const bool inflated = cf_decompress_to_temporary(file, temp_path, sizeof(temp_path), error,
-                                                     error_cap);
+    const bool inflated =
+        cf_decompress_to_temporary(file, is_xz, temp_path, sizeof(temp_path), error, error_cap);
     fclose(file);
     if (!inflated) return false;
     reopened = cf_fopen_binary(temp_path, "rb");

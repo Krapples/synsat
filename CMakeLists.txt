@@ -252,12 +252,19 @@ endif()
 find_package(Threads REQUIRED)
 target_link_libraries(synsat_core PUBLIC Threads::Threads)
 
-# Optional native .xz input via liblzma (cdcl/decompress.cpp). Default
+# Optional native .xz input via liblzma (cdcl/decompress.cpp and, since
+# Phase 3 PLT / plan R5, cfull/cf_decompress.c in cfull_lib). Default
 # OFF: the default build stays dependency-free and behaviour-identical
 # (.xz detected and rejected with the remedy message). When ON,
 # liblzma is required at configure time (never a silent reject-only
 # build); supply e.g. vcpkg liblzma:x64-windows-static or the distro
-# liblzma-dev package.
+# liblzma-dev package. Both synsat_core (legacy C++ solver, kept until
+# the deletion phase) and cfull_lib (the default C synsat.exe) link
+# LibLZMA::LibLZMA and get the SYNSAT_HAVE_LIBLZMA define when ON; the
+# cfull_lib define/link lines live in cfull/CMakeLists.txt because the
+# cfull_lib target is only created by the add_subdirectory(cfull) below
+# (after this block), while find_package + the Windows DLL-bundling
+# probe + install rule stay here and serve both executables.
 option(SYNSAT_WITH_XZ "Read .xz-compressed CNF natively via liblzma (default OFF; plain/gzip unaffected)" OFF)
 # cfull C solver (cfull/, synsat_cfull target + cfull_lib). Default ON.
 # The C solver IS synsat: by default it provides synsat.exe (see the
@@ -276,6 +283,17 @@ if(SYNSAT_WITH_XZ)
   find_package(LibLZMA 5.2 REQUIRED)
   target_compile_definitions(synsat_core PRIVATE SYNSAT_HAVE_LIBLZMA=1)
   target_link_libraries(synsat_core PUBLIC LibLZMA::LibLZMA)
+  # MSVC + static liblzma: lzma.h defaults to dllimport unless
+  # LZMA_API_STATIC is defined, and FindLibLZMA's imported target never
+  # defines it (upstream config mode does, module mode does not) --
+  # without this the static link fails on __imp_lzma_* symbols. Skip
+  # only for a genuinely shared imported library.
+  if(WIN32)
+    get_target_property(_synsat_liblzma_type LibLZMA::LibLZMA TYPE)
+    if(NOT _synsat_liblzma_type STREQUAL "SHARED_LIBRARY")
+      target_compile_definitions(synsat_core PRIVATE LZMA_API_STATIC=1)
+    endif()
+  endif()
   message(STATUS "synsat: native .xz input enabled (LibLZMA ${LIBLZMA_VERSION})")
   # Windows shipping: a shared liblzma must be installed beside synsat.exe
   # or the loader fails on a machine without liblzma. The imported
@@ -1037,6 +1055,11 @@ foreach(test
 endforeach()
 if(SYNSAT_WITH_XZ)
   target_compile_definitions(test_decompress PRIVATE SYNSAT_HAVE_LIBLZMA=1)
+  # test_decompress.cpp includes <lzma.h> itself: same MSVC static-liblzma
+  # dllimport-default fix as synsat_core above.
+  if(WIN32 AND NOT _synsat_liblzma_type STREQUAL "SHARED_LIBRARY")
+    target_compile_definitions(test_decompress PRIVATE LZMA_API_STATIC=1)
+  endif()
 endif()
 
 # This test forces every clause into one hash bucket, so the DRUP checker is
