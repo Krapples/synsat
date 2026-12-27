@@ -38,6 +38,15 @@ any 0.x release). Release procedure: `docs/RELEASING.md`.
 
 ### Changed
 
+- The native C17 solver (`cfull/`) is now the default `synsat.exe`
+  (`SYNSAT_CFULL` default ON); the legacy C++ solver is opt-in only
+  (`SYNSAT_CPP_SOLVER=ON` / `build.ps1 -CppSolver`, built as
+  `synsat_cpp.exe`, with the C solver then named `synsat_cfull.exe`).
+  `-NoCfull` without `-CppSolver` builds no solver executable. The
+  C++ libraries, tools, tests and `synsat_synth` are unchanged; the
+  C++-only-feature tests are gated on `SYNSAT_CPP_SOLVER`. The
+  pre-swap C++-default state is preserved on branch
+  `legacy/cpp-synsat`.
 - Docs split: exploratory research findings moved verbatim from
   `docs/EVIDENCE.md` to new `docs/RESEARCH.md` (indexed from
   `docs/EVIDENCE.md`); the load-bearing ledger content is unchanged.

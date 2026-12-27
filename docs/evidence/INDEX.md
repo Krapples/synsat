@@ -51,7 +51,8 @@ exploratory research findings in ../RESEARCH.md). Checksums in CHECKSUMS.sha256.
 - report.md
 
 ## coresearch
-- report.md
+- rawfleet-tally.md
+- synth.md
 
 ## debates
 - synthesis-final.md

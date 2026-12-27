@@ -27,6 +27,12 @@ around it.
 - [ ] `project(synsat VERSION X.Y.Z …)` in `CMakeLists.txt` (single
       source; `<synsat/version.hpp>`, `synsat_version()`, the CMake
       package version file, and CPack all derive from it).
+- [ ] Note the default `synsat.exe` is the C solver (`cfull/`), whose
+      `--version` output is a hardcoded string in `cfull/cf_main.c`
+      (`synsat version 0.1.0 git unknown build unknown`) that does NOT
+      derive from `project(... VERSION ...)`; the C++ solver's
+      (`synsat_cpp`) does. Decide whether the C string needs updating
+      for this release.
 - [ ] Grep the tree for the old version string. Update live pins only;
       historical evidence (frozen-corpus manifest, evidence reports)
       stays as recorded.

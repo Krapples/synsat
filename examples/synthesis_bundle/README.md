@@ -2,10 +2,10 @@
 
 One small four-input synthesis instance whose minimum AIG size is one gate
 **above** its starting (already proved) lower bound, replayed end-to-end with
-independently checked certificates. The CTest `test_synthesis_bundle`
-(`tests/synthesis_bundle.cmake`) runs exactly the commands below from a clean
-working directory and adds the two negative controls; everything here can
-also be replayed by hand.
+independently checked certificates. The `test_synthesis_bundle_bound` /
+`_k9` / `_k8` CTests (`tests/synthesis_bundle.cmake`) run exactly the
+commands below from a clean working directory and add the two negative
+controls; everything here can also be replayed by hand.
 
 ## Instance
 

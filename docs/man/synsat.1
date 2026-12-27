@@ -9,10 +9,25 @@ synsat \- CDCL SAT solver with DRUP/LRUP proof certificates
 .br
 .B synsat --version
 .SH DESCRIPTION
+.PP
+.B Note on which solver this page describes:
+the default
+.B synsat
+executable in a current build is the native C solver (\fBcfull/\fR), a
+plain CDCL solver that accepts only a subset of the options below and
+rejects the rest (proof, competitive, cube, inprocessing and
+\fB\-\-diagnose\fR options) with exit 2
+(\fBunsupported in cfull prototype:\fR \fIflag\fR). This page documents
+the opt\-in C++ solver, built only with
+\fBSYNSAT_CPP_SOLVER=ON\fR (or \fBbuild.ps1 \-CppSolver\fR) as
+.BR synsat_cpp ;
+the option list below is that solver's.
+.PP
 .B synsat
 reads a DIMACS CNF formula (from \fIFILE.cnf\fR, or standard input when no
-file is given) and prints a SAT\-SKELETON verdict line. For UNSAT inputs it
-can emit a machine\-checkable refutation proof in DRUP or LRUP format; the
+file is given) and prints a SAT\-SKELETON verdict line. The C++ solver
+can also, for UNSAT inputs, emit a
+machine\-checkable refutation proof in DRUP or LRUP format; the
 standalone
 .BR drup_check (1)
 and
@@ -25,14 +40,19 @@ Farkas lane emits to a text \fB\-\-proof\fR/\fB\-\-lrup\fR file \-\-
 against a formula in\-process, prints a
 JSON verdict to stdout, and exits 0 when verified, 1 when rejected and
 2 on usage or I/O errors.
-Run
-.B synsat \-\-help
-for the full, authoritative option list.
+Run the built executable's
+.B \-\-help
+for its authoritative option list
+(\fBsynsat_cpp \-\-help\fR for the option set documented here; the
+default C \fBsynsat \-\-help\fR lists its plain\-CDCL subset).
 .SH OPTIONS
 ." Option entries are synchronized with the registry in
 ." cdcl/synsat_options.hpp (tests/check_flag_parity.py asserts every
 ." registry flag appears in --help, the shell completions, and this page).
-." synsat --help is the authoritative short-form source.
+." Those entries describe the opt-in C++ solver (synsat_cpp); the
+." default C synsat.exe accepts only the plain-CDCL subset listed by
+." its own --help (cfull/cf_main.c) and exits 2 on the rest.
+." synsat_cpp --help is the authoritative short-form source here.
 .TP
 .BI \-\-proof " FILE"
 Write a DRUP proof of unsatisfiability to \fIFILE\fR.
@@ -197,6 +217,9 @@ Print usage (including all strategy and cube options) and exit 0.
 .TP
 .B \-\-version
 Print the synsat version, git hash and build type, and exit 0.
+(The C++ solver prints the project version and the configure\-time git
+hash; the default C executable instead prints the hardcoded string
+\fBsynsat version 0.1.0 git unknown build unknown\fR.)
 .TP
 .BI \-\-reduce-interval " N"
 Learned\-clause reduction interval.

@@ -8,6 +8,15 @@ research findings (prototypes, censuses, scouts, surveys) are split to
 here verbatim. Metric definitions matter: most walls below are single runs
 unless stated; conflict-fixed counters are deterministic per seed.
 
+Current-state note (added after the C-default swap): the entries below
+are dated measurement records made with the then-default C++ solver.
+On current `master` the default `synsat.exe` is the native C solver
+(`cfull/`, plain CDCL only) and the C++ solver is opt-in
+(`SYNSAT_CPP_SOLVER=ON` / `build.ps1 -CppSolver`, built as
+`synsat_cpp.exe`). "Default"/"competitive"/"plain" results below
+therefore describe the historical C++ binary, not the current default
+executable; see `README.md` for the present build picture.
+
 ## Scoreboard (frozen30: tools/frozen30, 16 SAT / 14 UNSAT)
 
 - Plain default: 14/30 solved. Competitive: 19/30 in current manifest

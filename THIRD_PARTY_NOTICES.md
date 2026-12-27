@@ -6,8 +6,10 @@ texts are reproduced here as required. Helper binaries are NOT part of the
 synsat source tree and are never committed to this repository (`*.exe` is
 gitignored). Verbatim license texts are also vendored under
 `third_party/licenses/` (see `third_party/README.md` for provenance); this
-file is copied beside `synsat.exe` at build time whenever a helper is
-packaged, so a packaged bundle carries these notices with it.
+file is copied beside the C++ solver executable at build time
+whenever a helper is packaged (helper packaging happens only in
+`SYNSAT_CPP_SOLVER=ON` builds, beside `synsat_cpp`), so a packaged
+bundle carries these notices with it.
 
 ## satsuma 1.4 (with dejavu 2.1 and tsl robin headers)
 

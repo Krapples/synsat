@@ -1,8 +1,11 @@
 # Third-party helpers — provenance
 
 `synsat` can package two optional external helper executables beside
-`synsat.exe` (see "satsuma packaging" / "kissat packaging" in the root
-`CMakeLists.txt`). The helpers are **not** built from this tree and their
+the C++ solver executable (see "satsuma packaging" / "kissat packaging"
+in the root `CMakeLists.txt`). Packaging happens only in
+`SYNSAT_CPP_SOLVER=ON` builds, beside `synsat_cpp` (output name in
+such a build); the default build (C solver as `synsat.exe`) packages
+no helpers. The helpers are **not** built from this tree and their
 binaries are **never committed** (`*.exe` is gitignored); they are passed
 in explicitly (`-DSYNSAT_SATSUMA_EXE=...` / `-DSYNSAT_KISSAT_EXE=...`) or
 auto-discovered from `../synsat-bench/bin/`, `build/`, or a pre-seeded
@@ -10,7 +13,7 @@ build tree. Both helpers are MIT-licensed upstream — neither is copyleft
 and neither imposes a source-offer or relicensing obligation on synsat
 (itself MIT, see root `LICENSE`). This file records provenance, the
 vendored license texts, and build-from-source recipes; the summary
-notices shipped beside a packaged `synsat.exe` are in
+notices shipped beside a packaged C++ solver executable are in
 `../THIRD_PARTY_NOTICES.md`.
 
 Provenance evidence is the 2026-12-12 audit (binary self-reports, binary
@@ -35,9 +38,10 @@ Notes:
   `STATUS` line at configure time — trust that line for a given build.
 - satsuma's `src/proof.h` (proof logging) is by Markus Anders and
   Wietze Koops, under the same satsuma MIT LICENSE.
-- Neither binary carries `THIRD_PARTY_NOTICES.md` by itself: CMake now
-  copies `../THIRD_PARTY_NOTICES.md` beside `synsat.exe` whenever a
-  helper is packaged. Do not redistribute a helper bundle without it.
+- Neither binary carries `THIRD_PARTY_NOTICES.md` by itself: CMake copies
+  `../THIRD_PARTY_NOTICES.md` beside the C++ solver executable whenever
+  a helper is packaged (`SYNSAT_CPP_SOLVER=ON` builds only). Do not
+  redistribute a helper bundle without it.
 
 ## Vendored license texts
 
@@ -73,7 +77,8 @@ byte-for-byte.
    the sha256 of the resulting `satsuma.exe`.
 4. Package it with
    `cmake -DSYNSAT_SATSUMA_EXE=<path-to-satsuma.exe> ...` (see the root
-   README "Build and test" section).
+   README "Building options" section; packaging requires
+   `SYNSAT_CPP_SOLVER=ON`).
 
 Caveat: upstream has an off-by-default `CLIQUES` CMake option that
 requires user-supplied `src/cliquer/` sources (absent from the `v1.4`

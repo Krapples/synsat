@@ -13,6 +13,14 @@ proof-partition sweep keeping the 0.7 fraction (Wave135 knob, default
 unchanged). Full archived measurement reports are in
 [`docs/evidence/`](evidence/INDEX.md).
 
+Current-state note (added after the C-default swap): the findings
+below are historical records measured with the C++ solver, which was
+the default `synsat.exe` at the time. On current `master` that solver
+is opt-in (`SYNSAT_CPP_SOLVER=ON`, built as `synsat_cpp.exe`) and the
+default `synsat.exe` is the C solver, which accepts none of the
+competitive/cube/proof/`--diagnose` flags used in these experiments.
+The moved sections themselves are unchanged.
+
 ## Treewidth survey (frozen30 subset, offline; Temp/opencode/treewidth/report.md)
 - 19/30 measured (MD all; MF16 n<=6000; MF16/64 supplementary SDP_96/SDP_106/gus). Completed
   ordering certifies tw<=width; aborted runs certify nothing.

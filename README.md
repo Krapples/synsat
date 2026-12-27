@@ -2,25 +2,35 @@
 
 [![CI](https://github.com/Krapples/synsat/actions/workflows/ci.yml/badge.svg)](https://github.com/Krapples/synsat/actions/workflows/ci.yml)
 
-`synsat` is a proof-producing CDCL SAT solver for DIMACS CNF formulas.
-It can emit DRUP and LRUP UNSAT certificates that standalone checkers
-verify, and it includes `synsat_synth`, an exact AIG synthesis tool that
-searches increasing gate budgets from a proved lower bound for a
-smallest circuit. The solver, checkers, and synthesis tool are built on
-the `synsat_core` C++ library, which is also installed for use in other
-projects.
+`synsat` is a CDCL SAT solver for DIMACS CNF formulas, and the tree
+also includes `synsat_synth`, an exact AIG synthesis tool that searches
+increasing gate budgets from a proved lower bound for a smallest
+circuit.
 
-`synsat --help` and the man page are authoritative for all flags and
-options.
+The default build's `synsat.exe` is the native C17 solver in `cfull/`
+(plain CDCL; it does not emit proofs). The proof-producing C++ solver
+— which can emit DRUP and LRUP UNSAT certificates that the standalone
+checkers verify — is opt-in: build with `.\build.ps1 -CppSolver`
+(`-DSYNSAT_CPP_SOLVER=ON`) to also get it as `synsat_cpp.exe` (the C
+solver is then named `synsat_cfull.exe`). The checkers and the
+synthesis tool are built on the `synsat_core` C++ library, which is
+also installed for use in other projects; `-NoCfull` without
+`-CppSolver` builds no `synsat` solver executable at all.
+
+Run `--help` on the executable you built: the default C `synsat`
+accepts a plain-CDCL subset of flags (proof, competitive, cube and
+inprocessing flags exit 2 as unsupported), while the man page lists
+the C++ solver's full option set.
 
 ## Features
 
-- CDCL solving with SAT models, UNSAT certificates, and UNKNOWN results
-  under resource limits.
-- DRUP/LRUP proof recording and checking, including in-process checking
-  with `--check-proof` and standalone checker executables.
-- Plain sequential, competitive portfolio, and cube-and-conquer search
-  modes.
+- CDCL solving with SAT models, UNSAT certificates (C++ solver), and
+  UNKNOWN results under resource limits.
+- DRUP/LRUP proof recording and checking in the C++ solver, including
+  in-process checking with `--check-proof` and standalone checker
+  executables. The default C `synsat.exe` emits no certificates.
+- Plain sequential search (both solvers), plus competitive portfolio
+  and cube-and-conquer modes in the C++ solver.
 - Input from a file argument or standard input, including
   gzip-compressed CNF.
 - Exact AIG synthesis in `synsat_synth`: find a smallest AIG for a truth
@@ -47,6 +57,13 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
+The default build produces `synsat` (the C solver), `synsat_synth`
+and the standalone checkers. Add `-CppSolver` to `build.ps1`
+(or `-DSYNSAT_CPP_SOLVER=ON` to CMake) for the additional C++ solver
+as `synsat_cpp` (the C solver is then `synsat_cfull`); `-NoCfull`
+alone builds no solver executable. See
+[Building options](#building-options) below.
+
 Try the bundled tiny instances. On Windows, use `.\build\synsat.exe`
 in place of `./build/synsat`:
 
@@ -61,11 +78,17 @@ An undecided run prints `s UNKNOWN` and exits 0.
 
 ## Proofs
 
+Proof emission and `--check-proof` are C++-solver features: build the
+opt-in solver (`.\build.ps1 -CppSolver`) and use `synsat_cpp` below.
+The default C `synsat.exe` rejects `--proof`, `--lrup`,
+`--check-proof`, `--certified` and `--require-proof` with exit 2
+(`unsupported in cfull prototype: <flag>`).
+
 Write an LRUP proof for an UNSAT instance, then check it:
 
 ```sh
-synsat --lrup proof.lrat examples/tiny_unsat.cnf
-synsat --check-proof examples/tiny_unsat.cnf proof.lrat
+synsat_cpp --lrup proof.lrat examples/tiny_unsat.cnf
+synsat_cpp --check-proof examples/tiny_unsat.cnf proof.lrat
 ```
 
 The first command exits 20 when it proves UNSAT. The second prints a
@@ -75,7 +98,7 @@ for a proof file: it keeps inprocessing enabled, while `--proof FILE`
 (DRUP) disables it.
 
 To require a proof-backed UNSAT verdict without writing a proof file,
-add `--require-proof`: `synsat --require-proof examples/tiny_unsat.cnf`
+add `--require-proof`: `synsat_cpp --require-proof examples/tiny_unsat.cnf`
 exits 20 only when the UNSAT verdict is proof-backed, and otherwise
 reports UNKNOWN with exit 0. The guarantee is UNSAT-only: SAT is
 unchanged, so SAT with `--no-model` or a truncated model stays exit 10
@@ -95,8 +118,8 @@ Trust tiers, in short:
   `search-conditional` for a plain minimum search (solver UNSAT budgets
   without certificates, and the caller-supplied `--start` bound).
 
-Mode-by-mode trust rules are documented in the man page and in
-[`docs/LIBRARY_API.md`](docs/LIBRARY_API.md).
+Mode-by-mode trust rules for the C++ solver are documented in its
+man page and in [`docs/LIBRARY_API.md`](docs/LIBRARY_API.md).
 
 ## Library
 
@@ -135,7 +158,7 @@ full library contract is in
 
 | Topic | Document |
 | --- | --- |
-| Solver man page | [`docs/man/synsat.1`](docs/man/synsat.1) |
+| C++ solver man page | [`docs/man/synsat.1`](docs/man/synsat.1) |
 | Library API | [`docs/LIBRARY_API.md`](docs/LIBRARY_API.md) |
 | Benchmark evidence | [`docs/EVIDENCE.md`](docs/EVIDENCE.md) |
 | Research notes | [`docs/RESEARCH.md`](docs/RESEARCH.md) |
@@ -147,13 +170,24 @@ full library contract is in
 
 ## Building options
 
-- `SYNSAT_WITH_XZ=ON` reads `.xz`-compressed CNF natively via liblzma.
-  It is off by default, and the default build rejects `.xz` input. On
-  Windows, `.\build.ps1 -WithXz -XzToolchainFile <path-to-vcpkg.cmake>`
-  enables it.
-- Pass `-DSYNSAT_SATSUMA_EXE=<path>` or `-DSYNSAT_KISSAT_EXE=<path>` to
-  copy your own satsuma or kissat helper beside the built `synsat`.
-  See [`third_party/README.md`](third_party/README.md) for build notes.
+- Solver selection: `SYNSAT_CFULL` (CMake default ON; `build.ps1
+  -NoCfull` for OFF) builds the C solver, which is `synsat.exe` by
+  default. `SYNSAT_CPP_SOLVER` (default OFF; `build.ps1 -CppSolver`)
+  additionally builds the legacy C++ solver as `synsat_cpp.exe` and
+  renames the C solver to `synsat_cfull.exe`. With both OFF
+  (`-NoCfull` alone) no solver executable is built, though
+  `synsat_synth`, the checkers and the libraries still are.
+- `SYNSAT_WITH_XZ=ON` makes the C++ solver/library read
+  `.xz`-compressed CNF natively via liblzma. It is off by default, the
+  default C `synsat.exe` rejects `.xz` input, and the C++ path rejects
+  it too while the option is off. On Windows,
+  `.\build.ps1 -WithXz -CppSolver -XzToolchainFile <path-to-vcpkg.cmake>`
+  enables it for the C++ solver.
+- In C++-solver builds only (`SYNSAT_CPP_SOLVER=ON`), pass
+  `-DSYNSAT_SATSUMA_EXE=<path>` or `-DSYNSAT_KISSAT_EXE=<path>` to copy
+  your own satsuma or kissat helper beside `synsat_cpp`; the default
+  build packages no helpers. See
+  [`third_party/README.md`](third_party/README.md) for build notes.
 - `SYNSAT_BUILD_LRAT_ISA=ON` builds the verified `lrat_isa` LRUP
   checker from the checked-in LLVM export. It needs clang; set
   `SYNSAT_LRAT_ISA_CLANG` if clang is not found automatically.

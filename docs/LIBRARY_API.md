@@ -12,6 +12,13 @@ contract is:
 - CMake package: `find_package(synsat CONFIG REQUIRED)` (see Quickstart).
 - C++20 is required for the C++ headers; the C API header is C11-clean.
 
+Note on executables: the default `synsat.exe` is not built from this
+library. It is the native C17 solver in `cfull/` (`SYNSAT_CFULL`
+default ON). `synsat_core` is still linked into the checkers,
+`synsat_synth` and the tools, and the C++ solver executable is built
+from it only when `SYNSAT_CPP_SOLVER=ON` (output name `synsat_cpp`;
+the C solver then keeps the name `synsat_cfull`).
+
 ## Quickstart
 
 Installed package (`CMAKE_PREFIX_PATH` pointing at the install prefix, or

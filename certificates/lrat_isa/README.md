@@ -1,4 +1,4 @@
-# `synsat_lrat_isa`
+# `lrat_isa`
 
 This directory contains SynSat's native command-line integration for the Isabelle/HOL LRUP
 checker. The generated LLVM body and support code are copied from `lammich/lrat_isa` at commit
@@ -24,8 +24,8 @@ The official LLVM archive SHA-256 used for that validation was
 cmake -S synsat -B synsat/build `
   -DSYNSAT_BUILD_LRAT_ISA=ON `
   -DSYNSAT_LRAT_ISA_CLANG="C:/Program Files/LLVM/bin/clang.exe"
-cmake --build synsat/build --config Release --target synsat_lrat_isa --parallel 8
-ctest --test-dir synsat/build -C Release -R 'synsat_(lrat_isa|cube_lrup_flatten)'
+cmake --build synsat/build --config Release --target lrat_isa --parallel 8
+ctest --test-dir synsat/build -C Release -R 'lrat_isa|cube_lrup_flatten'
 ```
 
 Set `SYNSAT_LRAT_ISA_CLANG` to the path of the native `clang.exe` installation. The option is
@@ -44,7 +44,9 @@ both `synsat_cube_check` and the native `lrat_isa` adapter. After removing a dup
 proof replay, removing an intermediate parser copy, and preserving safe worker deletions,
 end-to-end Windows times were 1.869–2.273 s with 162.9–198.3 MiB peak RSS. Exact hashes,
 before/after measurements, and Sol's review disposition are in the
-[native cube-package result record](../../../benchmarks/results/synsat/proof-verification-baseline-20261203/cube-package-lratisa-native.json).
+native cube-package result record
+(`benchmarks/results/synsat/proof-verification-baseline-20261203/cube-package-lratisa-native.json`,
+not present in this tree).
 No SAT solver was run for these checks.
 
 ## Checking a SynSat proof
@@ -52,13 +54,13 @@ No SAT solver was run for these checks.
 For a single proof chain, the checker takes the exact CNF and binary LRUP proof paths:
 
 ```powershell
-synsat/build/Release/synsat_lrat_isa.exe proofs/xor4.k8.cnf proofs/xor4.k8.lratb
+synsat/build/Release/lrat_isa.exe proofs/xor4.k8.cnf proofs/xor4.k8.lratb
 ```
 
 To check a SynSat custom multi-cube package on Windows, use:
 
 ```powershell
-synsat/build/Release/synsat_lrat_isa.exe --cube-lrup proofs/xor4.k8.cube-lrup
+synsat/build/Release/lrat_isa.exe --cube-lrup proofs/xor4.k8.cube-lrup
 ```
 
 `synsat_synth --lrup-binary-prefix` writes the same package in binary (`.cube-lrupb`, header
@@ -85,15 +87,15 @@ coverage, gives each worker's private variables a disjoint range, builds the sel
 refutation, serializes the flattened proof as binary LRUP to a temporary file, and checks the
 resulting CNF/proof pair with the exported `lrat_isa` checker. It does not run SynSat's own
 checker on each worker first: `lrat_isa` checks every flattened worker step itself
-(`synsat_cube_check` still runs SynSat's checker on the whole package). The temporary proof is removed when the process exits. This
+(`cube_certificate` still runs SynSat's checker on the whole package). The temporary proof is removed when the process exits. This
 is an adapter into `lrat_isa`; the Isabelle-exported checker itself still accepts standard CNF and
 binary LRUP, not SynSat's package syntax.
 
 For an existing ASCII LRUP proof, convert it first with SynSat's converter:
 
 ```powershell
-synsat/build/Release/synsat_lrup_binary.exe proofs/input.k8.lrat proofs/input.k8.lratb
-synsat/build/Release/synsat_lrat_isa.exe proofs/input.k8.cnf proofs/input.k8.lratb
+synsat/build/Release/lrup_binary.exe proofs/input.k8.lrat proofs/input.k8.lratb
+synsat/build/Release/lrat_isa.exe proofs/input.k8.cnf proofs/input.k8.lratb
 ```
 
 `lrat_isa` verifies the exact DIMACS CNF and binary LRUP certificate. That result does not prove

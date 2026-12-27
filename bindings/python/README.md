@@ -11,8 +11,12 @@ nanobind/C-extension build: load the shared library built from the same
 
 ```sh
 cmake -S . -B build -DSYNSAT_BUILD_SHARED_C_API=ON
-cmake --build build --target synsat synsat_c_api_shared
+cmake --build build --target synsat_c_api_shared
 ```
+
+There is no `synsat` target in a default build: the default
+`synsat.exe` is the C solver, and the C++ solver target exists only
+with `-DSYNSAT_CPP_SOLVER=ON` (output `synsat_cpp`).
 
 On Windows this produces `synsat_c_api_shared.dll`; on Linux
 `libsynsat_c_api_shared.so`; on macOS `libsynsat_c_api_shared.dylib`.
@@ -64,7 +68,13 @@ documented no-op (unlike a DIMACS empty clause, which is UNSAT).
 ## Parity test
 
 ```sh
-python bindings/python/test_parity.py --lib <shared-lib> --cli <synsat-exe>
-# or, with SYNSAT_BUILD_SHARED_C_API=ON and Python found at configure time:
+python bindings/python/test_parity.py --lib <shared-lib> --cli <synsat_cpp-exe>
+# or, with SYNSAT_BUILD_SHARED_C_API=ON, SYNSAT_CPP_SOLVER=ON and Python
+# found at configure time (the ctest registration is gated on the C++
+# solver and passes its executable as --cli):
 ctest --test-dir build -R test_python_parity --output-on-failure
 ```
+
+For the library-vs-CLI parity run, point `--cli` at the C++ solver
+(`synsat_cpp.exe` from a `-DSYNSAT_CPP_SOLVER=ON` build), not at the
+default C `synsat.exe`.
