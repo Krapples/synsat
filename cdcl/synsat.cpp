@@ -1,5 +1,6 @@
 #include "synsat.hpp"
 #include "synsat_internal.hpp"
+#include "propagate.h"
 #include "lrup_binary.hpp"
 
 #include <algorithm>
@@ -11,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
+#include <new>
 #include <sstream>
 #include <stdexcept>
 #include <tuple>
@@ -161,7 +163,10 @@ bool normalize_input(std::span<const int> input, std::vector<int>& out) {
 } // namespace
 
 Solver::Solver() = default;
-Solver::~Solver() = default;
+Solver::~Solver() {
+  for (auto& lists : watch_lists_)
+    if (lists.clauses.direct()) std::free(lists.clauses.data);
+}
 
 int Solver::clause_size(int clause) const {
   return static_cast<int>(clauses_[static_cast<std::size_t>(clause)].size);
@@ -607,6 +612,134 @@ void Solver::grow_values(int variable_count) {
   value_capacity_ = capacity;
 }
 
+std::span<const Solver::BinaryImplication> Solver::binary_list(std::size_t list_index) const {
+  const WatchSegment& segment = watch_lists_[list_index].binary;
+  if (segment.size == 0) return {};
+  return {binary_pool_.data() + segment.begin, segment.size};
+}
+
+std::span<const Solver::Watcher> Solver::watcher_list(std::size_t list_index) const {
+  const ClauseList& segment = watch_lists_[list_index].clauses;
+  if (segment.size == 0) return {};
+  if (segment.direct()) return {segment.data, segment.size};
+  return {watcher_pool_.data() + segment.begin, segment.size};
+}
+
+void Solver::append_binary_implication(std::size_t list_index, BinaryImplication implication) {
+  WatchSegment& segment = watch_lists_[list_index].binary;
+  // Checked uint32 segment invariant before any storage is modified
+  // (mirrors cp_segment_growth in the C core).
+  if (segment.size > segment.capacity ||
+      static_cast<std::uint64_t>(segment.begin) + segment.capacity > binary_pool_.size())
+    throw std::length_error("binary watch segment invariant violated");
+  if (segment.size < segment.capacity) {
+    binary_pool_[segment.begin + segment.size++] = implication;
+    return;
+  }
+  if (segment.capacity > std::numeric_limits<std::uint32_t>::max() / 2 ||
+      segment.size > std::numeric_limits<std::uint32_t>::max() - 4)
+    throw std::length_error("binary watch segment growth overflows 32 bits");
+  const std::uint32_t old_size = segment.size;
+  std::uint32_t new_capacity = segment.capacity != 0 ? segment.capacity * 2 : 8;
+  if (new_capacity < old_size + 4) new_capacity = old_size + 4;
+  if (binary_pool_.size() > std::numeric_limits<std::uint32_t>::max() - new_capacity)
+    throw std::length_error("binary watch pool exceeds the 32-bit segment range");
+  const std::uint32_t new_begin = static_cast<std::uint32_t>(binary_pool_.size());
+  binary_pool_.resize(binary_pool_.size() + new_capacity);
+  for (std::uint32_t i = 0; i < old_size; ++i)
+    binary_pool_[new_begin + i] = binary_pool_[segment.begin + i];
+  segment.begin = new_begin;
+  segment.capacity = new_capacity;
+  binary_pool_[new_begin + old_size] = implication;
+  segment.size = old_size + 1;
+}
+
+void Solver::append_watcher(std::size_t list_index, Watcher watcher) {
+  ClauseList& segment = watch_lists_[list_index].clauses;
+  const std::uint32_t cap = segment.real_capacity();
+  const bool direct = segment.direct();
+  if (segment.size > cap ||
+      (direct ? (cap != 0 && segment.data == nullptr)
+              : static_cast<std::uint64_t>(segment.begin) + cap > watcher_pool_.size()))
+    throw std::length_error("watcher segment invariant violated");
+  if (segment.size < cap) {
+    if (direct) segment.data[segment.size++] = watcher;
+    else watcher_pool_[segment.begin + segment.size++] = watcher;
+    return;
+  }
+  if (cap > std::numeric_limits<std::uint32_t>::max() / 2 ||
+      segment.size > std::numeric_limits<std::uint32_t>::max() - 4)
+    throw std::length_error("watcher segment growth overflows 32 bits");
+  const std::uint32_t old_size = segment.size;
+  std::uint32_t new_capacity = cap != 0 ? cap * 2 : 8;
+  if (new_capacity < old_size + 4) new_capacity = old_size + 4;
+  if (direct || old_size >= static_cast<std::uint32_t>(CP_WATCHER_MIGRATE_T)) {
+    // Direct growth or flat->direct migration at the length threshold.
+    if (static_cast<std::uint64_t>(new_capacity) >
+        std::numeric_limits<std::size_t>::max() / sizeof(Watcher))
+      throw std::length_error("watcher list exceeds addressable memory");
+    if (direct) {
+      void* next = std::realloc(segment.data,
+                                static_cast<std::size_t>(new_capacity) * sizeof(Watcher));
+      if (next == nullptr) throw std::bad_alloc();
+      segment.data = static_cast<Watcher*>(next);
+    } else {
+      void* fresh = std::malloc(static_cast<std::size_t>(new_capacity) * sizeof(Watcher));
+      if (fresh == nullptr) throw std::bad_alloc();
+      auto* fresh_watchers = static_cast<Watcher*>(fresh);
+      for (std::uint32_t i = 0; i < old_size; ++i)
+        fresh_watchers[i] = watcher_pool_[segment.begin + i];
+      segment.data = fresh_watchers;
+    }
+    segment.capacity = new_capacity | ClauseList::kDirectBit;
+    segment.data[old_size] = watcher;
+    segment.size = old_size + 1;
+    return;
+  }
+  if (watcher_pool_.size() > std::numeric_limits<std::uint32_t>::max() - new_capacity)
+    throw std::length_error("watcher pool exceeds the 32-bit segment range");
+  const std::uint32_t new_begin = static_cast<std::uint32_t>(watcher_pool_.size());
+  watcher_pool_.resize(watcher_pool_.size() + new_capacity);
+  for (std::uint32_t i = 0; i < old_size; ++i)
+    watcher_pool_[new_begin + i] = watcher_pool_[segment.begin + i];
+  segment.begin = new_begin;
+  segment.capacity = new_capacity;
+  watcher_pool_[new_begin + old_size] = watcher;
+  segment.size = old_size + 1;
+}
+
+void Solver::ensure_amo_cache() {
+  if (amo_cache_valid_ &&
+      amo_cache_var_count_ == static_cast<std::size_t>(variable_count_) &&
+      amo_cache_con_count_ == native_at_most_one_constraints_.size())
+    return;
+  amo_occ_offsets_.assign(static_cast<std::size_t>(variable_count_) + 1, 0);
+  amo_occ_entries_.clear();
+  for (int variable = 0; variable < variable_count_; ++variable) {
+    if (static_cast<std::size_t>(variable) < native_at_most_one_occurrences_.size()) {
+      const auto& occurrences = native_at_most_one_occurrences_[static_cast<std::size_t>(variable)];
+      amo_occ_entries_.insert(amo_occ_entries_.end(), occurrences.begin(), occurrences.end());
+    }
+    if (amo_occ_entries_.size() > std::numeric_limits<std::uint32_t>::max())
+      throw std::length_error("native AMO occurrence cache exceeds the 32-bit range");
+    amo_occ_offsets_[static_cast<std::size_t>(variable) + 1] =
+        static_cast<std::uint32_t>(amo_occ_entries_.size());
+  }
+  amo_con_offsets_.assign(native_at_most_one_constraints_.size() + 1, 0);
+  amo_con_vars_.clear();
+  for (std::size_t constraint = 0; constraint < native_at_most_one_constraints_.size();
+       ++constraint) {
+    const auto& variables = native_at_most_one_constraints_[constraint];
+    amo_con_vars_.insert(amo_con_vars_.end(), variables.begin(), variables.end());
+    if (amo_con_vars_.size() > std::numeric_limits<std::uint32_t>::max())
+      throw std::length_error("native AMO constraint cache exceeds the 32-bit range");
+    amo_con_offsets_[constraint + 1] = static_cast<std::uint32_t>(amo_con_vars_.size());
+  }
+  amo_cache_var_count_ = static_cast<std::size_t>(variable_count_);
+  amo_cache_con_count_ = native_at_most_one_constraints_.size();
+  amo_cache_valid_ = true;
+}
+
 int Solver::literal_index(int literal) const {
   const int variable = abs_literal(literal) - 1;
   return 2 * variable + (literal < 0 ? 1 : 0);
@@ -690,15 +823,15 @@ int Solver::attach_clause(const std::vector<int>& literals, bool learned, int lb
   if (attach_watches && clause_size(id) == 2) {
     const int first = clause_literal(id, 0);
     const int second = clause_literal(id, 1);
-    watch_lists_[static_cast<std::size_t>(literal_index(-first))].binary.push_back({second, id});
-    watch_lists_[static_cast<std::size_t>(literal_index(-second))].binary.push_back({first, id});
+    append_binary_implication(static_cast<std::size_t>(literal_index(-first)), {second, id});
+    append_binary_implication(static_cast<std::size_t>(literal_index(-second)), {first, id});
   } else if (attach_watches && clause_size(id) >= 3) {
     const int first = clause_literal(id, 0);
     const int second = clause_literal(id, 1);
     const std::uint32_t ref = clauses_[static_cast<std::size_t>(id)].offset;
     // Visited when the watched literal becomes false.
-    watch_lists_[static_cast<std::size_t>(literal_index(-first))].clauses.push_back({ref, second});
-    watch_lists_[static_cast<std::size_t>(literal_index(-second))].clauses.push_back({ref, first});
+    append_watcher(static_cast<std::size_t>(literal_index(-first)), {ref, second});
+    append_watcher(static_cast<std::size_t>(literal_index(-second)), {ref, first});
   }
   return id;
 }
@@ -1871,244 +2004,282 @@ void Solver::set_limits(std::uint64_t conflict_limit, std::uint64_t propagation_
   propagation_limit_ = propagation_limit;
 }
 
+namespace {
+
+// Per-call loader handed to the C17 core as its callback context. The
+// core sees only void* trampolines; this struct never crosses into C.
+struct CpLoader {
+  Solver* solver = nullptr;
+};
+
+}  // namespace
+
+bool Solver::cp_poll_trampoline(void* ctx) {
+  auto* loader = static_cast<CpLoader*>(ctx);
+  return loader->solver->interrupted_.load(std::memory_order_relaxed);
+}
+
+bool Solver::cp_reserve_binary_trampoline(void* ctx, CpSolver* view, std::size_t need) {
+  auto* loader = static_cast<CpLoader*>(ctx);
+  Solver* self = loader->solver;
+  try {
+    if (self->binary_pool_.size() < need) self->binary_pool_.resize(need);
+  } catch (...) {
+    return false;
+  }
+  view->binary_pool = reinterpret_cast<CpBinaryImplication*>(self->binary_pool_.data());
+  view->binary_pool_len = need;
+  view->binary_pool_cap = self->binary_pool_.capacity();
+  return true;
+}
+
+bool Solver::cp_reserve_watcher_trampoline(void* ctx, CpSolver* view, std::size_t need) {
+  auto* loader = static_cast<CpLoader*>(ctx);
+  Solver* self = loader->solver;
+  try {
+    if (self->watcher_pool_.size() < need) self->watcher_pool_.resize(need);
+  } catch (...) {
+    return false;
+  }
+  view->watcher_pool = reinterpret_cast<CpWatcher*>(self->watcher_pool_.data());
+  view->watcher_pool_len = need;
+  view->watcher_pool_cap = self->watcher_pool_.capacity();
+  return true;
+}
+
+bool Solver::cp_grow_watcher_trampoline(void* ctx, CpSolver* view, std::size_t list_index,
+                                        std::uint32_t need_capacity, bool migrate) {
+  auto* loader = static_cast<CpLoader*>(ctx);
+  Solver* self = loader->solver;
+  try {
+    ClauseList& segment = self->watch_lists_[list_index].clauses;
+    if (static_cast<std::uint64_t>(need_capacity) >
+        std::numeric_limits<std::size_t>::max() / sizeof(Watcher))
+      return false;
+    if (migrate) {
+      if (segment.direct()) return false;
+      void* fresh = std::malloc(static_cast<std::size_t>(need_capacity) * sizeof(Watcher));
+      if (fresh == nullptr) return false;
+      auto* fresh_watchers = static_cast<Watcher*>(fresh);
+      for (std::uint32_t i = 0; i < segment.size; ++i)
+        fresh_watchers[i] = self->watcher_pool_[segment.begin + i];
+      segment.data = fresh_watchers;
+    } else {
+      if (!segment.direct()) return false;
+      void* next = std::realloc(segment.data,
+                                static_cast<std::size_t>(need_capacity) * sizeof(Watcher));
+      if (next == nullptr) return false;
+      segment.data = static_cast<Watcher*>(next);
+    }
+    segment.capacity = need_capacity | ClauseList::kDirectBit;
+    view->watch_lists = reinterpret_cast<CpWatchLists*>(self->watch_lists_.data());
+    view->watcher_pool = reinterpret_cast<CpWatcher*>(self->watcher_pool_.data());
+    view->watcher_pool_cap = self->watcher_pool_.capacity();
+  } catch (...) {
+    return false;
+  }
+  return true;
+}
+
+bool Solver::cp_reserve_trail_trampoline(void* ctx, CpSolver* view, std::size_t need) {
+  auto* loader = static_cast<CpLoader*>(ctx);
+  Solver* self = loader->solver;
+  try {
+    // Persistent sized extent (M5): grow the constructed extent to
+    // need without touching the logical length (the core tracks
+    // trail_len itself and syncs it back at exit via set_logical).
+    self->trail_.ensure_sized(need);
+  } catch (...) {
+    return false;
+  }
+  view->trail = self->trail_.data();
+  view->trail_sized = self->trail_.sized_extent();
+  view->trail_cap = self->trail_.capacity();
+  return true;
+}
+
+void Solver::cp_refresh_used_trampoline(void* ctx, CpSolver* view, int clause_id) {
+  auto* loader = static_cast<CpLoader*>(ctx);
+  Solver* self = loader->solver;
+  try {
+    self->refresh_used_clause(clause_id);
+  } catch (...) {
+    view->callback_oom = true;
+    return;
+  }
+  view->arena = self->literal_arena_.data();
+  view->arena_len = self->literal_arena_.size();
+  view->arena_cap = self->literal_arena_.capacity();
+}
+
+int Solver::cp_native_reason_trampoline(void* ctx, CpSolver* view, int first_variable,
+                                        int second_variable) {
+  auto* loader = static_cast<CpLoader*>(ctx);
+  Solver* self = loader->solver;
+  try {
+    const int reason = self->native_at_most_one_reason(first_variable, second_variable);
+    // Reason creation appends to the clause arena (and may reallocate
+    // it); sync every pool pointer the C core cached across the call.
+    view->arena = self->literal_arena_.data();
+    view->arena_len = self->literal_arena_.size();
+    view->arena_cap = self->literal_arena_.capacity();
+    view->watch_lists =
+        reinterpret_cast<CpWatchLists*>(self->watch_lists_.data());
+    view->binary_pool =
+        reinterpret_cast<CpBinaryImplication*>(self->binary_pool_.data());
+    view->binary_pool_cap = self->binary_pool_.capacity();
+    view->watcher_pool = reinterpret_cast<CpWatcher*>(self->watcher_pool_.data());
+    view->watcher_pool_cap = self->watcher_pool_.capacity();
+    return reason;
+  } catch (...) {
+    view->callback_oom = true;
+    return -1;
+  }
+}
+
+// Propagation runs in the C17 core (cport/propagate.c) on a per-call view
+// of solver-owned storage: values_/arena/trail are passed by pointer with
+// trail_sized tracking the vector's sized extent, and the watch pools are
+// the flat binary_pool_/watcher_pool_ arrays behind the offset segments
+// in watch_lists_. Allocation growth inside the core goes through the
+// reserve trampolines above (the vectors stay the owners); the native
+// AMO reason, the tiered-LBD refresh, and the interrupt poll are
+// callbacks with HEAD's exact return/counter semantics. On exit the
+// view's queue_head, trail extent, pool extents, arena extent, and
+// counters are synced back before any return (CP_OOM becomes bad_alloc,
+// matching the old vector-throw behavior after state sync).
 int Solver::propagate() {
+  // The C and C++ layouts are the same by construction; pin that down so
+  // the reinterpret_casts below are checked, not hoped for.
+  static_assert(sizeof(WatchLists) == sizeof(CpWatchLists));
+  static_assert(alignof(WatchLists) == alignof(CpWatchLists));
+  static_assert(offsetof(WatchLists, binary) == offsetof(CpWatchLists, binary));
+  static_assert(offsetof(WatchLists, clauses) == offsetof(CpWatchLists, clauses));
+  static_assert(sizeof(WatchSegment) == sizeof(CpWatchSegment));
+  static_assert(alignof(WatchSegment) == alignof(CpWatchSegment));
+  static_assert(offsetof(WatchSegment, begin) == offsetof(CpWatchSegment, begin));
+  static_assert(offsetof(WatchSegment, size) == offsetof(CpWatchSegment, size));
+  static_assert(offsetof(WatchSegment, capacity) == offsetof(CpWatchSegment, capacity));
+  static_assert(sizeof(BinaryImplication) == sizeof(CpBinaryImplication));
+  static_assert(alignof(BinaryImplication) == alignof(CpBinaryImplication));
+  static_assert(offsetof(BinaryImplication, implied) == offsetof(CpBinaryImplication, implied));
+  static_assert(offsetof(BinaryImplication, reason) == offsetof(CpBinaryImplication, reason));
+  static_assert(sizeof(Watcher) == sizeof(CpWatcher));
+  static_assert(alignof(Watcher) == alignof(CpWatcher));
+  static_assert(offsetof(Watcher, ref) == offsetof(CpWatcher, ref));
+  static_assert(offsetof(Watcher, blocker) == offsetof(CpWatcher, blocker));
+  static_assert(sizeof(VarInfo) == sizeof(CpVarInfo));
+  static_assert(alignof(VarInfo) == alignof(CpVarInfo));
+  static_assert(offsetof(VarInfo, level) == offsetof(CpVarInfo, level));
+  static_assert(offsetof(VarInfo, reason) == offsetof(CpVarInfo, reason));
+  static_assert(std::is_standard_layout_v<WatchLists> &&
+                std::is_standard_layout_v<CpWatchLists>);
+  static_assert(std::is_trivially_copyable_v<WatchLists> &&
+                std::is_trivially_copyable_v<CpWatchLists>);
+  static_assert(std::is_trivially_copyable_v<Watcher> &&
+                std::is_trivially_copyable_v<CpWatcher>);
+  static_assert(std::is_trivially_copyable_v<BinaryImplication> &&
+                std::is_trivially_copyable_v<CpBinaryImplication>);
   const ElapsedTimer timing(phase_timing_ ? &stats_.propagate_ns : nullptr);
   if (queue_head_ == trail_.size()) return kNoConflict;
-  // Hot-loop counters live in locals and are added to stats_ on every exit.
-  // Written straight to stats_, each increment had to be stored to memory,
-  // because the int8_t assignment writes may alias any object. Counts that
-  // follow from others are derived on exit: every watcher visit is a blocker
-  // hit or a clause fetch, and every propagation here uses its reason once.
-  struct Counters {
-    Stats& stats;
-    std::uint64_t propagations = 0;
-    std::uint64_t binary_visits = 0, binary_propagations = 0, binary_conflicts = 0;
-    std::uint64_t watcher_visits = 0, watcher_blocker_hits = 0;
-    std::uint64_t watcher_stale_entries = 0, watcher_relocations = 0;
-    std::uint64_t long_clause_literal_scans = 0;
-    std::uint64_t native_propagations = 0, native_conflicts = 0;
-    ~Counters() {
-      stats.propagations += propagations;
-      stats.binary_visits += binary_visits;
-      stats.binary_propagations += binary_propagations;
-      stats.binary_conflicts += binary_conflicts;
-      stats.watcher_visits += watcher_visits;
-      stats.watcher_blocker_hits += watcher_blocker_hits;
-      stats.watcher_clause_fetches += watcher_visits - watcher_blocker_hits;
-      stats.watcher_stale_entries += watcher_stale_entries;
-      stats.watcher_relocations += watcher_relocations;
-      stats.long_clause_literal_scans += long_clause_literal_scans;
-      stats.reason_uses += propagations;
-      stats.native_cardinality_propagations += native_propagations;
-      stats.native_cardinality_conflicts += native_conflicts;
-    }
-  } counters{stats_};
-  std::uint64_t visited = 0;
   const bool native = !native_at_most_one_constraints_.empty();
-  // For the same aliasing reason, flags and array bases are held in locals:
-  // as members they were reloaded after every assignment. Propagation creates
-  // no variables and no watch lists, so the value, level/reason and watch
-  // list arrays keep their storage (native reasons may grow the clause arena,
-  // which is re-read below).
-  std::int8_t* const values = values_;
-  VarInfo* const info = var_info_.data();
-  WatchLists* const watch_lists = watch_lists_.data();
-  const bool blocking = blocking_literals_;
-  const bool keep_satisfied_watch = vmtf_;
-  // Tiered reduction refreshes a reason's LBD and tier at every use; the
-  // other policies only count the use in the clause header (note_clause_use).
-  const bool refresh_used = reduce_policy_ == ReducePolicy::TieredLbd;
-  // Vivification propagates without the clause it is shortening.
-  const std::uint32_t ignored = vivify_ignore_ref_;
-  const int level = decision_level();
-  // enqueue_unassigned for a propagated literal (its reason is a clause).
-  const auto assign = [&](int literal, int reason) {
-    values[literal] = 1;
-    values[-literal] = -1;
-    info[(literal < 0 ? -literal : literal) - 1] = {level, reason};
-    trail_.push_back(literal);
-    ++counters.propagations;
-  };
-  constexpr std::ptrdiff_t kInterruptPollWatches = 4096;
-  // Poll the interrupt atomic once per 1024 assignments at the loop top
-  // (was: once per assignment). queue_head_ semantics are unchanged: on an
-  // interrupt the current assignment is still queued unprocessed and is
-  // replayed by the next propagate() after backtracking/clearing.
-  // High-fanout literals also poll within long watch lists so splitting and
-  // retirement can interrupt them.
-  std::uint32_t interrupt_countdown = 1024;
-  while (queue_head_ < trail_.size()) {
-    if (--interrupt_countdown == 0) {
-      interrupt_countdown = 1024;
-      if (interrupted_.load(std::memory_order_relaxed)) return kInterrupted;
-    }
-    const int assigned = trail_[queue_head_];
-    if (native && assigned > 0) {
-      const int selected = assigned - 1;
-      for (int constraint_id :
-           native_at_most_one_occurrences_[static_cast<std::size_t>(selected)]) {
-        const auto& variables = native_at_most_one_constraints_[
-            static_cast<std::size_t>(constraint_id)];
-        for (int other : variables) {
-          if (other == assigned) continue;
-          // Replaying this assignment after an interruption is idempotent.
-          if (((visited++) & 4095U) == 0U && interrupted_.load(std::memory_order_relaxed))
-            return kInterrupted;
-          const int value = values[-other];
-          if (value > 0) continue;
-          const int reason = native_at_most_one_reason(assigned, other);
-          if (value < 0) {
-            ++counters.native_conflicts;
-            return reason;
-          }
-          // Binary reasons: count the use without loading the clause. Its
-          // usage and LBD fields only steer reduction of long learned clauses.
-          assign(-other, reason);
-          ++counters.native_propagations;
-        }
-      }
-    }
-    const int falsified = -assigned;
-    WatchLists& lists = watch_lists[literal_index(assigned)];
-    {
-      // Binary clauses are never reduction candidates, so propagating one
-      // skips note_clause_use and the cache miss on the clause descriptor.
-      const BinaryImplication* const begin = lists.binary.data();
-      const BinaryImplication* const end = begin + lists.binary.size();
-      const BinaryImplication* poll_at = begin + std::min(end - begin, kInterruptPollWatches);
-      for (const BinaryImplication* implication = begin; implication != end; ++implication) {
-        if (implication == poll_at) {
-          if (interrupted_.load(std::memory_order_relaxed)) {
-            counters.binary_visits += static_cast<std::uint64_t>(implication - begin);
-            return kInterrupted;
-          }
-          poll_at += std::min(end - poll_at, kInterruptPollWatches);
-        }
-        const int value = values[implication->implied];
-        if (value < 0) {
-          counters.binary_visits += static_cast<std::uint64_t>(implication - begin) + 1;
-          ++counters.binary_conflicts;
-          return implication->reason;
-        }
-        if (value == 0) {
-          assign(implication->implied, implication->reason);
-          ++counters.binary_propagations;
-        }
-      }
-      counters.binary_visits += static_cast<std::uint64_t>(end - begin);
-    }
-    std::vector<Watcher>& list = lists.clauses;
-    // A replacement watch cannot move to the falsified literal, so this list
-    // never grows or reallocates during the scan: raw pointers stay valid.
-    Watcher* const begin = list.data();
-    Watcher* const end = begin + list.size();
-    Watcher* read = begin;
-    Watcher* write = begin;
-    Watcher* poll_at = begin + std::min(end - begin, kInterruptPollWatches);
-    // Keep the unread tail when the assignment needs to be replayed.
-    // If nothing moved, all the entries are already in their final slots.
-    const auto preserve_tail = [&] {
-      counters.watcher_visits += static_cast<std::uint64_t>(read - begin);
-      if (read != write) {
-        const auto* compacted_end = std::copy(read, end, write);
-        list.resize(static_cast<std::size_t>(compacted_end - begin));
-      }
-    };
-    // Nothing below reallocates the arena, so one base pointer serves.
-    int* const arena = literal_arena_.data();
-    while (read != end) {
-      if (read == poll_at) {
-        if (interrupted_.load(std::memory_order_relaxed)) {
-          preserve_tail();
-          return kInterrupted;
-        }
-        poll_at += std::min(end - poll_at, kInterruptPollWatches);
-      }
-      const Watcher watcher = *read++;
-      // The blocker is a literal from this clause. If it is true, the clause
-      // is satisfied regardless of which watch moved most recently, so avoid
-      // loading the clause and inspecting its watched positions.
-      if (blocking && values[watcher.blocker] > 0) {
-        *write++ = watcher;
-        ++counters.watcher_blocker_hits;
-        continue;
-      }
-      if (watcher.ref == ignored) {
-        *write++ = watcher;
-        continue;
-      }
-      int* const literals = arena + watcher.ref;
-      int* const header = literals - kClauseHeader;
-      const std::size_t literal_count = static_cast<std::size_t>(header[1]);
-      if (literal_count < 3) {
-        ++counters.watcher_stale_entries;
-        continue;
-      }
-
-      int watched = -1;
-      if (literals[0] == falsified) watched = 0;
-      else if (literals[1] == falsified) watched = 1;
-      if (watched < 0) {
-        ++counters.watcher_stale_entries;
-        continue; // stale entry after a watch move
-      }
-      const int other = literals[1 - watched];
-      const int other_value = values[other];
-      if (other_value > 0) {
-        *write++ = {watcher.ref, other};
-        continue;
-      }
-
-      std::size_t scan_start = static_cast<std::size_t>(header[2]);
-      if (scan_start < 2 || scan_start >= literal_count) scan_start = 2;
-      // Two contiguous ranges keep wraparound and statistics out of the
-      // per-literal loop. Preserve the exact circular replacement order.
-      std::size_t k = scan_start;
-      int value = -1;
-      while (k < literal_count && (value = values[literals[k]]) < 0) ++k;
-      counters.long_clause_literal_scans += k - scan_start;
-      if (k == literal_count) {
-        k = 2;
-        while (k < scan_start && (value = values[literals[k]]) < 0) ++k;
-        counters.long_clause_literal_scans += k - 2;
-      }
-      if (value >= 0) {
-        ++counters.long_clause_literal_scans;
-        header[2] = static_cast<int>(k);
-        if (value > 0 && keep_satisfied_watch) {
-          // Satisfied replacement: keep the watch and make that literal the
-          // blocker, as CaDiCaL does. Measured on 24 hard ex3 cubes: 1.08x
-          // faster with VMTF, but 0.76x with VSIDS (more conflicts and fewer
-          // conflicts per second), so VSIDS still moves the watch.
-          *write++ = {watcher.ref, literals[k]};
-        } else {
-          const int replacement = literals[k];
-          literals[k] = literals[watched];
-          literals[watched] = replacement;
-          watch_lists[literal_index(-replacement)].clauses.push_back({watcher.ref, other});
-          ++counters.watcher_relocations;
-        }
-        continue;
-      }
-      header[2] = static_cast<int>(scan_start + 1 == literal_count ? 2 : scan_start + 1);
-
-      const int clause_id = header[0];
-      *write++ = {watcher.ref, other};
-      if (other_value < 0) {
-        // Conflict: keep the unread tail and leave this assignment queued.
-        preserve_tail();
-        return clause_id;
-      }
-      // note_clause_use without touching the clause descriptor.
-      if (refresh_used) refresh_used_clause(clause_id);
-      else count_header_use(header[kHeaderUses]);
-      assign(other, clause_id);
-    }
-    counters.watcher_visits += static_cast<std::uint64_t>(end - begin);
-    list.resize(static_cast<std::size_t>(write - begin));
-    ++queue_head_;
+  if (native) ensure_amo_cache();
+  CpLoader loader{this};
+  // Narrow transfer (cintnarrow2 M1; Astra B1): fresh view with NO
+  // whole-struct zero-init. Every field cp_propagate or a trampoline
+  // reachable from it reads is explicitly assigned below: storage
+  // pointers with their lengths/capacities, queue_head, the one
+  // trail_limits field read (len = decision level), policy flags,
+  // all callback pointers, the AMO CSR pointers (or explicit nulls),
+  // callback_oom=false, and stats zeroed (the core flush-accumulates
+  // into it; the owner adds the deltas once at sync-back).
+  // Deliberately NOT assigned - proven unread by cp_propagate and
+  // all reachable trampolines (in propagate.c these fields are read
+  // only by cp_literal_value/cp_grow_values/cp_ensure_vars/cp_free
+  // for value_capacity/value_storage, by cp_new_decision_level/
+  // cp_free for the trail_limits pointer/capacity, and by
+  // cp_attach_clause for clause_count; none is in the propagate
+  // call graph): value_capacity, value_storage, trail_limits
+  // (pointer), trail_limits_cap, clause_count.
+  CpSolver view;
+  view.stats = {};
+  view.callback_oom = false;
+  view.values = values_;
+  view.watch_lists = reinterpret_cast<CpWatchLists*>(watch_lists_.data());
+  view.watch_var_capacity = variable_count_;
+  view.binary_pool = reinterpret_cast<CpBinaryImplication*>(binary_pool_.data());
+  view.binary_pool_len = binary_pool_.size();
+  view.binary_pool_cap = binary_pool_.capacity();
+  view.watcher_pool = reinterpret_cast<CpWatcher*>(watcher_pool_.data());
+  view.watcher_pool_len = watcher_pool_.size();
+  view.watcher_pool_cap = watcher_pool_.capacity();
+  view.arena = literal_arena_.data();
+  view.arena_len = literal_arena_.size();
+  view.arena_cap = literal_arena_.capacity();
+  view.trail = trail_.data();
+  view.trail_len = trail_.size();
+  view.trail_cap = trail_.capacity();
+  // M5: sized extent persists across calls (no sized reset); the
+  // core's first append is in-extent whenever headroom remains.
+  view.trail_sized = trail_.sized_extent();
+  view.queue_head = queue_head_;
+  view.trail_limits_len = trail_limits_.size();
+  view.info = reinterpret_cast<CpVarInfo*>(var_info_.data());
+  view.blocking = blocking_literals_;
+  view.keep_satisfied_watch = vmtf_;
+  view.ignored_ref = vivify_ignore_ref_;
+  view.cb_ctx = &loader;
+  // Exact callback signatures (see synsat.hpp): no casts needed.
+  view.reserve_binary = &Solver::cp_reserve_binary_trampoline;
+  view.reserve_watcher = &Solver::cp_reserve_watcher_trampoline;
+  view.grow_watcher = &Solver::cp_grow_watcher_trampoline;
+  view.reserve_trail = &Solver::cp_reserve_trail_trampoline;
+  view.is_interrupted = &Solver::cp_poll_trampoline;
+  view.refresh_used = reduce_policy_ == ReducePolicy::TieredLbd;
+  view.refresh_used_clause = &Solver::cp_refresh_used_trampoline;
+  if (native) {
+    view.native_reason = &Solver::cp_native_reason_trampoline;
+    view.amo_var_count = static_cast<std::uint32_t>(variable_count_);
+    view.amo_occ_offsets = amo_occ_offsets_.data();
+    view.amo_occ_entries = amo_occ_entries_.data();
+    view.amo_con_offsets = amo_con_offsets_.data();
+    view.amo_con_vars = amo_con_vars_.data();
+  } else {
+    // Explicit nulls: the core's validation reads these fields.
+    view.native_reason = nullptr;
+    view.amo_var_count = 0;
+    view.amo_occ_offsets = nullptr;
+    view.amo_occ_entries = nullptr;
+    view.amo_con_offsets = nullptr;
+    view.amo_con_vars = nullptr;
   }
-  return kNoConflict;
+  const std::int32_t result = cp_propagate(&view);
+  queue_head_ = view.queue_head;
+  // M5: sync the logical length only; the sized extent persists for
+  // the next call (no sized reset, no re-shrink value-init cycle).
+  trail_.set_logical(view.trail_len);
+  if (binary_pool_.size() != view.binary_pool_len) binary_pool_.resize(view.binary_pool_len);
+  if (watcher_pool_.size() != view.watcher_pool_len) watcher_pool_.resize(view.watcher_pool_len);
+  if (literal_arena_.size() != view.arena_len) literal_arena_.resize(view.arena_len);
+  stats_.propagations += view.stats.propagations;
+  stats_.binary_visits += view.stats.binary_visits;
+  stats_.binary_propagations += view.stats.binary_propagations;
+  stats_.binary_conflicts += view.stats.binary_conflicts;
+  stats_.watcher_visits += view.stats.watcher_visits;
+  stats_.watcher_blocker_hits += view.stats.blocker_hits;
+  stats_.watcher_clause_fetches += view.stats.watcher_clause_fetches;
+  stats_.watcher_stale_entries += view.stats.watcher_stale_entries;
+  stats_.watcher_relocations += view.stats.watcher_relocations;
+  stats_.long_clause_literal_scans += view.stats.long_clause_literal_scans;
+  stats_.reason_uses += view.stats.reason_uses;
+  stats_.native_cardinality_propagations += view.stats.native_cardinality_propagations;
+  stats_.native_cardinality_conflicts += view.stats.native_cardinality_conflicts;
+  // CP_OOM is fatal (never an interruption): state was synced above,
+  // but the solver must not be resumed - only destroyed. CP_CONFIG is
+  // a programming error in view setup and is equally loud here.
+  if (result == CP_OOM) throw std::bad_alloc();
+  if (result == CP_CONFIG) throw std::logic_error("C17 propagate view misconfigured");
+  return result;
 }
 
 void Solver::new_decision_level() { trail_limits_.push_back(static_cast<int>(trail_.size())); }
@@ -2918,7 +3089,7 @@ void Solver::strengthen_learned_clause_binary(std::vector<int>& learned_clause) 
       learned_clause[write++] = lit;
       continue;
     }
-    const auto& binary = watch_lists_[static_cast<std::size_t>(literal_index(lit))].binary;
+    const auto binary = binary_list(static_cast<std::size_t>(literal_index(lit)));
     const BinaryImplication* const begin = binary.data();
     const std::uint64_t available = std::min<std::uint64_t>(binary.size(), scans_left);
     const BinaryImplication* const end = begin + available;
@@ -3284,7 +3455,7 @@ void Solver::garbage_collect() {
         const int likely = saved_phase_[static_cast<std::size_t>(v)] >= 0 ? v + 1 : -(v + 1);
         // The clauses watching sign * likely.
         for (const Watcher& watcher :
-             watch_lists_[static_cast<std::size_t>(literal_index(-sign * likely))].clauses) {
+             watcher_list(static_cast<std::size_t>(literal_index(-sign * likely)))) {
           if (watcher.ref < kClauseHeader || watcher.ref >= literal_arena_.size()) continue;
           const int old_id = literal_arena_[watcher.ref - kClauseHeader];
           if (old_id < 0 || static_cast<std::size_t>(old_id) >= old_count) continue;
@@ -3387,13 +3558,16 @@ void Solver::garbage_collect() {
   // IDs. Rebuilding from clauses changes propagation order and needlessly
   // reallocates the lists after every collection.
   for (std::size_t list_index = 0; list_index < watch_lists_.size(); ++list_index) {
-    std::vector<Watcher>& list = watch_lists_[list_index].clauses;
+    ClauseList& segment = watch_lists_[list_index].clauses;
+    if (segment.size == 0) continue;
+    Watcher* const list = segment.direct() ? segment.data
+                                           : watcher_pool_.data() + segment.begin;
     // The list is indexed by the negation of the literal its clauses watch.
     const int watched_literal = (list_index & 1U)
         ? static_cast<int>(list_index / 2 + 1)
         : -static_cast<int>(list_index / 2 + 1);
     std::size_t write = 0;
-    for (std::size_t read = 0; read < list.size(); ++read) {
+    for (std::size_t read = 0; read < segment.size; ++read) {
       const Watcher old = list[read];
       // compact_literals now holds the old arena.
       if (old.ref < kClauseHeader || old.ref >= compact_literals.size()) continue;
@@ -3411,15 +3585,17 @@ void Solver::garbage_collect() {
       list[write++] = {clause.offset, other};
       ++stats_.watcher_clause_remaps;
     }
-    list.resize(write);
+    segment.size = static_cast<std::uint32_t>(write);
   }
   for (std::size_t list_index = 0; list_index < watch_lists_.size(); ++list_index) {
-    std::vector<BinaryImplication>& list = watch_lists_[list_index].binary;
+    WatchSegment& segment = watch_lists_[list_index].binary;
+    if (segment.size == 0) continue;
+    BinaryImplication* const list = binary_pool_.data() + segment.begin;
     const int falsified_literal = (list_index & 1U)
         ? -static_cast<int>(list_index / 2 + 1)
         : static_cast<int>(list_index / 2 + 1);
     std::size_t write = 0;
-    for (std::size_t read = 0; read < list.size(); ++read) {
+    for (std::size_t read = 0; read < segment.size; ++read) {
       const BinaryImplication old = list[read];
       if (old.reason < 0 || static_cast<std::size_t>(old.reason) >= remap.size()) continue;
       const int new_id = remap[static_cast<std::size_t>(old.reason)];
@@ -3434,7 +3610,7 @@ void Solver::garbage_collect() {
       list[write++] = {old.implied, new_id};
       ++stats_.binary_clause_remaps;
     }
-    list.resize(write);
+    segment.size = static_cast<std::uint32_t>(write);
   }
   dead_clause_count_ = 0;
   dead_literal_count_ = 0;

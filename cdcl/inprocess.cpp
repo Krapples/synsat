@@ -104,12 +104,16 @@ void Solver::prune_deleted_binary_watches() {
   if (!binary_deleted_) return;
   binary_deleted_ = false;
   for (WatchLists& lists : watch_lists_) {
-    std::vector<BinaryImplication>& list = lists.binary;
+    WatchSegment& segment = lists.binary;
+    if (segment.size == 0) continue;
+    BinaryImplication* const list = binary_pool_.data() + segment.begin;
     std::size_t write = 0;
-    for (const BinaryImplication& implication : list)
+    for (std::uint32_t read = 0; read < segment.size; ++read) {
+      const BinaryImplication implication = list[read];
       if (!clauses_[static_cast<std::size_t>(implication.reason)].deleted)
         list[write++] = implication;
-    list.resize(write);
+    }
+    segment.size = static_cast<std::uint32_t>(write);
   }
 }
 
@@ -227,8 +231,8 @@ bool Solver::probe_failed_literals(std::uint64_t budget) {
     for (int literal : {v + 1, -(v + 1)}) {
       // Roots of the binary implication graph: literal implies something,
       // and nothing implies it (no binary clause contains literal).
-      if (!watch_lists_[static_cast<std::size_t>(literal_index(literal))].binary.empty() &&
-          watch_lists_[static_cast<std::size_t>(literal_index(-literal))].binary.empty())
+      if (!binary_list(static_cast<std::size_t>(literal_index(literal))).empty() &&
+          binary_list(static_cast<std::size_t>(literal_index(-literal))).empty())
         probes.push_back(literal);
     }
   }
@@ -1196,7 +1200,7 @@ bool Solver::substitute_equivalences() {
     return fast_value(literal) == 0 && !eliminated_[v] && variable_active_[v] != Inactive;
   };
 
-  // Iterative Tarjan over literals; watch_lists_[node].binary lists what a
+  // Iterative Tarjan over literals; binary_list(node) lists what a
   // true literal implies.
   std::vector<int> order(nodes, -1), low(nodes, 0), component(nodes, -1);
   std::vector<std::uint8_t> on_stack(nodes, 0);
@@ -1204,14 +1208,14 @@ bool Solver::substitute_equivalences() {
   int counter = 0, components = 0;
   bool nontrivial = false;
   for (std::size_t root = 0; root < nodes; ++root) {
-    if (order[root] >= 0 || watch_lists_[root].binary.empty() || !usable(literal_of(root))) continue;
+    if (order[root] >= 0 || binary_list(root).empty() || !usable(literal_of(root))) continue;
     order[root] = low[root] = counter++;
     stack.push_back(root);
     on_stack[root] = 1;
     call.push_back(root);
     while (!call.empty()) {
       const std::size_t u = call.back();
-      const std::vector<BinaryImplication>& list = watch_lists_[u].binary;
+      const auto list = binary_list(u);
       if (edge[u] < list.size()) {
         const int implied = list[edge[u]++].implied;
         if (!usable(implied)) continue;
@@ -1263,7 +1267,7 @@ bool Solver::substitute_equivalences() {
     seen_stamp[source] = stamp;
     for (std::size_t head = 0; head < queue.size() && seen_stamp[target] != stamp; ++head) {
       const std::size_t u = queue[head];
-      for (const BinaryImplication& implication : watch_lists_[u].binary) {
+      for (const BinaryImplication& implication : binary_list(u)) {
         if (!usable(implication.implied)) continue;
         const auto w = static_cast<std::size_t>(literal_index(implication.implied));
         if (component[w] != scc || seen_stamp[w] == stamp) continue;

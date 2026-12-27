@@ -18,6 +18,12 @@
 #include <utility>
 #include <vector>
 
+/* Forward declaration of the C17 core's solver view (complete type in
+ * cport/propagate.h). Declared here so the private trampoline
+ * signatures below name the exact C type - no void* punning, no
+ * function-pointer casts at the call boundary. */
+struct CpSolver;
+
 namespace synsat {
 
 enum class Result : int { Unknown = 0, Sat = 10, Unsat = 20 };
@@ -643,10 +649,123 @@ private:
   // literal_index of that literal: its binary implications (clauses
   // -literal | implied), then the long clauses watching -literal. Keeping both
   // list headers together saves a cache miss per propagated literal.
-  struct WatchLists {
-    std::vector<BinaryImplication> binary;
-    std::vector<Watcher> clauses;
+  // The two sides live in separate flat pools (binary_pool_/watcher_pool_)
+  // addressed by offset segments, so the C17 propagate core in
+  // cport/propagate.c works on exactly this layout (its CpWatchLists is
+  // the same 24-byte directory over the same pools).
+  struct WatchSegment {
+    std::uint32_t begin = 0;
+    std::uint32_t size = 0;
+    std::uint32_t capacity = 0;
   };
+  // Hybrid clauses list (Temp experiment): flat pool segment, or direct
+  // owner buffer when the DIRECT bit in capacity is set. Direct buffers
+  // are realloc-managed and freed in ~Solver.
+  struct ClauseList {
+    union {
+      std::uint32_t begin = 0;
+      Watcher* data;
+    };
+    std::uint32_t size = 0;
+    std::uint32_t capacity = 0;
+    static constexpr std::uint32_t kDirectBit = 0x80000000u;
+    bool direct() const { return (capacity & kDirectBit) != 0; }
+    std::uint32_t real_capacity() const { return capacity & ~kDirectBit; }
+  };
+  struct WatchLists {
+    WatchSegment binary;
+    ClauseList clauses;
+  };
+  static_assert(sizeof(Watcher) == 8);
+  static_assert(sizeof(BinaryImplication) == 8);
+  static_assert(sizeof(WatchSegment) == 12);
+  static_assert(sizeof(ClauseList) == 16);
+  static_assert(sizeof(WatchLists) == 32);
+  // Assignment trail with a persistent sized extent (cintnarrow2 M5;
+  // Astra B2 logical-length abstraction, cintmech M5): size() is the
+  // LOGICAL length all solver readers use, but the storage stays sized
+  // to sized_extent() >= size() across propagate calls. The C17 core
+  // appends directly inside [trail_len, trail_sized) - always
+  // constructed elements, never reserved-unconstructed capacity - and
+  // the owner logical length is synced only at propagate exit
+  // (set_logical). Keeping the sized extent removes the sized reset at
+  // sync-back (resize(trail_len)) that forced a 65-int
+  // value-initializing resize on the next generating call's first
+  // append (cintmech M5: ~61 cyc/growth joint estimate, freq
+  // 0.646 growths/call on mrpp). data() readers outside propagate
+  // read indices < size() (logical bounds), as with a plain vector.
+  struct TrailVec {
+    std::vector<int> storage_;
+    std::size_t logical_ = 0;
+    std::size_t size() const { return logical_; }
+    bool empty() const { return logical_ == 0; }
+    std::size_t sized_extent() const { return storage_.size(); }
+    std::size_t capacity() const { return storage_.capacity(); }
+    int& operator[](std::size_t i) { return storage_[i]; }
+    const int& operator[](std::size_t i) const { return storage_[i]; }
+    int* data() { return storage_.data(); }
+    const int* data() const { return storage_.data(); }
+    int* begin() { return storage_.data(); }
+    int* end() { return storage_.data() + logical_; }
+    const int* begin() const { return storage_.data(); }
+    const int* end() const { return storage_.data() + logical_; }
+    void push_back(int v) {
+      if (logical_ < storage_.size()) {
+        storage_[logical_++] = v;
+      } else {
+        storage_.push_back(v);
+        ++logical_;
+      }
+    }
+    // Logical-length resize with vector semantics (grow
+    // value-initializes the gap; shrink keeps the sized extent).
+    void resize(std::size_t n) {
+      if (n <= logical_) {
+        logical_ = n;
+        return;
+      }
+      if (n > storage_.size()) {
+        storage_.resize(n);
+      } else {
+        for (std::size_t i = logical_; i < n; ++i) storage_[i] = 0;
+      }
+      logical_ = n;
+    }
+    // Grow the sized extent (value-initializing the new elements)
+    // without changing the logical length. Used by the propagate
+    // reserve trampoline; the C core writes inside the sized extent.
+    void ensure_sized(std::size_t need) {
+      if (storage_.size() < need) storage_.resize(need);
+    }
+    // Sync the logical length after a propagate call (the core's
+    // trail_len; <= sized_extent by the core's append invariant).
+    void set_logical(std::size_t n) {
+      if (n > storage_.size()) storage_.resize(n);
+      logical_ = n;
+    }
+  };
+  // Segment views over the flat pools, in list order.
+  std::span<const BinaryImplication> binary_list(std::size_t list_index) const;
+  std::span<const Watcher> watcher_list(std::size_t list_index) const;
+  // Append with the segment growth/rebase policy of the C core
+  // (capacity*2 or 8, at least size+4; the segment moves to the pool end).
+  void append_binary_implication(std::size_t list_index, BinaryImplication implication);
+  void append_watcher(std::size_t list_index, Watcher watcher);
+  // Flattened native-AMO CSR cache (rebuilt when the variable or
+  // constraint count changes; the lists themselves are append-only).
+  void ensure_amo_cache();
+  // C17 propagate trampolines: signatures match the C callback types
+  // in cport/propagate.h exactly (the header forward-declares CpSolver;
+  // the complete type is included only by synsat.cpp).
+  static bool cp_poll_trampoline(void* ctx);
+  static bool cp_reserve_binary_trampoline(void* ctx, ::CpSolver* view, std::size_t need);
+  static bool cp_reserve_watcher_trampoline(void* ctx, ::CpSolver* view, std::size_t need);
+  static bool cp_grow_watcher_trampoline(void* ctx, ::CpSolver* view, std::size_t list_index,
+                                         std::uint32_t need_capacity, bool migrate);
+  static bool cp_reserve_trail_trampoline(void* ctx, ::CpSolver* view, std::size_t need);
+  static void cp_refresh_used_trampoline(void* ctx, ::CpSolver* view, int clause_id);
+  static int cp_native_reason_trampoline(void* ctx, ::CpSolver* view, int first_variable,
+                                         int second_variable);
   enum class ClauseTier : std::uint8_t { Core = 0, Active = 1, Disposable = 2 };
 
   int decision_level() const;
@@ -872,6 +991,15 @@ private:
   std::vector<double> branch_multiplier_;
   bool scope_metadata_dirty_ = false;
   std::vector<WatchLists> watch_lists_;
+  // Flat watch pools behind the WatchLists segments. Their sizes are the
+  // pools' high-water allocation extents (abandoned segment holes stay
+  // counted), matching the C core's binary_pool_len/watcher_pool_len.
+  std::vector<BinaryImplication> binary_pool_;
+  std::vector<Watcher> watcher_pool_;
+  std::vector<std::uint32_t> amo_occ_offsets_, amo_con_offsets_;
+  std::vector<int> amo_occ_entries_, amo_con_vars_;
+  std::size_t amo_cache_var_count_ = 0, amo_cache_con_count_ = 0;
+  bool amo_cache_valid_ = false;
   std::vector<std::vector<int>> native_at_most_one_occurrences_;
   std::vector<std::vector<int>> native_at_most_one_constraints_;
   std::unordered_map<std::uint64_t, int> native_reason_clauses_;
@@ -893,7 +1021,7 @@ private:
   std::int8_t* values_ = nullptr;
   int value_capacity_ = 0;
   std::vector<VarInfo> var_info_;
-  std::vector<int> trail_;
+  TrailVec trail_;
   std::vector<int> trail_limits_;
   std::size_t queue_head_ = 0;
   std::vector<std::uint8_t> seen_;
