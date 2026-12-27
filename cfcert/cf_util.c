@@ -1,4 +1,7 @@
 /* cf_util.c - see cf_util.h. */
+#if !defined(_WIN32)
+#define _POSIX_C_SOURCE 200809L /* clock_gettime/timespec/CLOCK_MONOTONIC under -std=c17 */
+#endif
 #if defined(__clang__)
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunsafe-buffer-usage"
@@ -17,10 +20,6 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
-#else
-#ifndef _POSIX_C_SOURCE
-#define _POSIX_C_SOURCE 199309L
-#endif
 #endif
 
 FILE* cfcert_fopen(const char* path, const char* mode) {
