@@ -272,7 +272,9 @@ static bool cp_clause_new_capacity(uint32_t size, uint32_t capacity, uint32_t* g
   if (size > UINT32_MAX - 4u) return false;
   uint32_t g = capacity != 0 ? capacity * 2u : 8u;
   if (g < size + 4u) g = size + 4u;
+#if SIZE_MAX / 8 <= UINT32_MAX /* sizeof(CpWatcher)==8 (CP_STATIC_ASSERT in propagate.h) */
   if ((uint64_t)g > (uint64_t)SIZE_MAX / sizeof(CpWatcher)) return false;
+#endif
   *grown = g;
   return true;
 }
