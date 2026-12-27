@@ -45,6 +45,12 @@
  * Phase 2a additions (assumption-core stamps/stacks, variable scopes,
  * metadata scratch) are per-CfSolver fields; they add no new
  * process-global mutable state.
+ * Progress observer fields (progress_observer/_ctx/next_progress_at/
+ * in_progress_callback) are likewise per-CfSolver and solver-thread
+ * only: the setter is called by the owning thread before solve, the
+ * observer runs on the solver thread with a by-value snapshot, and no
+ * other thread reads them (the --time-limit watchdog touches only the
+ * atomic interrupted flag).
  * No reentrancy refactor is planned; embedders needing parallelism run
  * one process per solver. */
 #ifndef CFULL_CF_SOLVER_H
@@ -126,6 +132,20 @@ typedef struct {
 _Static_assert(sizeof(CfClauseMeta) == 40, "CfClauseMeta must be 40 bytes");
 typedef struct { int32_t level; int32_t index; } CfShrinkLevel;
 typedef struct { int32_t lit; int32_t clause; } CfPendingUnit;
+
+/* Progress snapshot (cdcl ProgressCallback, synsat.hpp:308): a by-value
+ * copy of the progress-relevant counters plus the monotonic tick at
+ * callback time, assembled on the solver thread so no other thread ever
+ * reads live CfStats. now_ns is cf_now_ns() read inside the solver at
+ * firing time (only ever read when an observer is registered). */
+typedef struct {
+  uint64_t conflicts;
+  uint64_t decisions;
+  uint64_t restarts;
+  uint64_t learned;
+  uint64_t now_ns;
+} CfProgressSnapshot;
+typedef void (*CfProgressObserver)(void* ctx, CfProgressSnapshot snapshot);
 
 typedef struct CfSolver {
   /* variable / clause bookkeeping */
@@ -276,6 +296,16 @@ typedef struct CfSolver {
 
   CfStats stats;
 
+  /* Progress observer (synsat.cpp:1720-1727,4108-4127): NULL (the
+   * calloc default) disables reporting completely -- the per-conflict
+   * check is a single NULL-pointer compare with no clock read and no
+   * atomic access. next_progress_at is armed by the setter (and
+   * re-armed before each firing) at conflicts + 4096, clamped. */
+  CfProgressObserver progress_observer;
+  void* progress_observer_ctx;
+  uint64_t next_progress_at;
+  bool in_progress_callback; /* reentrancy guard, solver thread only */
+
   /* clause-subsumption / binary-implication gates (synsat.hpp:933-935,
    * 1006). Occurrences are CSR over literal_index: segment i covers
    * entries[offsets[i], offsets[i]+counts[i]) with capacity caps[i];
@@ -401,6 +431,17 @@ const int32_t* cf_assumption_core(const CfSolver* s, size_t* out_len);
  * Counts are relative to each solve's start counters, so the setter may
  * be re-armed between incremental solves (CEGAR remaining-budget). */
 void cf_set_limits(CfSolver* s, uint64_t conflict_limit, uint64_t propagation_limit);
+
+/* Progress observer (Solver::set_progress_callback, synsat.cpp:1720):
+ * registers an optional observer invoked on the solver thread every
+ * 4096 conflicts with a by-value CfProgressSnapshot; NULL disables it
+ * (the default). The threshold is armed at current conflicts + 4096,
+ * clamped at UINT64_MAX. The observer must not reenter cf_solve /
+ * cf_solve_with_assumptions on this solver (guarded: such a call
+ * returns CF_PROP_CONFIG) and must not mutate the solver; the snapshot
+ * is a copy, so nothing needs to be retained. Observability must never
+ * change the verdict: the CLI observer only formats to stderr. */
+void cf_set_progress_observer(CfSolver* s, CfProgressObserver observer, void* ctx);
 
 /* Variable active flag (Solver::set_variable_active, synsat.cpp:1846):
  * 1-based; ensures the variable first. A Referenced variable (occurring

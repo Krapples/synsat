@@ -335,46 +335,52 @@ static void cf_progress_state(int progress_override, bool* enabled, const char**
   *source = src;
 }
 
-/* Progress emission (Phase 2b): main.cpp's ProgressReporter receives
- * solver callbacks every 4096 conflicts and throttles to the first
- * line at >=1.0s elapsed, then at most one line per 5s. cfull_lib has
- * no progress callback (2a internal API carries none), so this poller
- * thread in cf_main samples solver->stats on the same time cadence
- * and formats the identical line. The counters are monotonic
- * observability-only snapshots; they never influence the verdict.
- * The C++ deadline-extension note is repair-solver-only and never
- * fires on the plain path, so it is not emitted here. A failed
- * thread start degrades to no progress lines (observability must
- * never change a solver result). */
+/* Progress emission: mirrors main.cpp's ProgressReporter (690-740).
+ * The solver invokes cf_progress_observer on the SOLVER thread every
+ * 4096 conflicts (cf_set_progress_observer) with a by-value snapshot;
+ * this formatter throttles to the first line at >=1.0s elapsed, then
+ * at most one line per 5s, and formats the identical line to stderr.
+ * No thread ever reads live CfStats: elapsed/since-last are derived
+ * from the snapshot tick (cf_now_ns() read by the solver at firing
+ * time) against this struct's started_ns/last_publish_ns, both on the
+ * same monotonic clock the Phase 2b poller used, preserving its
+ * timing origin (search start). The C++ deadline-extension note is
+ * repair-solver-only and never fires on the plain path, so it is not
+ * emitted here. The --time-limit watchdog thread is separate and
+ * untouched: it shares no plain state with this formatter (it touches
+ * only the solver's atomic interrupted flag). */
 typedef struct {
-  CfSolver* solver;
   uint64_t started_ns;
+  uint64_t last_publish_ns;
+  int published;
   double time_limit; /* seconds; 0 = no budget bar */
   int no_color;      /* NO_COLOR set: omit the budget_bar brackets */
-#if defined(_WIN32)
-  LONG stop;
-#else
-  atomic_bool stop;
-#endif
 } CfProgress;
 
-/* Format and write one progress line (main.cpp ProgressReporter::publish
- * field order and %.1f formatting), or the elapsed-only form when no
- * time limit is set. */
-static void cf_progress_publish(CfProgress* p, double elapsed_s, double since_last_s) {
-  const CfStats* s = &p->solver->stats;
-  /* Snapshot the counters off the solver thread: re-read while the
-   * conflict counter moves so the printed fields describe (nearly)
-   * one instant instead of straddling a solver update. */
-  uint64_t conflicts = 0, decisions = 0, restarts = 0, learned = 0;
-  int attempt;
-  for (attempt = 0; attempt < 4; attempt++) {
-    conflicts = s->conflicts;
-    decisions = s->decisions;
-    restarts = s->restarts;
-    learned = s->learned;
-    if (s->conflicts == conflicts) break;
-  }
+/* Solver-thread observer: throttle (main.cpp ProgressReporter::
+ * publish: first line >=1.0s, then >=5s gaps), then format and write
+ * one progress line (field order and %.1f formatting identical), or
+ * the elapsed-only form when no time limit is set. Runs only on the
+ * solver thread, only every 4096 conflicts, only when progress is
+ * enabled; the snapshot is by value, so nothing here touches live
+ * solver state. */
+static void cf_progress_observer(void* ctx, CfProgressSnapshot snapshot) {
+  CfProgress* p = (CfProgress*)ctx;
+  /* snapshot.now_ns is monotonic and >= started_ns by construction
+   * (read by the solver after started_ns was taken); the guard only
+   * keeps a hypothetical earlier tick from wrapping the doubles. */
+  double elapsed_s = snapshot.now_ns >= p->started_ns
+                         ? (double)(snapshot.now_ns - p->started_ns) / 1e9
+                         : 0.0;
+  double since_last_s;
+  uint64_t conflicts = snapshot.conflicts;
+  uint64_t decisions = snapshot.decisions;
+  uint64_t restarts = snapshot.restarts;
+  uint64_t learned = snapshot.learned;
+  if ((!p->published && elapsed_s < 1.0) ||
+      (p->published && snapshot.now_ns - p->last_publish_ns < 5000000000ULL))
+    return;
+  since_last_s = (double)(snapshot.now_ns - p->last_publish_ns) / 1e9;
   if (p->time_limit > 0) {
     double consumed = elapsed_s / p->time_limit;
     int percent;
@@ -400,73 +406,9 @@ static void cf_progress_publish(CfProgress* p, double elapsed_s, double since_la
             elapsed_s, conflicts, decisions, restarts, learned, since_last_s);
   }
   fflush(stderr);
+  p->last_publish_ns = snapshot.now_ns;
+  p->published = 1;
 }
-
-#if defined(_WIN32)
-static int cf_progress_running(CfProgress* p) {
-  return InterlockedCompareExchange(&p->stop, 0, 0) == 0;
-}
-static unsigned __stdcall cf_progress_main(void* arg) {
-  CfProgress* p = (CfProgress*)arg;
-  uint64_t last_publish_ns = p->started_ns;
-  int published = 0;
-  while (cf_progress_running(p)) {
-    uint64_t now_ns;
-    double elapsed_s;
-    double since_last_s;
-    int slice;
-    for (slice = 0; slice < 10 && cf_progress_running(p); slice++) Sleep(10);
-    if (!cf_progress_running(p)) break;
-    now_ns = cf_now_ns();
-    elapsed_s = (double)(now_ns - p->started_ns) / 1e9;
-    if ((!published && elapsed_s < 1.0) ||
-        (published && now_ns - last_publish_ns < 5000000000ULL))
-      continue;
-    since_last_s = (double)(now_ns - last_publish_ns) / 1e9;
-    cf_progress_publish(p, elapsed_s, since_last_s);
-    last_publish_ns = now_ns;
-    published = 1;
-  }
-  return 0;
-}
-#else
-static int cf_progress_running(CfProgress* p) {
-  return !atomic_load_explicit(&p->stop, memory_order_acquire);
-}
-static void* cf_progress_main(void* arg) {
-  CfProgress* p = (CfProgress*)arg;
-  uint64_t last_publish_ns = p->started_ns;
-  int published = 0;
-  while (cf_progress_running(p)) {
-    uint64_t now_ns;
-    double elapsed_s;
-    double since_last_s;
-    int slice;
-    for (slice = 0; slice < 10 && cf_progress_running(p); slice++) {
-      struct timespec req;
-      struct timespec rem;
-      req.tv_sec = 0;
-      req.tv_nsec = 10000000L; /* 10 ms slices keep stop polling responsive */
-      while (nanosleep(&req, &rem) != 0) {
-        if (errno != EINTR) break;
-        req = rem;
-        if (!cf_progress_running(p)) break;
-      }
-    }
-    if (!cf_progress_running(p)) break;
-    now_ns = cf_now_ns();
-    elapsed_s = (double)(now_ns - p->started_ns) / 1e9;
-    if ((!published && elapsed_s < 1.0) ||
-        (published && now_ns - last_publish_ns < 5000000000ULL))
-      continue;
-    since_last_s = (double)(now_ns - last_publish_ns) / 1e9;
-    cf_progress_publish(p, elapsed_s, since_last_s);
-    last_publish_ns = now_ns;
-    published = 1;
-  }
-  return NULL;
-}
-#endif
 
 static const char* cf_bool_str(bool value) { return value ? "true" : "false"; }
 static const char* cf_onoff_str(bool value) { return value ? "on" : "off"; }
@@ -1309,55 +1251,30 @@ int main(int argc, char** argv) {
   }
 
   uint64_t search_started_ns = cf_now_ns();
-  /* Progress poller (see CfProgress): started for the solve only and
-   * joined immediately after cf_solve returns, before any verdict or
-   * stats output, so progress lines never interleave with them. */
+  /* Progress observer (see CfProgress): registered for this solve
+   * only and invoked by the solver itself every 4096 conflicts, so
+   * progress lines are emitted from the solver thread and never
+   * interleave with verdict/stats output. When progress is disabled
+   * no observer is registered and the solver pays one NULL-pointer
+   * compare per conflict (no clock read, no atomic). */
   CfProgress progress;
   bool progress_enabled = false;
   const char* progress_source = NULL;
   memset(&progress, 0, sizeof(progress));
   cf_progress_state(progress_override, &progress_enabled, &progress_source);
   (void)progress_source;
-  progress.solver = solver;
   progress.started_ns = search_started_ns;
+  progress.last_publish_ns = search_started_ns;
   progress.time_limit = time_limit;
   {
     char* no_color = cf_env_dup("NO_COLOR");
     progress.no_color = no_color != NULL;
     free(no_color);
   }
-#if defined(_WIN32)
-  progress.stop = 0;
-  HANDLE progress_thread = NULL;
-  if (progress_enabled) {
-    uintptr_t progress_tid =
-        _beginthreadex(NULL, 0, cf_progress_main, &progress, 0, NULL);
-    progress_thread = progress_tid != 0 ? (HANDLE)progress_tid : NULL;
-  }
-#else
-  atomic_init(&progress.stop, false);
-  pthread_t progress_thread;
-  bool progress_started = false;
-  if (progress_enabled && pthread_create(&progress_thread, NULL, cf_progress_main,
-                                         &progress) == 0)
-    progress_started = true;
-#endif
+  if (progress_enabled) cf_set_progress_observer(solver, cf_progress_observer, &progress);
   int result = cf_solve(solver);
+  if (progress_enabled) cf_set_progress_observer(solver, NULL, NULL);
   solver->stats.search_ns += cf_now_ns() - search_started_ns;
-#if defined(_WIN32)
-  if (progress_thread != NULL) {
-    InterlockedExchange(&progress.stop, 1);
-    WaitForSingleObject(progress_thread, INFINITE);
-    CloseHandle(progress_thread);
-    progress_thread = NULL;
-  }
-#else
-  if (progress_started) {
-    atomic_store_explicit(&progress.stop, true, memory_order_release);
-    (void)pthread_join(progress_thread, NULL);
-    progress_started = false;
-  }
-#endif
 #if defined(_WIN32)
   if (watchdog_thread) {
     InterlockedExchange(&watchdog.stop, 1); /* inside _WIN32 guard */

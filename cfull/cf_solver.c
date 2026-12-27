@@ -38,6 +38,7 @@ void* (*cfp_realloc)(void*, size_t) = cf_def_realloc;
 
 enum { CF_KMAX_VARIABLE = 1073741824 };
 enum { CF_KMAX_DENSE = 1 << 24 };
+enum { CF_PROGRESS_INTERVAL = 4096 }; /* synsat.cpp:1722,4109 */
 enum { CF_CLAUSE_HEADER = 4, CF_HEADER_USES = 3 };
 static const uint8_t CF_KMAX_USED = 31;
 
@@ -3244,6 +3245,32 @@ static int cf_solve_internal(CfSolver* s, const int32_t* assumptions, size_t n_a
         cf_cancel_until(s, 0);
         return CF_RESULT_UNKNOWN;
       }
+      /* Progress observer (synsat.cpp:4108-4127): invoked on this
+       * (solver) thread every CF_PROGRESS_INTERVAL conflicts with a
+       * by-value snapshot. Disabled (NULL observer, the default) this
+       * is one pointer compare per conflict -- cf_now_ns() below is
+       * reached only when an observer is registered AND the interval
+       * threshold is crossed, and there is no atomic access here.
+       * The next threshold is armed BEFORE invocation (as in cdcl),
+       * and the callback pair is copied to locals first so an observer
+       * that replaces its own registration cannot disturb the call in
+       * flight. */
+      if (s->progress_observer != NULL && s->stats.conflicts >= s->next_progress_at) {
+        CfProgressObserver observer = s->progress_observer;
+        void* observer_ctx = s->progress_observer_ctx;
+        CfProgressSnapshot snapshot;
+        s->next_progress_at = s->stats.conflicts > UINT64_MAX - (uint64_t)CF_PROGRESS_INTERVAL
+                                  ? UINT64_MAX
+                                  : s->stats.conflicts + (uint64_t)CF_PROGRESS_INTERVAL;
+        snapshot.conflicts = s->stats.conflicts;
+        snapshot.decisions = s->stats.decisions;
+        snapshot.restarts = s->stats.restarts;
+        snapshot.learned = s->stats.learned;
+        snapshot.now_ns = cf_now_ns();
+        s->in_progress_callback = true;
+        observer(observer_ctx, snapshot);
+        s->in_progress_callback = false;
+      }
       continue;
     }
     if ((s->conflict_limit && s->stats.conflicts - start_conflicts >= s->conflict_limit) ||
@@ -3274,6 +3301,10 @@ static int cf_solve_internal(CfSolver* s, const int32_t* assumptions, size_t n_a
 }
 
 static int cf_solve_common(CfSolver* s, const int32_t* assumptions, size_t n) {
+  /* synsat.cpp:3651-3652: progress callbacks run inside the solve on
+   * this thread; reentering from one would corrupt the search, so the
+   * reentrant call is rejected before any state change. */
+  if (s->in_progress_callback) return CF_PROP_CONFIG;
   if (s->terminal_error) return CF_PROP_OOM;
   if (!s->diag_timing_active) {
     s->diag_timing_active = true;
@@ -3317,6 +3348,18 @@ void cf_set_limits(CfSolver* s, uint64_t conflict_limit, uint64_t propagation_li
   if (s == NULL) return;
   s->conflict_limit = conflict_limit;
   s->propagation_limit = propagation_limit;
+}
+
+/* Solver::set_progress_callback (synsat.cpp:1720-1727): arm the next
+ * firing at conflicts + 4096 (clamped). NULL observer disables (the
+ * calloc default); ctx is dropped with it. */
+void cf_set_progress_observer(CfSolver* s, CfProgressObserver observer, void* ctx) {
+  if (s == NULL) return;
+  s->progress_observer = observer;
+  s->progress_observer_ctx = observer != NULL ? ctx : NULL;
+  s->next_progress_at = s->stats.conflicts > UINT64_MAX - (uint64_t)CF_PROGRESS_INTERVAL
+                            ? UINT64_MAX
+                            : s->stats.conflicts + (uint64_t)CF_PROGRESS_INTERVAL;
 }
 void cf_set_synthesis_branching(CfSolver* s, bool enabled) {
   if (s == NULL || s->synthesis_branching == enabled) return;
