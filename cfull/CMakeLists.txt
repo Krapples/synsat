@@ -6,7 +6,10 @@
 # PROJECT_IS_TOP_LEVEL before 3.21), mirroring the root CLI-default check.
 cmake_minimum_required(VERSION 3.20)
 if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
-  project(cfull C)
+  # Standalone build carries the release version as its fallback (the
+  # root build's synsat project version governs there instead); keep in
+  # sync with the root project() version when bumping the release.
+  project(cfull VERSION 0.10.0 LANGUAGES C)
 endif()
 
 set(CMAKE_C_STANDARD 17)
@@ -99,6 +102,45 @@ endif()
 
 add_executable(synsat_cfull cf_main.c)
 target_link_libraries(synsat_cfull PRIVATE cfull_lib)
+# Real --version (Phase 2b): mirror the root C++ synsat target's defines
+# (root CMakeLists.txt SYNSAT_PROJECT_VERSION/SYNSAT_GIT_HASH/
+# SYNSAT_BUILD_TYPE). In the root build PROJECT_VERSION is the root
+# synsat project's version and SYNSAT_GIT_HASH was already computed by
+# the root block above this add_subdirectory; standalone, the cfull
+# project version (above) and a git rev-parse here supply them, with
+# "unknown" fallbacks when git is absent or fails.
+if(DEFINED SYNSAT_GIT_HASH AND NOT SYNSAT_GIT_HASH STREQUAL "")
+  set(_cfull_git_hash "${SYNSAT_GIT_HASH}")
+else()
+  set(_cfull_git_hash "unknown")
+  find_program(_cfull_git NAMES git)
+  if(_cfull_git)
+    execute_process(
+      COMMAND ${_cfull_git} rev-parse HEAD
+      WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+      OUTPUT_VARIABLE _cfull_git_hash_out
+      OUTPUT_STRIP_TRAILING_WHITESPACE
+      RESULT_VARIABLE _cfull_git_result
+      ERROR_QUIET)
+    if(_cfull_git_result EQUAL 0 AND _cfull_git_hash_out)
+      set(_cfull_git_hash "${_cfull_git_hash_out}")
+    endif()
+  endif()
+endif()
+if(DEFINED PROJECT_VERSION AND NOT PROJECT_VERSION STREQUAL "")
+  set(_cfull_project_version "${PROJECT_VERSION}")
+else()
+  set(_cfull_project_version "unknown")
+endif()
+if(CMAKE_BUILD_TYPE)
+  set(_cfull_build_type "${CMAKE_BUILD_TYPE}")
+else()
+  set(_cfull_build_type "$<CONFIG>")
+endif()
+target_compile_definitions(synsat_cfull PRIVATE
+  SYNSAT_PROJECT_VERSION=\"${_cfull_project_version}\"
+  SYNSAT_GIT_HASH=\"${_cfull_git_hash}\"
+  SYNSAT_BUILD_TYPE=\"${_cfull_build_type}\")
 # POSIX --time-limit watchdog (cf_main.c pthread_create/nanosleep):
 # Threads::Threads supplies -pthread for pre-glibc-2.34 toolchains where
 # pthread_create lives outside libc; on newer glibc it is a harmless
@@ -159,4 +201,10 @@ if(BUILD_TESTING)
     INTERPROCEDURAL_OPTIMIZATION OFF
   )
   add_test(NAME test_cf_incremental COMMAND test_cf_incremental)
+  add_executable(test_cf_registry tests/test_cf_registry.c)
+  target_link_libraries(test_cf_registry PRIVATE cfull_lib)
+  set_target_properties(test_cf_registry PROPERTIES
+    INTERPROCEDURAL_OPTIMIZATION OFF
+  )
+  add_test(NAME test_cf_registry COMMAND test_cf_registry)
 endif()

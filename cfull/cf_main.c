@@ -33,6 +33,19 @@
 #include "cf_dimacs.h"
 #include "cf_sha256.h"
 #include "cf_decompress.h"
+#include "cf_registry.h"
+
+/* Injected by CMake for --version (synsat_cfull target only, mirroring
+ * cdcl/main.cpp); fallbacks keep cf_main.c buildable standalone. */
+#ifndef SYNSAT_PROJECT_VERSION
+#define SYNSAT_PROJECT_VERSION "unknown"
+#endif
+#ifndef SYNSAT_GIT_HASH
+#define SYNSAT_GIT_HASH "unknown"
+#endif
+#ifndef SYNSAT_BUILD_TYPE
+#define SYNSAT_BUILD_TYPE "unknown"
+#endif
 
 #if defined(_WIN32)
 #include <io.h>
@@ -321,6 +334,139 @@ static void cf_progress_state(int progress_override, bool* enabled, const char**
   *enabled = en;
   *source = src;
 }
+
+/* Progress emission (Phase 2b): main.cpp's ProgressReporter receives
+ * solver callbacks every 4096 conflicts and throttles to the first
+ * line at >=1.0s elapsed, then at most one line per 5s. cfull_lib has
+ * no progress callback (2a internal API carries none), so this poller
+ * thread in cf_main samples solver->stats on the same time cadence
+ * and formats the identical line. The counters are monotonic
+ * observability-only snapshots; they never influence the verdict.
+ * The C++ deadline-extension note is repair-solver-only and never
+ * fires on the plain path, so it is not emitted here. A failed
+ * thread start degrades to no progress lines (observability must
+ * never change a solver result). */
+typedef struct {
+  CfSolver* solver;
+  uint64_t started_ns;
+  double time_limit; /* seconds; 0 = no budget bar */
+  int no_color;      /* NO_COLOR set: omit the budget_bar brackets */
+#if defined(_WIN32)
+  LONG stop;
+#else
+  atomic_bool stop;
+#endif
+} CfProgress;
+
+/* Format and write one progress line (main.cpp ProgressReporter::publish
+ * field order and %.1f formatting), or the elapsed-only form when no
+ * time limit is set. */
+static void cf_progress_publish(CfProgress* p, double elapsed_s, double since_last_s) {
+  const CfStats* s = &p->solver->stats;
+  /* Snapshot the counters off the solver thread: re-read while the
+   * conflict counter moves so the printed fields describe (nearly)
+   * one instant instead of straddling a solver update. */
+  uint64_t conflicts = 0, decisions = 0, restarts = 0, learned = 0;
+  int attempt;
+  for (attempt = 0; attempt < 4; attempt++) {
+    conflicts = s->conflicts;
+    decisions = s->decisions;
+    restarts = s->restarts;
+    learned = s->learned;
+    if (s->conflicts == conflicts) break;
+  }
+  if (p->time_limit > 0) {
+    double consumed = elapsed_s / p->time_limit;
+    int percent;
+    int filled;
+    int i;
+    if (consumed < 0.0) consumed = 0.0;
+    if (consumed > 1.0) consumed = 1.0;
+    percent = (int)(consumed * 100.0);
+    filled = percent * 20 / 100;
+    fprintf(stderr, "c progress budget_consumed=%d%% budget_bar=", percent);
+    if (!p->no_color) fputc('[', stderr);
+    for (i = 0; i < 20; i++) fputc(i < filled ? '#' : '-', stderr);
+    if (!p->no_color) fputc(']', stderr);
+    fprintf(stderr,
+            " elapsed=%.1fs limit=%.1fs conflicts=%" PRIu64 " decisions=%" PRIu64
+            " restarts=%" PRIu64 " learnt=%" PRIu64 " since_last_publish=%.1fs\n",
+            elapsed_s, p->time_limit, conflicts, decisions, restarts, learned,
+            since_last_s);
+  } else {
+    fprintf(stderr,
+            "c progress elapsed=%.1fs conflicts=%" PRIu64 " decisions=%" PRIu64
+            " restarts=%" PRIu64 " learnt=%" PRIu64 " since_last_publish=%.1fs\n",
+            elapsed_s, conflicts, decisions, restarts, learned, since_last_s);
+  }
+  fflush(stderr);
+}
+
+#if defined(_WIN32)
+static int cf_progress_running(CfProgress* p) {
+  return InterlockedCompareExchange(&p->stop, 0, 0) == 0;
+}
+static unsigned __stdcall cf_progress_main(void* arg) {
+  CfProgress* p = (CfProgress*)arg;
+  uint64_t last_publish_ns = p->started_ns;
+  int published = 0;
+  while (cf_progress_running(p)) {
+    uint64_t now_ns;
+    double elapsed_s;
+    double since_last_s;
+    int slice;
+    for (slice = 0; slice < 10 && cf_progress_running(p); slice++) Sleep(10);
+    if (!cf_progress_running(p)) break;
+    now_ns = cf_now_ns();
+    elapsed_s = (double)(now_ns - p->started_ns) / 1e9;
+    if ((!published && elapsed_s < 1.0) ||
+        (published && now_ns - last_publish_ns < 5000000000ULL))
+      continue;
+    since_last_s = (double)(now_ns - last_publish_ns) / 1e9;
+    cf_progress_publish(p, elapsed_s, since_last_s);
+    last_publish_ns = now_ns;
+    published = 1;
+  }
+  return 0;
+}
+#else
+static int cf_progress_running(CfProgress* p) {
+  return !atomic_load_explicit(&p->stop, memory_order_acquire);
+}
+static void* cf_progress_main(void* arg) {
+  CfProgress* p = (CfProgress*)arg;
+  uint64_t last_publish_ns = p->started_ns;
+  int published = 0;
+  while (cf_progress_running(p)) {
+    uint64_t now_ns;
+    double elapsed_s;
+    double since_last_s;
+    int slice;
+    for (slice = 0; slice < 10 && cf_progress_running(p); slice++) {
+      struct timespec req;
+      struct timespec rem;
+      req.tv_sec = 0;
+      req.tv_nsec = 10000000L; /* 10 ms slices keep stop polling responsive */
+      while (nanosleep(&req, &rem) != 0) {
+        if (errno != EINTR) break;
+        req = rem;
+        if (!cf_progress_running(p)) break;
+      }
+    }
+    if (!cf_progress_running(p)) break;
+    now_ns = cf_now_ns();
+    elapsed_s = (double)(now_ns - p->started_ns) / 1e9;
+    if ((!published && elapsed_s < 1.0) ||
+        (published && now_ns - last_publish_ns < 5000000000ULL))
+      continue;
+    since_last_s = (double)(now_ns - last_publish_ns) / 1e9;
+    cf_progress_publish(p, elapsed_s, since_last_s);
+    last_publish_ns = now_ns;
+    published = 1;
+  }
+  return NULL;
+}
+#endif
 
 static const char* cf_bool_str(bool value) { return value ? "true" : "false"; }
 static const char* cf_onoff_str(bool value) { return value ? "on" : "off"; }
@@ -691,51 +837,26 @@ done:
   return ok;
 }
 
+/* --help is assembled from the C registry table (cf_registry.h),
+ * replicating the C++ synsat_help_text() output byte-for-byte. The
+ * registry carries all 93 names (accepted and deferred alike)
+ * without status annotations, exactly like kSynsatHelpTable. */
 static void cf_print_help(void) {
-  printf("synsat (cfull prototype) - plain CDCL solver\n"
-         "usage: synsat [options] [CNF file]\n"
-         "  --conflicts N         conflict cap (0/omitted: none)\n"
-         "  --stats               print stats text to stderr\n"
-         "  --stats-json          print stats JSON to stderr (implies --stats)\n"
-         "  --phase-timing        per-phase ns timers\n"
-         "  --time-limit S        interrupt after S seconds\n"
-         "  --no-model            suppress model lines on SAT\n"
-         "  --initial-polarity positive|negative\n"
-         "  --initial-phases FILE  Kissat-model initial phases (plain CDCL only)\n"
-         "  --print-config        print effective config, exit 0\n"
-         "  --reduce cadical|lbd|size|scope|tiered-lbd|kissat\n"
-         "  --rephase-kissat/--no-rephase-kissat\n"
-         "  --restart geometric|luby|dynamic-lbd\n"
-         "  --modes/--no-modes/--modes-vsids/--modes-vmtf/--modes-stable\n"
-         "  --vmtf/--bump-reasons/--shrink/--no-shrink\n"
-         "  --blocking-literals/--no-blocking-literals\n"
-         "  --reuse-trail/--no-arena-order\n"
-         "  --reduce-interval N/--reduce-increment N\n"
-         "  --seed N/--cold-restart-interval K\n"
-         "  --clause-subsumption/--binary-implication-simplification\n"
-         "  --binary-strengthen[-glucose|-size N|-lbd N|-budget N]/--no-binary-strengthen\n"
-         "  --progress/--no-progress (accepted, ignored)\n"
-         "  --help/--version\n");
+  char* text = cf_registry_help_text();
+  if (text != NULL) {
+    fputs(text, stdout);
+    free(text);
+  } else {
+    fputs("usage: synsat [options] [CNF file]\n", stdout);
+  }
 }
 
 static bool cf_is_deferred_flag(const char* arg) {
-  static const char* const deferred[] = {
-      "--proof", "--lrup", "--lrup-binary", "--certified", "--require-proof",
-      "--diagnose", "--check-proof", "--dump-transformed-cnf",
-      "--competitive", "--competitive-threads", "--cubes", "--cube-split-seconds",
-      "--cube-depth", "--cube-lookahead", "--cube-memory", "--cube-inprocess",
-      "--cube-lrup", "--symmetry", "--satsuma", "--kissat", "--kissat-wrapper",
-      "--symmetry-limit", "--xor-gauss", "--feature-transform", "--binary-factor",
-      "--binary-factor-bound", "--binary-factor-gate", "--specialists",
-      "--iterative-symmetry", "--preprocess-race", "--sharing-portfolio",
-      "--router-shadow", "--inprocess", "--inprocess-interval",
-      "--inprocess-anytime", "--probe", "--vivify", "--subsume", "--eliminate",
-      "--substitute", "--eliminate-per-round",
-      "--stall-inprocess", "--synthesis-branching", "--no-cube-share",
-      "--no-cube-root"};
-  for (size_t i = 0; i < sizeof(deferred) / sizeof(deferred[0]); i++)
-    if (strcmp(arg, deferred[i]) == 0) return true;
-  /* prefix families */
+  const CfOption* entry = cf_registry_find(arg);
+  if (entry != NULL) return entry->status == CF_OPT_DEFERRED;
+  /* Legacy prefix families for non-registry spellings (e.g. a typo'd
+   * --cube-foo): preserved verbatim so such spellings keep the exact
+   * "unsupported in cfull prototype: <flag>" exit-2 behavior. */
   static const char* const prefixes[] = {
       "--competitive", "--cube-", "--cubes", "--inprocess", "--kissat",
       "--binary-factor"};
@@ -961,7 +1082,9 @@ int main(int argc, char** argv) {
       fprintf(stderr, "unsupported in cfull prototype: %s\n", arg);
       return 2;
     } else if (strcmp(arg, "--version") == 0) {
-      printf("synsat version 0.1.0 git unknown build unknown\n");
+      printf("synsat version %s git %s build %s\n", SYNSAT_PROJECT_VERSION,
+             SYNSAT_GIT_HASH,
+             SYNSAT_BUILD_TYPE[0] != '\0' ? SYNSAT_BUILD_TYPE : "unknown");
       return 0;
     } else if (strcmp(arg, "--help") == 0) {
       cf_print_help();
@@ -1186,8 +1309,55 @@ int main(int argc, char** argv) {
   }
 
   uint64_t search_started_ns = cf_now_ns();
+  /* Progress poller (see CfProgress): started for the solve only and
+   * joined immediately after cf_solve returns, before any verdict or
+   * stats output, so progress lines never interleave with them. */
+  CfProgress progress;
+  bool progress_enabled = false;
+  const char* progress_source = NULL;
+  memset(&progress, 0, sizeof(progress));
+  cf_progress_state(progress_override, &progress_enabled, &progress_source);
+  (void)progress_source;
+  progress.solver = solver;
+  progress.started_ns = search_started_ns;
+  progress.time_limit = time_limit;
+  {
+    char* no_color = cf_env_dup("NO_COLOR");
+    progress.no_color = no_color != NULL;
+    free(no_color);
+  }
+#if defined(_WIN32)
+  progress.stop = 0;
+  HANDLE progress_thread = NULL;
+  if (progress_enabled) {
+    uintptr_t progress_tid =
+        _beginthreadex(NULL, 0, cf_progress_main, &progress, 0, NULL);
+    progress_thread = progress_tid != 0 ? (HANDLE)progress_tid : NULL;
+  }
+#else
+  atomic_init(&progress.stop, false);
+  pthread_t progress_thread;
+  bool progress_started = false;
+  if (progress_enabled && pthread_create(&progress_thread, NULL, cf_progress_main,
+                                         &progress) == 0)
+    progress_started = true;
+#endif
   int result = cf_solve(solver);
   solver->stats.search_ns += cf_now_ns() - search_started_ns;
+#if defined(_WIN32)
+  if (progress_thread != NULL) {
+    InterlockedExchange(&progress.stop, 1);
+    WaitForSingleObject(progress_thread, INFINITE);
+    CloseHandle(progress_thread);
+    progress_thread = NULL;
+  }
+#else
+  if (progress_started) {
+    atomic_store_explicit(&progress.stop, true, memory_order_release);
+    (void)pthread_join(progress_thread, NULL);
+    progress_started = false;
+  }
+#endif
 #if defined(_WIN32)
   if (watchdog_thread) {
     InterlockedExchange(&watchdog.stop, 1); /* inside _WIN32 guard */
