@@ -31,10 +31,18 @@
   Configure and build only; do not run CTest.
 
 .PARAMETER NoCfull
-  Opt out of the cfull C solver: forwards -DSYNSAT_CFULL=OFF. By default
-  (omitted) the CMake default SYNSAT_CFULL=ON applies and both synsat
-  and synsat_cfull are built; existing invocations are unchanged apart
-  from the additional cfull targets.
+  Opt out of the cfull C solver: forwards -DSYNSAT_CFULL=OFF. The C
+  solver IS synsat by default: by default (omitted) the CMake default
+  SYNSAT_CFULL=ON applies and synsat.exe is the native C implementation.
+  -NoCfull alone (without -CppSolver) therefore builds no synsat solver
+  executable at all; pass -CppSolver as well for the legacy C++ solver.
+
+.PARAMETER CppSolver
+  Build the legacy C++ solver as an opt-in extra: forwards
+  -DSYNSAT_CPP_SOLVER=ON. With it, the C++ solver is built as
+  synsat_cpp.exe and the C solver as synsat_cfull.exe (instead of
+  synsat.exe). By default (omitted) no C++ solver executable is built
+  and synsat.exe is the C implementation.
 
 .PARAMETER WithXz
   Enable native .xz input: forwards -DSYNSAT_WITH_XZ=ON (off by default;
@@ -81,6 +89,7 @@ param(
   [int]$Jobs = 0,
   [switch]$SkipTests,
   [switch]$NoCfull,
+  [switch]$CppSolver,
   [switch]$WithXz,
   [string]$XzToolchainFile = '',
   [string]$ClangCl = '',
@@ -258,6 +267,9 @@ if ($WithXz) {
 if ($NoCfull) {
   Write-Host 'build.ps1: SYNSAT_CFULL: OFF (-NoCfull)'
 }
+if ($CppSolver) {
+  Write-Host 'build.ps1: SYNSAT_CPP_SOLVER: ON (-CppSolver)'
+}
 if ($xzToolchainFileFull) {
   Write-Host "build.ps1: Toolchain   : $xzToolchainFileFull"
 }
@@ -276,6 +288,7 @@ if ($ClangPgoProfile) {
 }
 if ($WithXz) { $configureArgs += '-DSYNSAT_WITH_XZ=ON' }
 if ($NoCfull) { $configureArgs += '-DSYNSAT_CFULL=OFF' }
+if ($CppSolver) { $configureArgs += '-DSYNSAT_CPP_SOLVER=ON' }
 if ($xzToolchainFileFull) { $configureArgs += "-DCMAKE_TOOLCHAIN_FILE=$xzToolchainFileFull" }
 # vcpkg.cmake takes the triplet from the cache variable, not the
 # environment; forward VCPKG_TARGET_TRIPLET when the caller set it.

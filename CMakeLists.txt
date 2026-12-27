@@ -259,11 +259,19 @@ target_link_libraries(synsat_core PUBLIC Threads::Threads)
 # build); supply e.g. vcpkg liblzma:x64-windows-static or the distro
 # liblzma-dev package.
 option(SYNSAT_WITH_XZ "Read .xz-compressed CNF natively via liblzma (default OFF; plain/gzip unaffected)" OFF)
-# cfull C solver (cfull/, synsat_cfull exe + cfull_lib). Default ON per
-# the owner-decided adoption step after cfull-adopt-review PASS
-# (Temp/opencode/cfulladoptreview/report.md); -DSYNSAT_CFULL=OFF restores
-# the pre-adoption build exactly (no cfull targets, no extra tests).
-option(SYNSAT_CFULL "Build the cfull C solver (synsat_cfull) alongside synsat" ON)
+# cfull C solver (cfull/, synsat_cfull target + cfull_lib). Default ON.
+# The C solver IS synsat: by default it provides synsat.exe (see the
+# OUTPUT_NAME logic in cfull/CMakeLists.txt), and the legacy C++ solver
+# executable is opt-in only (SYNSAT_CPP_SOLVER below, built as
+# synsat_cpp). -DSYNSAT_CFULL=OFF removes the cfull targets; combined
+# with SYNSAT_CPP_SOLVER=OFF (the default) the build then produces no
+# synsat solver executable at all.
+option(SYNSAT_CFULL "Build the cfull C solver (provides synsat.exe by default; synsat_cfull when SYNSAT_CPP_SOLVER=ON)" ON)
+# Legacy C++ solver executable (cdcl/main.cpp -> target synsat, output
+# synsat_cpp). Default OFF: synsat.exe is the C implementation. When ON,
+# both solver executables are built (synsat_cpp.exe + synsat_cfull.exe)
+# and the C++-only CLI tests are registered against synsat_cpp.
+option(SYNSAT_CPP_SOLVER "Build legacy C++ synsat solver as synsat_cpp" OFF)
 if(SYNSAT_WITH_XZ)
   find_package(LibLZMA 5.2 REQUIRED)
   target_compile_definitions(synsat_core PRIVATE SYNSAT_HAVE_LIBLZMA=1)
@@ -425,7 +433,15 @@ function(synsat_program name source)
 endfunction()
 
 if(SYNSAT_BUILD_CLI)
+# Legacy C++ solver executable, opt-in only (SYNSAT_CPP_SOLVER, default
+# OFF): target synsat with output name synsat_cpp, so the default
+# synsat.exe is the C solver from cfull/. The satsuma/kissat packaging
+# below attaches POST_BUILD copy commands to this target (the synsat
+# must exist), so it is gated together with the program creation; all
+# other CLI programs (synsat_synth, checkers, tools) stay unconditional.
+if(SYNSAT_CPP_SOLVER)
 synsat_program(synsat cdcl/main.cpp)
+set_target_properties(synsat PROPERTIES OUTPUT_NAME synsat_cpp)
 target_compile_definitions(synsat PRIVATE
   SYNSAT_PROJECT_VERSION=\"${PROJECT_VERSION}\"
   SYNSAT_GIT_HASH=\"${SYNSAT_GIT_HASH}\"
@@ -660,6 +676,7 @@ if(_synsat_kissat_resolved)
     endif()
   endif()
 endif()
+endif()  # SYNSAT_CPP_SOLVER: synsat program + satsuma/kissat packaging above
 
 synsat_program(synsat_synth synthesis/synthesis_cli.cpp)
 synsat_program(drup_check certificates/drup_check_main.cpp)
@@ -776,6 +793,19 @@ if(SYNSAT_BUILD_CLI)
 # the monolith), so each cap is set above even that former whole-script
 # time -- 180 s generally, 300 s for _gf2 -- giving every subtest
 # comfortably more than its expected ASan section time.
+# Solver target for the CLI-script subtests the C solver passes
+# (conflicts, phases; verified empirically against the C synsat.exe):
+# the cfull target when built, else the C++ synsat target. The other
+# solver_cli subtests exercise C++-only features (competitive lanes,
+# proof emission, --diagnose, kissat wrapper, specialists/Farkas/GF2
+# retain) and are gated on SYNSAT_CPP_SOLVER below, each with its
+# first observed C-solver failure reason in the swap report.
+if(SYNSAT_CFULL)
+  set(_synsat_cli_solver_target synsat_cfull)
+elseif(SYNSAT_CPP_SOLVER)
+  set(_synsat_cli_solver_target synsat)
+endif()
+if(SYNSAT_CPP_SOLVER)
 add_test(NAME test_solver_cli_basic
   COMMAND ${CMAKE_COMMAND} -DSOLVER=$<TARGET_FILE:synsat>
           -DLRUP_CHECK=$<TARGET_FILE:lrup_check>
@@ -804,20 +834,24 @@ add_test(NAME test_solver_cli_lanes
           -DSUBTEST=lanes
           -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/solver_cli.cmake)
 set_tests_properties(test_solver_cli_lanes PROPERTIES TIMEOUT 180 LABELS synsat)
+endif()  # SYNSAT_CPP_SOLVER: basic/fence/verdict/lanes above are C++-only
+if(_synsat_cli_solver_target)
 add_test(NAME test_solver_cli_conflicts
-  COMMAND ${CMAKE_COMMAND} -DSOLVER=$<TARGET_FILE:synsat>
+  COMMAND ${CMAKE_COMMAND} -DSOLVER=$<TARGET_FILE:${_synsat_cli_solver_target}>
           -DLRUP_CHECK=$<TARGET_FILE:lrup_check>
           -DSYNSAT_WITH_XZ=${SYNSAT_WITH_XZ}
           -DSUBTEST=conflicts
           -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/solver_cli.cmake)
 set_tests_properties(test_solver_cli_conflicts PROPERTIES TIMEOUT 180 LABELS synsat)
 add_test(NAME test_solver_cli_phases
-  COMMAND ${CMAKE_COMMAND} -DSOLVER=$<TARGET_FILE:synsat>
+  COMMAND ${CMAKE_COMMAND} -DSOLVER=$<TARGET_FILE:${_synsat_cli_solver_target}>
           -DLRUP_CHECK=$<TARGET_FILE:lrup_check>
           -DSYNSAT_WITH_XZ=${SYNSAT_WITH_XZ}
           -DSUBTEST=phases
           -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/solver_cli.cmake)
 set_tests_properties(test_solver_cli_phases PROPERTIES TIMEOUT 180 LABELS synsat)
+endif()  # _synsat_cli_solver_target: conflicts/phases run against the C solver
+if(SYNSAT_CPP_SOLVER)
 add_test(NAME test_solver_cli_kwrapper
   COMMAND ${CMAKE_COMMAND} -DSOLVER=$<TARGET_FILE:synsat>
           -DLRUP_CHECK=$<TARGET_FILE:lrup_check>
@@ -853,6 +887,7 @@ add_test(NAME test_solver_cli_dense
           -DSUBTEST=dense
           -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/solver_cli.cmake)
 set_tests_properties(test_solver_cli_dense PROPERTIES TIMEOUT 180 LABELS synsat)
+endif()  # SYNSAT_CPP_SOLVER: kwrapper/diagnose/retain/gf2/dense above are C++-only
 add_test(NAME test_synthesis_cli
   COMMAND ${CMAKE_COMMAND} -DSYNTH=$<TARGET_FILE:synsat_synth>
           -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/synthesis_cli.cmake)
@@ -897,23 +932,77 @@ add_test(NAME test_synthesis_bundle_k8
           -DSUBTEST=k8
           -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/synthesis_bundle.cmake)
 set_tests_properties(test_synthesis_bundle_k8 PROPERTIES TIMEOUT 180 LABELS synsat)
+# Detector prologue drives --competitive/--specialists lanes (C++-only).
+if(SYNSAT_CPP_SOLVER)
 add_test(NAME test_detector_prologue
   COMMAND ${CMAKE_COMMAND} -DSOLVER=$<TARGET_FILE:synsat>
           -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/detector_prologue.cmake)
 set_tests_properties(test_detector_prologue PROPERTIES TIMEOUT 120 LABELS synsat)
+endif()  # SYNSAT_CPP_SOLVER: detector prologue is C++-only
 endif()  # SYNSAT_BUILD_CLI: CLI-script tests above need the executables
 find_package(Python3 COMPONENTS Interpreter QUIET)
-if(Python3_Interpreter_FOUND AND SYNSAT_BUILD_CLI)
+# test_differential_audit and test_proof_trust_corpus drive the solver
+# through C++-only features (--inprocess/--competitive/--cubes, proof
+# emission --proof/--lrup/--lrup-binary, Farkas retain, --check-proof),
+# so they are gated on SYNSAT_CPP_SOLVER. Both scripts locate the solver
+# by the hardcoded file name "synsat" (+ checker exes) inside the given
+# directory; with SYNSAT_CPP_SOLVER=ON the C++ solver's output name is
+# synsat_cpp, so a staging directory presents it under the expected name
+# (copies of synsat + checker executables) for these two tests only.
+if(Python3_Interpreter_FOUND AND SYNSAT_BUILD_CLI AND SYNSAT_CPP_SOLVER)
+  if(WIN32)
+    set(_synsat_cpp_exe_suffix ".exe")
+  else()
+    set(_synsat_cpp_exe_suffix "")
+  endif()
+  set(_synsat_cpp_test_dir "${CMAKE_CURRENT_BINARY_DIR}/cpp_solver_bin")
+  set(_synsat_cpp_staged_outputs "")
+  set(_synsat_cpp_staged_copies "")
+  foreach(_synsat_cpp_staged synsat->synsat lrup_check cube_certificate
+          drup_check farkas_check gf2_dep_check)
+    if(_synsat_cpp_staged MATCHES "^([^>]+)->(.+)$")
+      set(_synsat_cpp_src_tgt "${CMAKE_MATCH_1}")
+      set(_synsat_cpp_dst_name "${CMAKE_MATCH_2}")
+    else()
+      set(_synsat_cpp_src_tgt "${_synsat_cpp_staged}")
+      set(_synsat_cpp_dst_name "${_synsat_cpp_staged}")
+    endif()
+    list(APPEND _synsat_cpp_staged_outputs
+      "${_synsat_cpp_test_dir}/${_synsat_cpp_dst_name}${_synsat_cpp_exe_suffix}")
+    list(APPEND _synsat_cpp_staged_copies
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different
+              $<TARGET_FILE:${_synsat_cpp_src_tgt}>
+              "${_synsat_cpp_test_dir}/${_synsat_cpp_dst_name}${_synsat_cpp_exe_suffix}")
+  endforeach()
+  if(SYNSAT_BUILD_LRAT_ISA)
+    list(APPEND _synsat_cpp_staged_outputs
+      "${_synsat_cpp_test_dir}/lrat_isa${_synsat_cpp_exe_suffix}")
+    list(APPEND _synsat_cpp_staged_copies
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different
+              $<TARGET_FILE:lrat_isa>
+              "${_synsat_cpp_test_dir}/lrat_isa${_synsat_cpp_exe_suffix}")
+  endif()
+  add_custom_command(
+    OUTPUT ${_synsat_cpp_staged_outputs}
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${_synsat_cpp_test_dir}"
+    ${_synsat_cpp_staged_copies}
+    DEPENDS synsat lrup_check cube_certificate drup_check farkas_check
+            gf2_dep_check
+    COMMENT "Staging C++ solver as synsat for dir-based python tests"
+    VERBATIM)
+  add_custom_target(synsat_cpp_test_bin ALL DEPENDS ${_synsat_cpp_staged_outputs})
   add_test(NAME test_differential_audit
     COMMAND "${Python3_EXECUTABLE}" ${CMAKE_CURRENT_SOURCE_DIR}/tests/differential_audit.py
-            $<TARGET_FILE_DIR:synsat>)
+            ${_synsat_cpp_test_dir})
   set_tests_properties(test_differential_audit PROPERTIES TIMEOUT 300 LABELS synsat)
   add_test(NAME test_proof_trust_corpus
     COMMAND "${Python3_EXECUTABLE}" ${CMAKE_CURRENT_SOURCE_DIR}/tests/proof_trust_corpus.py
-            $<TARGET_FILE_DIR:synsat>)
+            ${_synsat_cpp_test_dir})
   set_tests_properties(test_proof_trust_corpus PROPERTIES TIMEOUT 120 LABELS synsat)
   # Parity bindings (bindings/python/): ctypes vs. the CLI binary. Only
   # when the shared library is built; otherwise run test_parity.py manually.
+  # Path-based (--cli $<TARGET_FILE:...>), so it uses the C++ solver
+  # target directly; gated with the block above on SYNSAT_CPP_SOLVER.
   if(SYNSAT_BUILD_SHARED_C_API)
     add_test(NAME test_python_parity
       COMMAND "${Python3_EXECUTABLE}" ${CMAKE_CURRENT_SOURCE_DIR}/bindings/python/test_parity.py
@@ -994,12 +1083,16 @@ if(SYNSAT_BUILD_LRAT_ISA AND SYNSAT_BUILD_CLI)
   add_test(NAME lrat_isa_rejects_corrupt_cube_package
     COMMAND lrat_isa --cube-lrup "${_lrat_isa_data}/cubes-invalid-hint.cube-lrup")
   set_tests_properties(lrat_isa_rejects_corrupt_cube_package PROPERTIES WILL_FAIL TRUE TIMEOUT 120 LABELS synsat)
+  # Solver-proof roundtrips need C++ proof emission (LRUP / --shrink):
+  # gated on SYNSAT_CPP_SOLVER (the synth cube-package test below is not).
+  if(SYNSAT_CPP_SOLVER)
   add_test(NAME lrat_isa_checks_solver_proof
     COMMAND ${CMAKE_COMMAND} -DSOLVER=$<TARGET_FILE:synsat> -DCHECKER=$<TARGET_FILE:lrat_isa>
             -DCNF=${_lrat_isa_data}/php65.cnf
             -DPROOF=${CMAKE_CURRENT_BINARY_DIR}/php65.lratb
             -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/lrat_isa_roundtrip.cmake)
   set_tests_properties(lrat_isa_checks_solver_proof PROPERTIES TIMEOUT 120 LABELS synsat)
+  endif()
   # A cube split's binary package (adaptive splitting may certify a gate deeper).
   add_test(NAME lrat_isa_checks_binary_cube_package
     COMMAND ${CMAKE_COMMAND} -DSYNTH=$<TARGET_FILE:synsat_synth> -DCHECKER=$<TARGET_FILE:lrat_isa>
@@ -1007,6 +1100,7 @@ if(SYNSAT_BUILD_LRAT_ISA AND SYNSAT_BUILD_CLI)
             -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/lrat_isa_cube_roundtrip.cmake)
   set_tests_properties(lrat_isa_checks_binary_cube_package PROPERTIES TIMEOUT 120 LABELS synsat)
   # All-UIP shrinking (opt-in) rewrites learned clauses; its proof must still check.
+  if(SYNSAT_CPP_SOLVER)
   add_test(NAME lrat_isa_checks_shrunk_proof
     COMMAND ${CMAKE_COMMAND} -DSOLVER=$<TARGET_FILE:synsat> -DCHECKER=$<TARGET_FILE:lrat_isa>
             -DSOLVER_ARGS=--shrink
@@ -1014,7 +1108,8 @@ if(SYNSAT_BUILD_LRAT_ISA AND SYNSAT_BUILD_CLI)
             -DPROOF=${CMAKE_CURRENT_BINARY_DIR}/php65.shrink.lratb
             -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/lrat_isa_roundtrip.cmake)
   set_tests_properties(lrat_isa_checks_shrunk_proof PROPERTIES TIMEOUT 120 LABELS synsat)
-endif()
+  endif()  # SYNSAT_CPP_SOLVER
+endif()  # SYNSAT_BUILD_LRAT_ISA AND SYNSAT_BUILD_CLI
 endif()  # BUILD_TESTING
 
 # --- Wave-40 Q4: opt-in C API examples (default OFF) ---
@@ -1128,8 +1223,19 @@ install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE"
   DESTINATION ${CMAKE_INSTALL_DATADIR}/doc/synsat)
 
 if(SYNSAT_BUILD_CLI)
-install(TARGETS synsat synsat_synth drup_check farkas_check gf2_dep_check lrup_check lrup_binary
-        cube_certificate math_certificate
+# Solver executable(s) installed are exactly the ones built: synsat_cpp
+# only when SYNSAT_CPP_SOLVER=ON, synsat (the C solver's output name, or
+# synsat_cfull when the C++ solver is also built) only when
+# SYNSAT_CFULL=ON; with both OFF no solver executable is installed.
+set(_synsat_install_exes synsat_synth drup_check farkas_check gf2_dep_check lrup_check lrup_binary
+        cube_certificate math_certificate)
+if(SYNSAT_CPP_SOLVER)
+  list(APPEND _synsat_install_exes synsat)
+endif()
+if(SYNSAT_CFULL)
+  list(APPEND _synsat_install_exes synsat_cfull)
+endif()
+install(TARGETS ${_synsat_install_exes}
   RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 # Bundle a shared liblzma runtime beside synsat.exe (same destination);
 # empty for a static liblzma or SYNSAT_WITH_XZ=OFF (see XZ block above).

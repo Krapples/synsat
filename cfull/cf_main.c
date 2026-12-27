@@ -692,8 +692,8 @@ done:
 }
 
 static void cf_print_help(void) {
-  printf("synsat_cfull (cfull prototype) - plain CDCL solver\n"
-         "usage: synsat_cfull [options] [CNF file]\n"
+  printf("synsat (cfull prototype) - plain CDCL solver\n"
+         "usage: synsat [options] [CNF file]\n"
          "  --conflicts N         conflict cap (0/omitted: none)\n"
          "  --stats               print stats text to stderr\n"
          "  --stats-json          print stats JSON to stderr (implies --stats)\n"
@@ -961,7 +961,7 @@ int main(int argc, char** argv) {
       fprintf(stderr, "unsupported in cfull prototype: %s\n", arg);
       return 2;
     } else if (strcmp(arg, "--version") == 0) {
-      printf("synsat_cfull version 0.1.0 git unknown build unknown\n");
+      printf("synsat version 0.1.0 git unknown build unknown\n");
       return 0;
     } else if (strcmp(arg, "--help") == 0) {
       cf_print_help();

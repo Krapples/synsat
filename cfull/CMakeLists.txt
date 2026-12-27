@@ -82,7 +82,18 @@ if(NOT MSVC)
   find_package(Threads REQUIRED)
   target_link_libraries(synsat_cfull PRIVATE Threads::Threads)
 endif()
+# Output name: the C solver IS synsat by default (root build with
+# SYNSAT_CPP_SOLVER OFF, or a standalone cfull build where the option is
+# undefined). Only when the legacy C++ solver is built as synsat_cpp
+# (SYNSAT_CPP_SOLVER=ON) does this executable keep its internal name
+# synsat_cfull.exe. The target name itself stays synsat_cfull.
+if(SYNSAT_CPP_SOLVER)
+  set(_cfull_output_name synsat_cfull)
+else()
+  set(_cfull_output_name synsat)
+endif()
 set_target_properties(synsat_cfull PROPERTIES
+  OUTPUT_NAME ${_cfull_output_name}
   INTERPROCEDURAL_OPTIMIZATION ${CFULL_INTERPROCEDURAL_OPTIMIZATION}
 )
 
