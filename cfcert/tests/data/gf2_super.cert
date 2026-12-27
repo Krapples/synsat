@@ -1,0 +1,6 @@
+GF2DEP1
+system super
+eq 0 super 1 1 2 3 4 5 6 cite 0 1 2
+eq 1 super 0 1 2 3 4 5 6 cite 3 4 5 6
+dep 0 1
+end

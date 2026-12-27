@@ -1,0 +1,18 @@
+c farkas-cert v1
+c formula_id_original dd5f37a5a615b8ab3eea6d4af34eda128da0bab4c8b8234da2456ab695560c38
+c bounds R=7 Z=24 D=48 B=1
+row 0 T1 ge 1 1 2 3
+mult 0 1
+row 1 T1 ge 1 4 5 6
+mult 1 1
+row 2 T1 ge 1 7 8 9
+mult 2 1
+row 3 T1 ge 1 10 11 12
+mult 3 1
+row 4 T2 le 1 1 4 7 10
+mult 4 -1
+row 5 T2 le 1 2 5 8 11
+mult 5 -1
+row 6 T2 le 1 3 6 9 12
+mult 6 -1
+end

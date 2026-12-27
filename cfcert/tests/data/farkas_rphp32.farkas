@@ -1,0 +1,47 @@
+c farkas-cert v2-staged
+c formula_id_original 4e4477883706e3659d3c4bc59228081b77faa82055bb420eb58aba918dd52fd5
+c farkas_staged 1
+c bounds R=17 Z=42 D=78 B=1 Zeff=57 W=135
+row 0 T1 ge 1 1 2 3
+row 1 T1 ge 1 4 5 6
+row 2 T1 ge 1 7 8 9
+row 3 T2 le 1 1 4 7
+row 4 T2 le 1 2 5 8
+row 5 T2 le 1 3 6 9
+seg 6 derive ge 1 1 4 7
+term 0 1
+term 1 1
+term 2 1
+term 4 -1
+term 5 -1
+endseg
+seg 7 derive ge 1 2 5 8
+term 0 1
+term 1 1
+term 2 1
+term 3 -1
+term 5 -1
+endseg
+seg 8 derive ge 1 3 6 9
+term 0 1
+term 1 1
+term 2 1
+term 3 -1
+term 4 -1
+endseg
+fix 9 16 eq_ge=6 eq_le=3
+fix 10 17 eq_ge=7 eq_le=4
+fix 11 18 eq_ge=8 eq_le=5
+restrict 12 ge 1 10 11 src -16 10 11 by 9
+restrict 13 ge 1 12 13 src -17 12 13 by 10
+restrict 14 ge 1 14 15 src -18 14 15 by 11
+row 15 T2D le 1 10 12 14
+row 16 T2D le 1 11 13 15
+seg refute
+term 12 1
+term 13 1
+term 14 1
+term 15 -1
+term 16 -1
+endseg
+end

@@ -36,6 +36,8 @@ add_library(cfcert_lib STATIC
   cf_cube.c
   cf_drup.c
   cf_math.c
+  cf_farkas.c
+  cf_gf2dep.c
   ../cfull/cf_dimacs.c
   ../cfull/cf_sha256.c
 )
@@ -96,6 +98,24 @@ add_executable(math_certificate_cf cf_math_check_main.c)
 target_link_libraries(math_certificate_cf PRIVATE cfcert_lib)
 set_target_properties(math_certificate_cf PROPERTIES
   OUTPUT_NAME math_certificate_cf
+  INTERPROCEDURAL_OPTIMIZATION OFF
+)
+
+# Transition output name: farkas_check_cf, so the C++ farkas_check
+# target keeps its name until the C++ checkers go.
+add_executable(farkas_check_cf cf_farkas_main.c)
+target_link_libraries(farkas_check_cf PRIVATE cfcert_lib)
+set_target_properties(farkas_check_cf PROPERTIES
+  OUTPUT_NAME farkas_check_cf
+  INTERPROCEDURAL_OPTIMIZATION OFF
+)
+
+# Transition output name: gf2_dep_check_cf, so the C++ gf2_dep_check
+# target keeps its name until the C++ checkers go.
+add_executable(gf2_dep_check_cf cf_gf2dep_main.c)
+target_link_libraries(gf2_dep_check_cf PRIVATE cfcert_lib)
+set_target_properties(gf2_dep_check_cf PROPERTIES
+  OUTPUT_NAME gf2_dep_check_cf
   INTERPROCEDURAL_OPTIMIZATION OFF
 )
 
@@ -200,6 +220,38 @@ if(BUILD_TESTING)
   add_test(NAME test_cfcert_cube_certificate_invalid_hint
     COMMAND cube_certificate_cf ${_cfcert_golden_dir}/cubes-invalid-hint.cube-lrup)
   set_tests_properties(test_cfcert_cube_certificate_invalid_hint PROPERTIES WILL_FAIL TRUE)
+
+  # Farkas v1 + staged v2 checker/detectors (cf_farkas.c): port of
+  # tests/test_farkas.cpp intent plus malformed/cap cases, CLI parity
+  # against the C++ farkas_check oracle with frozen producer goldens.
+  add_executable(test_cfcert_farkas tests/test_cfcert_farkas.c)
+  target_link_libraries(test_cfcert_farkas PRIVATE cfcert_lib)
+  set_target_properties(test_cfcert_farkas PROPERTIES
+    INTERPROCEDURAL_OPTIMIZATION OFF
+  )
+  add_test(NAME test_cfcert_farkas COMMAND test_cfcert_farkas)
+  add_test(NAME test_cfcert_farkas_cli
+    COMMAND ${CMAKE_COMMAND}
+            -DEXE=$<TARGET_FILE:farkas_check_cf>
+            -DDATA_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/data
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/farkas_cli.cmake)
+  set_tests_properties(test_cfcert_farkas_cli PROPERTIES TIMEOUT 120)
+
+  # GF(2) dependency checker (cf_gf2dep.c): port of
+  # tests/test_gf2_dep_check.cpp intent plus caps, CLI parity against
+  # the C++ gf2_dep_check oracle.
+  add_executable(test_cfcert_gf2dep tests/test_cfcert_gf2dep.c)
+  target_link_libraries(test_cfcert_gf2dep PRIVATE cfcert_lib)
+  set_target_properties(test_cfcert_gf2dep PROPERTIES
+    INTERPROCEDURAL_OPTIMIZATION OFF
+  )
+  add_test(NAME test_cfcert_gf2dep COMMAND test_cfcert_gf2dep)
+  add_test(NAME test_cfcert_gf2_cli
+    COMMAND ${CMAKE_COMMAND}
+            -DEXE=$<TARGET_FILE:gf2_dep_check_cf>
+            -DDATA_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/data
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/gf2_cli.cmake)
+  set_tests_properties(test_cfcert_gf2_cli PROPERTIES TIMEOUT 120)
 
   # CLI parity for math_certificate_cf (exact JSON + exit codes).
   add_test(NAME test_cfcert_math_cli

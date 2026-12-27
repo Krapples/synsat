@@ -1,0 +1,6 @@
+GF2DEP1
+system prim
+eq 0 prim 1 2 1 2 cite 0 1
+eq 1 prim 0 2 1 2 cite 2 3
+dep 0 1
+end

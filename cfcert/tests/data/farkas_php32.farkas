@@ -1,0 +1,14 @@
+c farkas-cert v1
+c formula_id_original 41fe29efc26737e2ea8c0be9ace6b8003e66e11e2873e0b50f4c094898215d66
+c bounds R=5 Z=12 D=18 B=1
+row 0 T1 ge 1 1 2
+mult 0 1
+row 1 T1 ge 1 3 4
+mult 1 1
+row 2 T1 ge 1 5 6
+mult 2 1
+row 3 T2 le 1 1 3 5
+mult 3 -1
+row 4 T2 le 1 2 4 6
+mult 4 -1
+end
