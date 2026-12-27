@@ -3,7 +3,25 @@ cmake_minimum_required(VERSION 3.20)
 # GPU targets were archived out of this repo (../synsat-archive/attic/gpu,
 # sibling directory); no CUDA options remain in the default build.
 
-project(synsat VERSION 0.10.0 LANGUAGES CXX)
+project(synsat VERSION 0.10.0 LANGUAGES C CXX)
+
+# HM6 static MSVC runtime (/MT): PROTOTYPE-ONLY opt-in, default OFF.
+# Promotion to the MSVC-cl default was REJECTED by the owner-arranged
+# independent review c6m6-g3-panel-review
+# (Temp/opencode/c6m6g3review/report.md): HM6 failed the docs/EVIDENCE.md
+# moratorium >=20% bar on every variant (common-solved wall median -8.71%,
+# warm -7.72%, propagate_ns -1.27%) despite passing the no-regression
+# items. Do not present -DSYNSAT_MSVC_STATIC_RUNTIME=ON (arm M6, see
+# Temp/opencode/c6m6hybrid/report.md) as a promoted default. A
+# user-supplied -DCMAKE_MSVC_RUNTIME_LIBRARY wins; clang-cl builds are
+# unaffected (compiler-id guard below).
+option(SYNSAT_MSVC_STATIC_RUNTIME
+  "Static MSVC runtime (/MT) for MSVC-cl builds (HM6 prototype-only opt-in; promotion rejected - see top of CMakeLists.txt)" OFF)
+if(MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL "MSVC" AND SYNSAT_MSVC_STATIC_RUNTIME
+   AND NOT DEFINED CMAKE_MSVC_RUNTIME_LIBRARY)
+  set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded" CACHE STRING
+    "MSVC runtime library (HM6 prototype-only opt-in via SYNSAT_MSVC_STATIC_RUNTIME; see top of CMakeLists.txt)")
+endif()
 
 # Library consumers (find_package / FetchContent) get the libraries only:
 # the CLI executables default ON only for a top-level build. CMake 3.20
@@ -76,6 +94,12 @@ endif()
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+# The propagate hot core (cport/propagate.c, linked into synsat_core) is
+# C17 on both supported toolchains: MSVC cl /std:c17 and clang-cl
+# /std:c17 (see build.ps1 -ClangCl).
+set(CMAKE_C_STANDARD 17)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_C_EXTENSIONS OFF)
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
@@ -84,11 +108,14 @@ if(MSVC)
   add_compile_options(
     $<$<COMPILE_LANGUAGE:CXX>:/permissive->
     $<$<COMPILE_LANGUAGE:CXX>:/W3>
-    $<$<COMPILE_LANGUAGE:CXX>:/EHsc>)
+    $<$<COMPILE_LANGUAGE:CXX>:/EHsc>
+    $<$<COMPILE_LANGUAGE:C>:/W4>)
 else()
   add_compile_options(
     $<$<COMPILE_LANGUAGE:CXX>:-Wall>
-    $<$<COMPILE_LANGUAGE:CXX>:-Wextra>)
+    $<$<COMPILE_LANGUAGE:CXX>:-Wextra>
+    $<$<COMPILE_LANGUAGE:C>:-Wall>
+    $<$<COMPILE_LANGUAGE:C>:-Wextra>)
 endif()
 
 # Link-time optimization (MSVC /GL + /LTCG, -flto elsewhere) for optimized
@@ -97,7 +124,7 @@ endif()
 option(SYNSAT_IPO "Enable link-time optimization in Release builds" ON)
 if(SYNSAT_IPO)
   include(CheckIPOSupported)
-  check_ipo_supported(RESULT _synsat_ipo_supported OUTPUT _synsat_ipo_output LANGUAGES CXX)
+  check_ipo_supported(RESULT _synsat_ipo_supported OUTPUT _synsat_ipo_output LANGUAGES C CXX)
   if(_synsat_ipo_supported)
     set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
     set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELWITHDEBINFO ON)
@@ -110,7 +137,8 @@ set(SYNSAT_INCLUDE_DIRS
   ${CMAKE_CURRENT_SOURCE_DIR}/cdcl
   ${CMAKE_CURRENT_SOURCE_DIR}/certificates
   ${CMAKE_CURRENT_SOURCE_DIR}/synthesis
-  ${CMAKE_CURRENT_SOURCE_DIR}/bindings)
+  ${CMAKE_CURRENT_SOURCE_DIR}/bindings
+  ${CMAKE_CURRENT_SOURCE_DIR}/cport)
 
 # Proof-checker APIs (certificates/drup_check.hpp + lrup_check.hpp and their
 # support TUs), split out of synsat_core so `synsat --check-proof` and the
@@ -159,6 +187,7 @@ add_library(synsat_core STATIC
   cdcl/external_process.cpp
   cdcl/memory_info.cpp
   cdcl/synsat.cpp
+  cport/propagate.c
   cdcl/temp_file.cpp
   cdcl/xor_gauss.cpp
   cdcl/inprocess.cpp
@@ -181,13 +210,41 @@ target_include_directories(synsat_core PUBLIC
 target_link_libraries(synsat_core PUBLIC synsat_certificates)
 target_compile_definitions(synsat_core PUBLIC SYNSAT_STATIC)
 target_compile_features(synsat_core PUBLIC cxx_std_20)
+target_include_directories(synsat_core PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/cport)
+target_compile_features(synsat_core PRIVATE c_std_17)
+# Watched-literal selection ablation for the C17 core: ON = both-loads
+# branchless form (default; the regression-gating study exonerated both
+# forms, within noise on the gated instances), OFF = HEAD's conditional
+# select-other form. Observably identical; counters/order unchanged.
+option(SYNSAT_CP_BRANCHLESS_WATCHED
+  "C17 propagate watched selection: both-loads branchless (ON) vs HEAD conditional (OFF)" ON)
+if(SYNSAT_CP_BRANCHLESS_WATCHED)
+  set(_synsat_cp_branchless 1)
+else()
+  set(_synsat_cp_branchless 0)
+endif()
+target_compile_definitions(synsat_core PRIVATE CP_BRANCHLESS_WATCHED=${_synsat_cp_branchless})
+# Scalar blocker-x4 ablation (Astra R2 item 1): ON = enabled.
+# cintablate T2 (Temp/opencode/cintablate/report.md): OFF default wins
+# gated (mrpp@5000 -2.82% pooled CI excl. 0, SDP erosion <=1%, Medium
+# sentinel pass); flipping the default back ON restores x4.
+option(SYNSAT_CP_BLOCKER_X4
+  "C17 propagate scalar blocker-x4 prefix inspection (ON/OFF)" OFF)
+if(SYNSAT_CP_BLOCKER_X4)
+  set(_synsat_cp_blocker_x4 1)
+else()
+  set(_synsat_cp_blocker_x4 0)
+endif()
+target_compile_definitions(synsat_core PRIVATE CP_BLOCKER_X4=${_synsat_cp_blocker_x4})
 add_library(synsat::synsat_core ALIAS synsat_core)
+# cintablate T1: IPO ON for synsat_core gated in Temp ablation
+# (mrpp@5000 -1.90% pooled CI excl. 0, SDP -1.58%, Medium pass).
 set_target_properties(synsat_core PROPERTIES
   VERSION ${PROJECT_VERSION}
   SOVERSION ${PROJECT_VERSION_MAJOR}
-  INTERPROCEDURAL_OPTIMIZATION OFF
-  INTERPROCEDURAL_OPTIMIZATION_RELEASE OFF
-  INTERPROCEDURAL_OPTIMIZATION_RELWITHDEBINFO OFF)
+  INTERPROCEDURAL_OPTIMIZATION ON
+  INTERPROCEDURAL_OPTIMIZATION_RELEASE ON
+  INTERPROCEDURAL_OPTIMIZATION_RELWITHDEBINFO ON)
 if(DEFINED CMAKE_POSITION_INDEPENDENT_CODE)
   set_target_properties(synsat_core PROPERTIES
     POSITION_INDEPENDENT_CODE ${CMAKE_POSITION_INDEPENDENT_CODE})
@@ -202,6 +259,11 @@ target_link_libraries(synsat_core PUBLIC Threads::Threads)
 # build); supply e.g. vcpkg liblzma:x64-windows-static or the distro
 # liblzma-dev package.
 option(SYNSAT_WITH_XZ "Read .xz-compressed CNF natively via liblzma (default OFF; plain/gzip unaffected)" OFF)
+# cfull C solver (cfull/, synsat_cfull exe + cfull_lib). Default ON per
+# the owner-decided adoption step after cfull-adopt-review PASS
+# (Temp/opencode/cfulladoptreview/report.md); -DSYNSAT_CFULL=OFF restores
+# the pre-adoption build exactly (no cfull targets, no extra tests).
+option(SYNSAT_CFULL "Build the cfull C solver (synsat_cfull) alongside synsat" ON)
 if(SYNSAT_WITH_XZ)
   find_package(LibLZMA 5.2 REQUIRED)
   target_compile_definitions(synsat_core PRIVATE SYNSAT_HAVE_LIBLZMA=1)
@@ -352,7 +414,9 @@ if(SYNSAT_WERROR)
     $<$<COMPILE_LANG_AND_ID:CXX,MSVC>:/W4>
     $<$<COMPILE_LANG_AND_ID:CXX,MSVC>:/WX>
     $<$<COMPILE_LANG_AND_ID:CXX,GNU,Clang,AppleClang>:-Werror>
-    $<$<COMPILE_LANG_AND_ID:CXX,GNU,Clang,AppleClang>:-Wpedantic>)
+    $<$<COMPILE_LANG_AND_ID:CXX,GNU,Clang,AppleClang>:-Wpedantic>
+    $<$<COMPILE_LANG_AND_ID:C,MSVC>:/WX>
+    $<$<COMPILE_LANG_AND_ID:C,GNU,Clang,AppleClang>:-Werror>)
 endif()
 
 function(synsat_program name source)
@@ -665,6 +729,10 @@ if(SYNSAT_BUILD_LRAT_ISA)
 endif()
 endif()  # SYNSAT_BUILD_CLI
 
+if(SYNSAT_CFULL)
+  add_subdirectory(cfull)
+endif()
+
 include(CTest)
 
 # GPU SLS/hybrid/CSR targets archived out of tree with attic/ (see
@@ -889,11 +957,28 @@ add_executable(test_drup_hash_collision
   certificates/lrup_log.cpp
   certificates/lrup_binary.cpp
   cdcl/synsat.cpp
+  cport/propagate.c
   cdcl/inprocess.cpp)
 target_include_directories(test_drup_hash_collision PRIVATE ${SYNSAT_INCLUDE_DIRS})
 target_compile_definitions(test_drup_hash_collision PRIVATE SYNSAT_TEST_CONSTANT_DRUP_HASH)
+target_compile_definitions(test_drup_hash_collision PRIVATE CP_BRANCHLESS_WATCHED=${_synsat_cp_branchless})
+target_compile_definitions(test_drup_hash_collision PRIVATE CP_BLOCKER_X4=${_synsat_cp_blocker_x4})
+target_compile_features(test_drup_hash_collision PRIVATE c_std_17)
 add_test(NAME test_drup_hash_collision COMMAND test_drup_hash_collision)
 set_tests_properties(test_drup_hash_collision PROPERTIES TIMEOUT 120 LABELS synsat)
+
+# C17 propagate-core scenario tests (standalone malloc setup, no
+# synsat_core link): the oracle scenarios (437 checks) and the extra
+# paths (160 checks) for cport/propagate.c.
+foreach(cport_test test_propagate test_extra test_integration)
+  add_executable(${cport_test} cport/propagate.c cport/${cport_test}.c)
+  target_include_directories(${cport_test} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/cport)
+  target_compile_definitions(${cport_test} PRIVATE CP_BRANCHLESS_WATCHED=${_synsat_cp_branchless})
+  target_compile_definitions(${cport_test} PRIVATE CP_BLOCKER_X4=${_synsat_cp_blocker_x4})
+  target_compile_features(${cport_test} PRIVATE c_std_17)
+  add_test(NAME ${cport_test} COMMAND ${cport_test})
+  set_tests_properties(${cport_test} PROPERTIES TIMEOUT 120 LABELS synsat)
+endforeach()
 
 if(SYNSAT_BUILD_LRAT_ISA AND SYNSAT_BUILD_CLI)
   set(_lrat_isa_data "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/lrat_isa")

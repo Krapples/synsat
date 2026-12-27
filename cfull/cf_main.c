@@ -1,0 +1,1462 @@
+/* cf_main.c - plain-branch CLI subset of cdcl/main.cpp (plan 4.4).
+ * Accepted flags are implemented; deferred flags exit 2 with
+ * "unsupported in cfull prototype: <flag>". Exit codes 10/20/0/2. */
+#if !defined(_WIN32)
+#define _POSIX_C_SOURCE 200809L /* fileno/isatty/access declarations under -std=c17 */
+#endif
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunsafe-buffer-usage"
+#pragma clang diagnostic ignored "-Wdeclaration-after-statement"
+#endif
+#include <limits.h>
+#include <math.h>
+#include <stdarg.h>
+#if !defined(_WIN32)
+#include <stdatomic.h> /* MSVC cl defines __STDC_NO_ATOMICS__: _WIN32 uses Interlocked* below */
+#endif
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <inttypes.h>
+
+#if defined(_WIN32)
+#include <Windows.h>
+#include <process.h>
+#else
+#include <errno.h> /* EINTR for the POSIX watchdog nanosleep loop */
+#include <pthread.h>
+#include <time.h> /* nanosleep/struct timespec */
+#endif
+
+#include "cf_solver.h"
+#include "cf_dimacs.h"
+#include "cf_sha256.h"
+#include "cf_decompress.h"
+
+#if defined(_WIN32)
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
+
+enum { CF_KHEADER_RESERVE_CAP = 1 << 20, CF_KMAX_DENSE_VAR = 1 << 24 };
+
+/* ---- helpers ---- */
+static bool cf_parse_u64(const char* text, uint64_t* out) {
+  /* Baseline parity (verified on cint-narrow2 FDBEBF01): the C++ CLI
+   * rejects BOTH '-' and '+' forms ("--conflicts -1" and "--conflicts
+   * +5" both exit 2). Digits only, no sign, no overflow. */
+  if (text == NULL || *text == '\0') return false;
+  const char* p = text;
+  if (*p == '-' || *p == '+') return false;
+  uint64_t value = 0;
+  for (; *p; p++) {
+    if (*p < '0' || *p > '9') return false;
+    uint64_t digit = (uint64_t)(*p - '0');
+    if (value > (UINT64_MAX - digit) / 10) return false;
+    value = value * 10 + digit;
+  }
+  *out = value;
+  return true;
+}
+
+/* returns 0 ok, 2 on error (message printed) */
+static int cf_need_value(int argc, char** argv, int* io_i, const char* flag, uint64_t* out) {
+  (void)argc;
+  const char* text = argv[++*io_i];
+  if (!cf_parse_u64(text, out)) {
+    fprintf(stderr, "synsat: %s requires a nonnegative decimal integer\n", flag);
+    return 2;
+  }
+  return 0;
+}
+
+typedef struct {
+  CfSolver* solver;
+  CfFormulaIdBuilder builder;
+  uint64_t enc_clauses, enc_lits, enc_len1, enc_len2, enc_len3, enc_len4_7, enc_len8plus, enc_maxlen;
+} CfParseCtx;
+
+static bool cf_on_header(void* ctx, int32_t declared) {
+  CfParseCtx* p = (CfParseCtx*)ctx;
+  if (declared > CF_KMAX_DENSE_VAR) {
+    static int noted = 0;
+    if (!noted) {
+      noted = 1;
+      fprintf(stderr,
+              "c dense-cap: declared variables %" PRId32
+              " exceeds the dense-variable cap %d (1<<24); dense storage/model "
+              "emission capped at %d, verdict/exit semantics unchanged\n",
+              declared, CF_KMAX_DENSE_VAR, CF_KMAX_DENSE_VAR);
+    }
+  }
+  cf_formula_id_reset(&p->builder, declared);
+  int32_t reserve = declared < CF_KHEADER_RESERVE_CAP ? declared : CF_KHEADER_RESERVE_CAP;
+  if (reserve > 0) {
+    if (cf_ensure_variable(p->solver, reserve, true) != CF_OK) return false;
+  }
+  return true;
+}
+
+static bool cf_on_clause(void* ctx, const int32_t* clause, size_t n) {
+  CfParseCtx* p = (CfParseCtx*)ctx;
+  cf_formula_id_add_clause(&p->builder, clause, n);
+  p->enc_clauses++;
+  p->enc_lits += n;
+  if (n == 1) p->enc_len1++;
+  else if (n == 2) p->enc_len2++;
+  else if (n == 3) p->enc_len3++;
+  else if (n >= 4 && n <= 7) p->enc_len4_7++;
+  else if (n >= 8) p->enc_len8plus++;
+  if (n > p->enc_maxlen) p->enc_maxlen = n;
+  int r = cf_add_clause(p->solver, clause, n);
+  if (r == -1 || r == -2) return false;
+  if (p->solver->terminal_error) return false;
+  return true;
+}
+
+/* watchdog thread: atomic stop flag. MSVC cl has no C11 atomics
+ * (__STDC_NO_ATOMICS__), so _WIN32 uses Interlocked* on a LONG
+ * (lock-free, acquire-equivalent load via compare-exchange with 0);
+ * POSIX uses C17 atomic_bool. Same observable semantics. */
+typedef struct {
+  CfSolver* solver;
+  unsigned long long sleep_ms;
+#if defined(_WIN32)
+  LONG stop;
+#else
+  atomic_bool stop;
+#endif
+} CfWatchdog;
+#if defined(_WIN32)
+static unsigned __stdcall cf_watchdog_main(void* arg) {
+  CfWatchdog* w = (CfWatchdog*)arg;
+  unsigned long long waited = 0;
+  while (waited < w->sleep_ms && InterlockedCompareExchange(&w->stop, 0, 0) == 0) {
+    unsigned long long chunk = w->sleep_ms - waited > 10 ? 10 : w->sleep_ms - waited;
+    Sleep((DWORD)chunk);
+    waited += chunk;
+  }
+  if (InterlockedCompareExchange(&w->stop, 0, 0) == 0) cf_solver_interrupt(w->solver);
+  return 0;
+}
+#else
+static void* cf_watchdog_main(void* arg) {
+  CfWatchdog* w = (CfWatchdog*)arg;
+  /* Deadline-based (not waited+=chunk): cumulative chunk accounting
+   * drifts when nanosleep returns early/late; cf_now_ns() >= deadline
+   * is the actual elapsed-time check. 10 ms slices keep stop polling
+   * responsive; EINTR resumes with the remaining slice. */
+  uint64_t deadline_ns = cf_now_ns() + w->sleep_ms * 1000000ULL;
+  while (cf_now_ns() < deadline_ns && !atomic_load_explicit(&w->stop, memory_order_acquire)) {
+    uint64_t remaining_ns = deadline_ns - cf_now_ns();
+    uint64_t slice_ns = remaining_ns > 10000000ULL ? 10000000ULL : remaining_ns;
+    struct timespec req;
+    struct timespec rem;
+    bool sleep_failed = false;
+    req.tv_sec = (time_t)(slice_ns / 1000000000ULL);
+    req.tv_nsec = (long)(slice_ns % 1000000000ULL);
+    while (nanosleep(&req, &rem) != 0) {
+      if (errno != EINTR) { sleep_failed = true; break; }
+      req = rem;
+      if (atomic_load_explicit(&w->stop, memory_order_acquire)) break;
+    }
+    if (sleep_failed) break; /* cannot sleep: interrupt now, never busy-spin to deadline */
+  }
+  if (!atomic_load_explicit(&w->stop, memory_order_acquire)) cf_solver_interrupt(w->solver);
+  return NULL;
+}
+#endif
+
+/* ---- environment / helper-path helpers (print-config parity) ---- */
+static char* cf_env_dup(const char* name) {
+#if defined(_WIN32)
+  char* value = NULL;
+  size_t size = 0;
+  if (_dupenv_s(&value, &size, name) != 0 || value == NULL) return NULL;
+  (void)size;
+  return value;
+#else
+  const char* value = getenv(name);
+  char* copy;
+  size_t len;
+  if (value == NULL) return NULL;
+  len = strlen(value) + 1;
+  copy = (char*)malloc(len);
+  if (copy != NULL) memcpy(copy, value, len);
+  return copy;
+#endif
+}
+static bool cf_env_equals(const char* name, const char* expected) {
+  char* value = cf_env_dup(name);
+  bool eq = value != NULL && strcmp(value, expected) == 0;
+  free(value);
+  return eq;
+}
+static bool cf_file_exists(const char* path) {
+  if (path == NULL || path[0] == '\0') return false;
+#if defined(_WIN32)
+  return _access(path, 0) == 0;
+#else
+  return access(path, F_OK) == 0;
+#endif
+}
+static bool cf_stderr_is_terminal(void) {
+#if defined(_WIN32)
+  return _isatty(_fileno(stderr)) != 0;
+#else
+  return isatty(fileno(stderr)) != 0;
+#endif
+}
+/* resolve_helper_path (main.cpp:341-356): explicit, beside-exe (when it
+ * exists), env var, then PATH (skipping empty and "." entries). */
+static void cf_resolve_helper_path(const char* explicit_path, const char* env_name,
+                                   const char* helper_name, const char* argv0, char* out,
+                                   size_t cap) {
+  char beside[1024];
+  char* path_env;
+  const char* p;
+  (void)argv0; /* Windows beside-exe uses the module path, not argv0 */
+  if (cap == 0) return;
+  out[0] = '\0';
+  if (explicit_path != NULL && explicit_path[0] != '\0') {
+    snprintf(out, cap, "%s", explicit_path);
+    return;
+  }
+  beside[0] = '\0';
+#if defined(_WIN32)
+  {
+    char module_path[MAX_PATH];
+    DWORD length = GetModuleFileNameA(NULL, module_path, (DWORD)sizeof(module_path));
+    if (length > 0 && length < (DWORD)sizeof(module_path)) {
+      char* sep = strrchr(module_path, '\\');
+      if (sep != NULL) {
+        *sep = '\0';
+        snprintf(beside, sizeof(beside), "%s\\%s", module_path, helper_name);
+      }
+    }
+  }
+#else
+  if (argv0 != NULL) {
+    const char* sep = strrchr(argv0, '/');
+    if (sep != NULL && sep != argv0) {
+      size_t dir_len = (size_t)(sep - argv0);
+      if (dir_len + 1 + strlen(helper_name) < sizeof(beside)) {
+        size_t name_len = strlen(helper_name);
+        memcpy(beside, argv0, dir_len);
+        beside[dir_len] = '/';
+        memcpy(beside + dir_len + 1, helper_name, name_len + 1);
+      }
+    }
+  }
+#endif
+  if (beside[0] != '\0' && cf_file_exists(beside)) {
+    snprintf(out, cap, "%s", beside);
+    return;
+  }
+  {
+    char* env_value = cf_env_dup(env_name);
+    if (env_value != NULL && env_value[0] != '\0') {
+      snprintf(out, cap, "%s", env_value);
+      free(env_value);
+      return;
+    }
+    free(env_value);
+  }
+  path_env = cf_env_dup("PATH");
+  if (path_env == NULL) return;
+  p = path_env;
+  for (;;) {
+#if defined(_WIN32)
+    const char* sep = strchr(p, ';');
+#else
+    const char* sep = strchr(p, ':');
+#endif
+    size_t dir_len = sep != NULL ? (size_t)(sep - p) : strlen(p);
+    if (dir_len > 0 && !(dir_len == 1 && p[0] == '.')) {
+      char candidate[1024];
+      size_t need = dir_len + 1 + strlen(helper_name) + 1;
+      if (need < sizeof(candidate)) {
+        size_t name_len = strlen(helper_name);
+        memcpy(candidate, p, dir_len);
+#if defined(_WIN32)
+        candidate[dir_len] = '\\';
+#else
+        candidate[dir_len] = '/';
+#endif
+        memcpy(candidate + dir_len + 1, helper_name, name_len + 1);
+        if (cf_file_exists(candidate)) {
+          snprintf(out, cap, "%s", candidate);
+          free(path_env);
+          return;
+        }
+      }
+    }
+    if (sep == NULL) break;
+    p = sep + 1;
+  }
+  free(path_env);
+}
+
+/* Progress enable/source (main.cpp:2123-2140): TTY default, CLI override,
+ * then SYNSAT_PROGRESS force/off/auto; unrecognized values fall back. */
+static void cf_progress_state(int progress_override, bool* enabled, const char** source) {
+  const bool terminal = cf_stderr_is_terminal() && !cf_env_equals("TERM", "dumb");
+  bool en = terminal;
+  const char* src = "tty";
+  if (progress_override >= 0) {
+    en = progress_override != 0;
+    src = "cli";
+  } else if (cf_env_equals("SYNSAT_PROGRESS", "force")) {
+    en = true;
+    src = "env";
+  } else if (cf_env_equals("SYNSAT_PROGRESS", "off")) {
+    en = false;
+    src = "env";
+  } else if (cf_env_equals("SYNSAT_PROGRESS", "auto")) {
+    en = terminal;
+    src = "env";
+  }
+  *enabled = en;
+  *source = src;
+}
+
+static const char* cf_bool_str(bool value) { return value ? "true" : "false"; }
+static const char* cf_onoff_str(bool value) { return value ? "on" : "off"; }
+
+/* --print-config: effective-config preview (main.cpp:2303-2522) for the
+ * flag subset cfull accepts. Keys/values mirror the baseline exactly;
+ * lane/transform/proof keys are the (only reachable) defaults because
+ * cfull rejects those flags with exit 2 during parsing (documented
+ * deltas in Temp/opencode/cfullp2/report.md). */
+static void cf_print_config(const char* input_path, const CfOptions* opt,
+                            const char* initial_phases_path, double time_limit, bool print_stats,
+                            bool print_stats_json, bool no_model, int progress_override,
+                            const char* strategy_arg, const char* argv0) {
+  const char* reduce_name =
+      opt->reduce_policy == CF_RED_LBD          ? "lbd"
+      : opt->reduce_policy == CF_RED_SIZE       ? "size"
+      : opt->reduce_policy == CF_RED_SCOPE      ? "scope"
+      : opt->reduce_policy == CF_RED_TIERED_LBD ? "tiered-lbd"
+      : opt->reduce_policy == CF_RED_KISSAT     ? "kissat"
+                                                : "cadical";
+  const char* restart_name = opt->restart_policy == CF_RST_LUBY         ? "luby"
+                             : opt->restart_policy == CF_RST_DYNAMIC_LBD ? "dynamic-lbd"
+                                                                          : "geometric";
+  const char* modes_variant = !opt->mode_switching     ? "off"
+                              : opt->mode_stable_only  ? "stable"
+                              : opt->mode_focused_vmtf ? "vmtf"
+                                                       : "vsids";
+  char satsuma_path[1024];
+  char kissat_path[1024];
+  char double_buf[64];
+  char* seed_raw;
+  bool progress_enabled;
+  const char* progress_source;
+  cf_resolve_helper_path("", "SYNSAT_SATSUMA",
+#if defined(_WIN32)
+                         "satsuma.exe",
+#else
+                         "satsuma",
+#endif
+                         argv0, satsuma_path, sizeof(satsuma_path));
+  cf_resolve_helper_path("", "SYNSAT_KISSAT",
+#if defined(_WIN32)
+                         "kissat.exe",
+#else
+                         "kissat",
+#endif
+                         argv0, kissat_path, sizeof(kissat_path));
+  seed_raw = cf_env_dup("SYNSAT_KISSAT_SEED");
+  cf_progress_state(progress_override, &progress_enabled, &progress_source);
+
+  printf("input_file=%s\n", input_path != NULL ? input_path : "");
+  printf("reduce=%s\n", reduce_name);
+  printf("reduce_interval=%llu\n", (unsigned long long)opt->reduce_interval);
+  printf("reduce_increment=%llu\n", (unsigned long long)opt->reduce_increment);
+  printf("restart=%s\n", restart_name);
+  printf("initial_polarity=%s\n", opt->initial_polarity_positive ? "positive" : "negative");
+  printf("initial_phases=%s\n", initial_phases_path != NULL ? initial_phases_path : "");
+  printf("blocking_literals=%s\n", cf_bool_str(opt->blocking_literals != 0));
+  printf("arena_watch_order=%s\n", cf_bool_str(opt->arena_watch_order != 0));
+  printf("arena_order=%s\n", cf_bool_str(opt->arena_watch_order != 0));
+  printf("reuse_trail=%s\n", cf_bool_str(opt->trail_reuse != 0));
+  printf("vmtf=%s\n", cf_bool_str(opt->vmtf != 0));
+  printf("bump_reasons=%s\n", cf_bool_str(opt->reason_bumping != 0));
+  printf("clause_shrinking=%s\n", cf_bool_str(opt->clause_shrinking != 0));
+  printf("shrink=%s\n", cf_bool_str(opt->clause_shrinking != 0));
+  printf("synthesis_branching=false\n");
+  printf("clause_subsumption=%s\n", cf_bool_str(opt->clause_subsumption != 0));
+  printf("binary_implication_simplification=%s\n",
+         cf_bool_str(opt->binary_implication_simplification != 0));
+  printf("binary_strengthening_max_size=%u\n", opt->binary_strengthening.max_size);
+  printf("binary_strengthening_max_lbd=%u\n", opt->binary_strengthening.max_lbd);
+  printf("binary_strengthening_max_scans=%llu\n",
+         (unsigned long long)opt->binary_strengthening.max_scans);
+  printf("binary_strengthen=%s\n", cf_onoff_str(opt->binary_strengthening.max_size != 0));
+  printf("modes=%s\n", cf_onoff_str(opt->mode_switching != 0));
+  printf("mode_switching=%s\n", cf_bool_str(opt->mode_switching != 0));
+  printf("modes_variant=%s\n", modes_variant);
+  printf("mode_focused_vmtf=%s\n", cf_bool_str(opt->mode_focused_vmtf != 0));
+  printf("mode_stable_only=%s\n", cf_bool_str(opt->mode_stable_only != 0));
+  printf("rephase_kissat=%s\n", cf_bool_str(opt->rephase_kissat != 0));
+  printf("inprocess=off\n");
+  printf("inprocess_probe=false\n");
+  printf("inprocess_vivify=false\n");
+  printf("inprocess_subsume=false\n");
+  printf("inprocess_eliminate=false\n");
+  printf("inprocess_substitute=false\n");
+  printf("eliminate_per_round=0\n");
+  printf("inprocess_interval=0\n");
+  printf("inprocess_anytime=false\n");
+  printf("seed=%llu\n", (unsigned long long)opt->seed);
+  printf("conflict_limit=%llu\n", (unsigned long long)opt->conflict_limit);
+  printf("cold_restart_interval=%llu\n",
+         (unsigned long long)opt->cold_restart_interval);
+  printf("stall_inprocess=false\n");
+  snprintf(double_buf, sizeof(double_buf), "%.15g", time_limit);
+  printf("time_limit=%s\n", double_buf);
+  printf("symmetry=false\n");
+  printf("satsuma=%s\n", satsuma_path);
+  printf("symmetry_limit=0\n");
+  printf("xor_gauss=false\n");
+  printf("feature_transform=false\n");
+  printf("binary_factor=false\n");
+  printf("binary_factor_bound=0\n");
+  printf("cubes=0\n");
+  printf("cube_split_seconds=0.5\n");
+  printf("cube_depth=40\n");
+  printf("cube_lookahead=16\n");
+  printf("cube_memory_bytes=0\n");
+  printf("cube_share=true\n");
+  printf("cube_root_worker=true\n");
+  printf("cube_inprocess=false\n");
+  printf("cube_lrup=\n");
+  printf("competitive=false\n");
+  printf("competitive_specialists=false\n");
+  printf("competitive_iterative_symmetry=false\n");
+  printf("competitive_cascade=false\n");
+  printf("competitive_preprocess_race=false\n");
+  printf("competitive_sharing_portfolio=false\n");
+  printf("competitive_xor_gauss=false\n");
+  printf("competitive_feature_transform=false\n");
+  printf("competitive_binary_factor=false\n");
+  printf("competitive_satsuma_lane=false\n");
+  printf("competitive_satsuma_path=%s\n", satsuma_path);
+  printf("competitive_kissat_lane=false\n");
+  printf("competitive_kissat_path=%s\n", kissat_path);
+  printf("competitive_kissat_proof_lane=false\n");
+  printf("competitive_kissat_proof_path=%s\n", kissat_path);
+  printf("competitive_kissat_seed_lane=false\n");
+  printf("competitive_kissat_seed_path=%s\n", kissat_path);
+  printf("competitive_kissat_seed=%s\n",
+         (seed_raw != NULL && seed_raw[0] != '\0') ? seed_raw : "1");
+  printf("competitive_kissat_proof_preference=false\n");
+  printf("kissat_wrapper=false\n");
+  printf("kissat_wrapper_path=%s\n", kissat_path);
+  printf("kwrap_gf2_slice_seconds=1\n");
+  printf("kwrap_gf2_proof=true\n");
+  printf("kwrap_satsuma_slice_seconds=0.5\n");
+  printf("kwrap_feature_slice_seconds=2\n");
+  printf("competitive_threads=0\n");
+  printf("competitive_combo_lane=%s\n",
+         cf_bool_str(cf_env_equals("SYNSAT_EXPERIMENT_COMBO_LANE", "1")));
+  printf("competitive_binary_factor_inprocess_lane=%s\n",
+         cf_bool_str(cf_env_equals("SYNSAT_EXPERIMENT_FACTOR_ELIM", "1")));
+  printf("competitive_elimsub_lane=%s\n",
+         cf_bool_str(cf_env_equals("SYNSAT_EXPERIMENT_ELIMSUB_LANE", "1")));
+  printf("binary_factor_gate=5\n");
+  printf("router=off\n");
+  printf("strategy_requested=%s\n",
+         (strategy_arg != NULL && strategy_arg[0] != '\0') ? strategy_arg : "none");
+  printf("strategy=cdcl\n");
+  printf("proof=\n");
+  printf("lrup=\n");
+  printf("lrup_binary=false\n");
+  printf("certified=false\n");
+  printf("require_proof=false\n");
+  printf("trust_tier_required=any\n");
+  printf("stats=%s\n", cf_bool_str(print_stats));
+  printf("stats_json=%s\n", cf_bool_str(print_stats_json));
+  printf("phase_timing=%s\n", cf_bool_str(opt->phase_timing != 0));
+  printf("print_config=true\n");
+  printf("no_model=%s\n", cf_bool_str(no_model));
+  printf("progress=%s\n", cf_onoff_str(progress_enabled));
+  printf("progress_source=%s\n", progress_source);
+  printf("dump_transformed_cnf=\n");
+  printf("check_proof=false\n");
+  printf("diagnose=false\n");
+  free(seed_raw);
+}
+
+/* ---- --initial-phases parser (main.cpp:573-688 transliteration) ---- */
+static bool cf_model_is_space(int c) { return c == ' ' || (c >= 9 && c <= 13); }
+
+/* One std::getline-equivalent line (delimiter '\n' stripped, '\r' kept):
+ * returns length >= 0, or -1 at EOF with no data. Buffer owned by caller. */
+static long cf_read_model_line(FILE* input, char** buf, size_t* cap) {
+  long len = 0;
+  int c;
+  if (*buf == NULL) {
+    *cap = 256;
+    *buf = (char*)malloc(*cap);
+    if (*buf == NULL) return -1;
+  }
+  while ((c = fgetc(input)) != EOF && c != '\n') {
+    if ((size_t)len + 2 > *cap) {
+      char* next;
+      *cap *= 2;
+      next = (char*)realloc(*buf, *cap);
+      if (next == NULL) return -1;
+      *buf = next;
+    }
+    (*buf)[len++] = (char)c;
+  }
+  if (c == EOF && len == 0) return -1;
+  if ((size_t)len + 1 > *cap) {
+    char* next = (char*)realloc(*buf, (size_t)len + 1);
+    if (next == NULL) return -1;
+    *buf = next;
+    *cap = (size_t)len + 1;
+  }
+  (*buf)[len] = '\0';
+  return len;
+}
+
+/* Heap-sized error string (baseline fail() builds an unbounded
+ * std::string, main.cpp:640,656): tokens are referenced in place in
+ * the dynamically grown line buffer and formatted with %.*s, so no
+ * fixed-size token copy truncates the diagnostic. *error_out is
+ * caller-owned (NULL on success / allocation failure). */
+static void cf_phases_set_error(char** error_out, const char* fmt, ...) {
+  va_list ap;
+  int need;
+  char* buf;
+  free(*error_out);
+  *error_out = NULL;
+  va_start(ap, fmt);
+  need = vsnprintf(NULL, 0, fmt, ap);
+  va_end(ap);
+  if (need < 0) return;
+  buf = (char*)malloc((size_t)need + 1);
+  if (buf == NULL) return;
+  va_start(ap, fmt);
+  (void)vsnprintf(buf, (size_t)need + 1, fmt, ap);
+  va_end(ap);
+  *error_out = buf;
+}
+
+static bool cf_read_initial_phases(const char* path, int8_t** phases_out, size_t* n_out,
+                                   char** error_out) {
+  FILE* input;
+  char* line = NULL;
+  size_t line_cap = 0;
+  int8_t* phases = NULL;
+  size_t phases_len = 0, phases_cap = 0;
+  bool terminated = false, seen_s = false, seen_data = false;
+  bool ok = false;
+  long line_len;
+  *phases_out = NULL;
+  *n_out = 0;
+  *error_out = NULL;
+#if defined(_WIN32)
+  if (fopen_s(&input, path, "rb") != 0) input = NULL;
+#else
+  input = fopen(path, "rb");
+#endif
+  if (input == NULL) {
+    cf_phases_set_error(error_out, "cannot open file (E1)");
+    return false;
+  }
+#define CF_PHASES_FAIL(...) do { cf_phases_set_error(error_out, __VA_ARGS__); goto done; } while (0)
+  while ((line_len = cf_read_model_line(input, &line, &line_cap)) >= 0) {
+    size_t begin = 0, end, pos;
+    const char* body;
+    size_t body_len;
+    while (begin < (size_t)line_len && cf_model_is_space((unsigned char)line[begin])) begin++;
+    if (begin == (size_t)line_len) continue; /* blank line */
+    if (line[begin] == 'c') continue;        /* whole-line comment */
+    if (terminated) CF_PHASES_FAIL("tokens after terminator 0 (E5)");
+    if (line[begin] == 's') {
+      end = (size_t)line_len;
+      while (end > begin && cf_model_is_space((unsigned char)line[end - 1])) end--;
+      if (seen_s || seen_data) CF_PHASES_FAIL("misplaced 's' line (E2)");
+      if (!(end - begin == strlen("s SATISFIABLE") &&
+            memcmp(line + begin, "s SATISFIABLE", end - begin) == 0))
+        CF_PHASES_FAIL("expected a single 's SATISFIABLE' line (E2)");
+      seen_s = true;
+      continue;
+    }
+    body = line + begin;
+    body_len = (size_t)line_len - begin;
+    if (body[0] == 'v') {
+      if (body_len > 1 && !cf_model_is_space((unsigned char)body[1]))
+        CF_PHASES_FAIL("malformed 'v' line (E2)");
+      body++;
+      body_len--;
+    } else if (!(body[0] >= '0' && body[0] <= '9') && body[0] != '+' && body[0] != '-') {
+      CF_PHASES_FAIL("unexpected line in model file (E2)");
+    }
+    pos = 0;
+    while (pos < body_len) {
+      size_t tok_end, digit;
+      long long magnitude = 0;
+      bool negative = false, bad_token = false;
+      while (pos < body_len && cf_model_is_space((unsigned char)body[pos])) pos++;
+      if (pos == body_len) break;
+      if (terminated) CF_PHASES_FAIL("tokens after terminator 0 (E5)");
+      tok_end = pos;
+      while (tok_end < body_len && !cf_model_is_space((unsigned char)body[tok_end])) tok_end++;
+      digit = pos;
+      if (body[digit] == '+' || body[digit] == '-') {
+        negative = body[digit] == '-';
+        digit++;
+      }
+      if (digit == tok_end) {
+        CF_PHASES_FAIL("non-integer token '%.*s' (E2)", (int)(tok_end - pos), body + pos);
+      }
+      for (; digit < tok_end; digit++) {
+        const char ch = body[digit];
+        if (ch < '0' || ch > '9') {
+          bad_token = true;
+          break;
+        }
+        magnitude = magnitude * 10 + (ch - '0');
+        if (magnitude > INT_MAX) {
+          bad_token = true;
+          break;
+        }
+      }
+      if (bad_token) {
+        CF_PHASES_FAIL("non-integer or out-of-range token '%.*s' (E2)", (int)(tok_end - pos),
+                       body + pos);
+      }
+      if (magnitude == 0) {
+        if (!(tok_end - pos == 1 && body[pos] == '0')) {
+          CF_PHASES_FAIL("non-integer or out-of-range token '%.*s' (E2)", (int)(tok_end - pos),
+                         body + pos);
+        }
+        terminated = true;
+        pos = tok_end;
+        continue;
+      }
+      {
+        const int variable = (int)magnitude;
+        size_t index;
+        seen_data = true;
+        if (variable > CF_KMAX_DENSE_VAR)
+          CF_PHASES_FAIL("variable %d out of range (E2)", variable);
+        if ((size_t)variable > phases_len) {
+          /* Geometric growth (baseline phases.resize amortized growth,
+           * main.cpp:670): double capacity until it covers the new
+           * maximum variable instead of exact realloc + memset per
+           * ascending token. variable <= CF_KMAX_DENSE_VAR bounds
+           * the doubling. Only the newly covered range is zeroed. */
+          size_t grown = (size_t)variable;
+          size_t new_cap = phases_cap != 0 ? phases_cap : 16;
+          int8_t* next;
+          while (new_cap < grown) new_cap *= 2;
+          next = (int8_t*)realloc(phases, new_cap);
+          if (next == NULL) CF_PHASES_FAIL("cannot read file (E1)");
+          memset(next + phases_len, 0, new_cap - phases_len);
+          phases = next;
+          phases_cap = new_cap;
+          phases_len = grown;
+        }
+        index = (size_t)(variable - 1);
+        if (phases[index] != 0) CF_PHASES_FAIL("duplicate variable %d (E3)", variable);
+        phases[index] = negative ? -1 : 1;
+      }
+      pos = tok_end;
+    }
+  }
+  if (ferror(input)) CF_PHASES_FAIL("cannot read file (E1)");
+  if (!terminated) CF_PHASES_FAIL("missing terminator 0 (E5)");
+  if (phases_len == 0) CF_PHASES_FAIL("empty model (E6)");
+  {
+    size_t i;
+    for (i = 0; i < phases_len; i++)
+      if (phases[i] == 0) CF_PHASES_FAIL("missing variable %zu (E4)", i + 1);
+  }
+  *phases_out = phases;
+  *n_out = phases_len;
+  phases = NULL;
+  ok = true;
+done:
+  free(phases);
+  free(line);
+  fclose(input);
+#undef CF_PHASES_FAIL
+  return ok;
+}
+
+static void cf_print_help(void) {
+  printf("synsat_cfull (cfull prototype) - plain CDCL solver\n"
+         "usage: synsat_cfull [options] [CNF file]\n"
+         "  --conflicts N         conflict cap (0/omitted: none)\n"
+         "  --stats               print stats text to stderr\n"
+         "  --stats-json          print stats JSON to stderr (implies --stats)\n"
+         "  --phase-timing        per-phase ns timers\n"
+         "  --time-limit S        interrupt after S seconds\n"
+         "  --no-model            suppress model lines on SAT\n"
+         "  --initial-polarity positive|negative\n"
+         "  --initial-phases FILE  Kissat-model initial phases (plain CDCL only)\n"
+         "  --print-config        print effective config, exit 0\n"
+         "  --reduce cadical|lbd|size|scope|tiered-lbd|kissat\n"
+         "  --rephase-kissat/--no-rephase-kissat\n"
+         "  --restart geometric|luby|dynamic-lbd\n"
+         "  --modes/--no-modes/--modes-vsids/--modes-vmtf/--modes-stable\n"
+         "  --vmtf/--bump-reasons/--shrink/--no-shrink\n"
+         "  --blocking-literals/--no-blocking-literals\n"
+         "  --reuse-trail/--no-arena-order\n"
+         "  --reduce-interval N/--reduce-increment N\n"
+         "  --seed N/--cold-restart-interval K\n"
+         "  --clause-subsumption/--binary-implication-simplification\n"
+         "  --binary-strengthen[-glucose|-size N|-lbd N|-budget N]/--no-binary-strengthen\n"
+         "  --progress/--no-progress (accepted, ignored)\n"
+         "  --help/--version\n");
+}
+
+static bool cf_is_deferred_flag(const char* arg) {
+  static const char* const deferred[] = {
+      "--proof", "--lrup", "--lrup-binary", "--certified", "--require-proof",
+      "--diagnose", "--check-proof", "--dump-transformed-cnf",
+      "--competitive", "--competitive-threads", "--cubes", "--cube-split-seconds",
+      "--cube-depth", "--cube-lookahead", "--cube-memory", "--cube-inprocess",
+      "--cube-lrup", "--symmetry", "--satsuma", "--kissat", "--kissat-wrapper",
+      "--symmetry-limit", "--xor-gauss", "--feature-transform", "--binary-factor",
+      "--binary-factor-bound", "--binary-factor-gate", "--specialists",
+      "--iterative-symmetry", "--preprocess-race", "--sharing-portfolio",
+      "--router-shadow", "--inprocess", "--inprocess-interval",
+      "--inprocess-anytime", "--probe", "--vivify", "--subsume", "--eliminate",
+      "--substitute", "--eliminate-per-round",
+      "--stall-inprocess", "--synthesis-branching", "--no-cube-share",
+      "--no-cube-root"};
+  for (size_t i = 0; i < sizeof(deferred) / sizeof(deferred[0]); i++)
+    if (strcmp(arg, deferred[i]) == 0) return true;
+  /* prefix families */
+  static const char* const prefixes[] = {
+      "--competitive", "--cube-", "--cubes", "--inprocess", "--kissat",
+      "--binary-factor"};
+  for (size_t i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); i++) {
+    size_t n = strlen(prefixes[i]);
+    if (strncmp(arg, prefixes[i], n) == 0 && arg[n] != '\0') return true;
+  }
+  return false;
+}
+
+int main(int argc, char** argv) {
+  CfOptions opt = cf_options_library_default();
+  /* CLI defaults (main.cpp:1504-1577) */
+  opt.reduce_policy = CF_RED_CADICAL;
+  opt.restart_policy = CF_RST_GEOMETRIC;
+  opt.initial_polarity_positive = 1;
+  opt.vmtf = 0;
+  opt.reason_bumping = 0;
+  opt.blocking_literals = 1;
+  opt.clause_minimization = 1;
+  opt.clause_shrinking = 0;
+  opt.binary_strengthening.max_size = 0; /* CLI off by default */
+  opt.binary_strengthening.max_lbd = 0xFFFFFFFFu;
+  opt.binary_strengthening.max_scans = 0xFFFFFFFFFFFFFFFFull;
+  opt.arena_watch_order = 1;
+  opt.trail_reuse = 0;
+  opt.mode_switching = 1;
+  opt.mode_focused_vmtf = 0;
+  opt.mode_stable_only = 0;
+  opt.rephase_kissat = 0;
+  opt.clause_subsumption = 0;
+  opt.binary_implication_simplification = 0;
+  opt.seed = 0;
+  opt.cold_restart_interval = 0;
+  opt.reduce_interval = 0;
+  opt.reduce_increment = 0;
+  opt.conflict_limit = 0;
+  opt.phase_timing = 0;
+
+  const char* input_path = NULL;
+  bool print_stats = false;
+  bool print_stats_json = false;
+  bool no_model = false;
+  double time_limit = 0;
+  int progress_override = -1;
+  const char* initial_phases_path = NULL;
+  const char* strategy_arg = NULL;
+  bool print_config = false;
+
+  for (int i = 1; i < argc; i++) {
+    const char* arg = argv[i];
+    if (strcmp(arg, "--reduce") == 0) {
+      if (i + 1 >= argc) { fprintf(stderr, "unknown option: %s\n", arg); return 2; }
+      const char* v = argv[++i];
+      if (strcmp(v, "lbd") == 0) opt.reduce_policy = CF_RED_LBD;
+      else if (strcmp(v, "size") == 0) opt.reduce_policy = CF_RED_SIZE;
+      else if (strcmp(v, "tiered-lbd") == 0) opt.reduce_policy = CF_RED_TIERED_LBD;
+      else if (strcmp(v, "cadical") == 0) opt.reduce_policy = CF_RED_CADICAL;
+      else if (strcmp(v, "kissat") == 0) opt.reduce_policy = CF_RED_KISSAT;
+      else if (strcmp(v, "scope") == 0) opt.reduce_policy = CF_RED_SCOPE;
+      else { fprintf(stderr, "unknown reduction policy: %s\n", v); return 2; }
+    } else if (strcmp(arg, "--reduce-interval") == 0) {
+      if (i + 1 >= argc) { fprintf(stderr, "unknown option: %s\n", arg); return 2; }
+      int rc = cf_need_value(argc, argv, &i, arg, &opt.reduce_interval);
+      if (rc) return rc;
+    } else if (strcmp(arg, "--reduce-increment") == 0) {
+      if (i + 1 >= argc) { fprintf(stderr, "unknown option: %s\n", arg); return 2; }
+      int rc = cf_need_value(argc, argv, &i, arg, &opt.reduce_increment);
+      if (rc) return rc;
+    } else if (strcmp(arg, "--restart") == 0) {
+      if (i + 1 >= argc) { fprintf(stderr, "unknown option: %s\n", arg); return 2; }
+      const char* v = argv[++i];
+      if (strcmp(v, "geometric") == 0) opt.restart_policy = CF_RST_GEOMETRIC;
+      else if (strcmp(v, "luby") == 0) opt.restart_policy = CF_RST_LUBY;
+      else if (strcmp(v, "dynamic-lbd") == 0) opt.restart_policy = CF_RST_DYNAMIC_LBD;
+      else { fprintf(stderr, "unknown restart policy: %s\n", v); return 2; }
+    } else if (strcmp(arg, "--initial-polarity") == 0) {
+      if (i + 1 >= argc) { fprintf(stderr, "unknown option: %s\n", arg); return 2; }
+      const char* v = argv[++i];
+      if (strcmp(v, "positive") == 0) opt.initial_polarity_positive = 1;
+      else if (strcmp(v, "negative") == 0) opt.initial_polarity_positive = 0;
+      else { fprintf(stderr, "unknown initial polarity: %s\n", v); return 2; }
+    } else if (strcmp(arg, "--initial-phases") == 0) {
+      const char* v;
+      if (i + 1 >= argc) { fprintf(stderr, "unknown option: %s\n", arg); return 2; }
+      /* Duplicate/empty handled after the loop check in main (baseline
+       * throws at parse time; messages mirrored at use below). */
+      v = argv[++i];
+      if (initial_phases_path != NULL) {
+        fprintf(stderr, "synsat: choose one initial-phases file\n");
+        return 2;
+      }
+      if (v[0] == '\0') {
+        fprintf(stderr, "synsat: --initial-phases needs a phases file\n");
+        return 2;
+      }
+      initial_phases_path = v;
+    } else if (strcmp(arg, "--print-config") == 0) {
+      print_config = true;
+    } else if (strcmp(arg, "--stats") == 0) {
+      print_stats = true;
+    } else if (strcmp(arg, "--stats-json") == 0 || strcmp(arg, "--stats=json") == 0) {
+      print_stats_json = true;
+      print_stats = true;
+    } else if (strcmp(arg, "--phase-timing") == 0) {
+      opt.phase_timing = 1;
+    } else if (strcmp(arg, "--progress") == 0) {
+      progress_override = 1;
+    } else if (strcmp(arg, "--no-progress") == 0) {
+      progress_override = 0;
+    } else if (strcmp(arg, "--no-model") == 0) {
+      no_model = true;
+    } else if (strcmp(arg, "--no-modes") == 0) {
+      opt.mode_switching = 0;
+    } else if (strcmp(arg, "--modes") == 0 || strcmp(arg, "--modes-vsids") == 0) {
+      opt.mode_switching = 1;
+      opt.mode_focused_vmtf = 0;
+      opt.mode_stable_only = 0;
+    } else if (strcmp(arg, "--modes-vmtf") == 0) {
+      opt.mode_switching = 1;
+      opt.mode_focused_vmtf = 1;
+      opt.mode_stable_only = 0;
+    } else if (strcmp(arg, "--modes-stable") == 0) {
+      opt.mode_switching = 1;
+      opt.mode_stable_only = 1;
+    } else if (strcmp(arg, "--rephase-kissat") == 0) {
+      opt.rephase_kissat = 1;
+    } else if (strcmp(arg, "--no-rephase-kissat") == 0) {
+      opt.rephase_kissat = 0;
+    } else if (strcmp(arg, "--clause-subsumption") == 0) {
+      opt.clause_subsumption = 1;
+    } else if (strcmp(arg, "--binary-implication-simplification") == 0) {
+      opt.binary_implication_simplification = 1;
+    } else if (strcmp(arg, "--seed") == 0) {
+      if (i + 1 >= argc) { fprintf(stderr, "unknown option: %s\n", arg); return 2; }
+      int rc = cf_need_value(argc, argv, &i, arg, &opt.seed);
+      if (rc) return rc;
+    } else if (strcmp(arg, "--cold-restart-interval") == 0) {
+      if (i + 1 >= argc) { fprintf(stderr, "unknown option: %s\n", arg); return 2; }
+      int rc = cf_need_value(argc, argv, &i, arg, &opt.cold_restart_interval);
+      if (rc) return rc;
+    } else if (strcmp(arg, "--conflicts") == 0) {
+      if (i + 1 >= argc) { fprintf(stderr, "unknown option: %s\n", arg); return 2; }
+      int rc = cf_need_value(argc, argv, &i, arg, &opt.conflict_limit);
+      if (rc) return rc;
+    } else if (strcmp(arg, "--time-limit") == 0) {
+      if (i + 1 >= argc) { fprintf(stderr, "unknown option: %s\n", arg); return 2; }
+      const char* v = argv[++i];
+      char* end = NULL;
+      double seconds = strtod(v, &end);
+      if (end == v || *end != '\0' || !isfinite(seconds) || seconds <= 0) {
+        fprintf(stderr, "synsat: --time-limit needs a positive number of seconds\n");
+        return 2;
+      }
+      time_limit = seconds;
+    } else if (strcmp(arg, "--blocking-literals") == 0) {
+      opt.blocking_literals = 1;
+    } else if (strcmp(arg, "--no-blocking-literals") == 0) {
+      opt.blocking_literals = 0;
+    } else if (strcmp(arg, "--reuse-trail") == 0) {
+      opt.trail_reuse = 1;
+    } else if (strcmp(arg, "--no-arena-order") == 0) {
+      opt.arena_watch_order = 0;
+    } else if (strcmp(arg, "--vmtf") == 0) {
+      opt.vmtf = 1;
+    } else if (strcmp(arg, "--bump-reasons") == 0) {
+      opt.reason_bumping = 1;
+    } else if (strcmp(arg, "--shrink") == 0) {
+      opt.clause_shrinking = 1;
+    } else if (strcmp(arg, "--no-shrink") == 0) {
+      opt.clause_shrinking = 0;
+    } else if (strcmp(arg, "--no-binary-strengthen") == 0) {
+      opt.binary_strengthening.max_size = 0;
+    } else if (strcmp(arg, "--binary-strengthen") == 0) {
+      opt.binary_strengthening.max_size = 0xFFFFFFFFu;
+      opt.binary_strengthening.max_lbd = 0xFFFFFFFFu;
+      opt.binary_strengthening.max_scans = 0xFFFFFFFFFFFFFFFFull;
+    } else if (strcmp(arg, "--binary-strengthen-glucose") == 0) {
+      opt.binary_strengthening.max_size = 30;
+      opt.binary_strengthening.max_lbd = 6;
+    } else if (strcmp(arg, "--binary-strengthen-size") == 0) {
+      if (i + 1 >= argc) { fprintf(stderr, "unknown option: %s\n", arg); return 2; }
+      uint64_t v;
+      int rc = cf_need_value(argc, argv, &i, arg, &v);
+      if (rc) return rc;
+      if (v > 0xFFFFFFFFull) {
+        fprintf(stderr, "synsat: %s is out of range\n", arg);
+        return 2;
+      }
+      opt.binary_strengthening.max_size = (uint32_t)v;
+    } else if (strcmp(arg, "--binary-strengthen-lbd") == 0) {
+      if (i + 1 >= argc) { fprintf(stderr, "unknown option: %s\n", arg); return 2; }
+      uint64_t v;
+      int rc = cf_need_value(argc, argv, &i, arg, &v);
+      if (rc) return rc;
+      if (v > 0xFFFFFFFFull) {
+        fprintf(stderr, "synsat: %s is out of range\n", arg);
+        return 2;
+      }
+      opt.binary_strengthening.max_lbd = (uint32_t)v;
+      if (opt.binary_strengthening.max_size == 0)
+        opt.binary_strengthening.max_size = 0xFFFFFFFFu;
+    } else if (strcmp(arg, "--binary-strengthen-budget") == 0) {
+      if (i + 1 >= argc) { fprintf(stderr, "unknown option: %s\n", arg); return 2; }
+      int rc = cf_need_value(argc, argv, &i, arg, &opt.binary_strengthening.max_scans);
+      if (rc) return rc;
+      if (opt.binary_strengthening.max_size == 0)
+        opt.binary_strengthening.max_size = 0xFFFFFFFFu;
+    } else if (strcmp(arg, "--strategy") == 0) {
+      if (i + 1 >= argc) { fprintf(stderr, "unknown option: %s\n", arg); return 2; }
+      const char* v = argv[++i];
+      if (strcmp(v, "cdcl") != 0) {
+        fprintf(stderr, "unsupported in cfull prototype: --strategy %s\n", v);
+        return 2;
+      }
+      strategy_arg = v;
+      /* cdcl: plain path, no-op (recorded for --print-config) */
+    } else if (strcmp(arg, "--no-probe") == 0 || strcmp(arg, "--no-vivify") == 0 ||
+               strcmp(arg, "--no-subsume") == 0 || strcmp(arg, "--no-eliminate") == 0 ||
+               strcmp(arg, "--no-substitute") == 0) {
+      /* disabling inprocess techniques: already off, accept as no-op */
+    } else if (cf_is_deferred_flag(arg)) {
+      fprintf(stderr, "unsupported in cfull prototype: %s\n", arg);
+      return 2;
+    } else if (strcmp(arg, "--version") == 0) {
+      printf("synsat_cfull version 0.1.0 git unknown build unknown\n");
+      return 0;
+    } else if (strcmp(arg, "--help") == 0) {
+      cf_print_help();
+      return 0;
+    } else if (arg[0] == '-' && arg[1] != '\0') {
+      fprintf(stderr, "unknown option: %s\n", arg);
+      return 2;
+    } else if (input_path == NULL) {
+      input_path = arg;
+    } else {
+      fprintf(stderr, "only one input file is supported\n");
+      return 2;
+    }
+  }
+
+  /* --initial-phases: the plain-CDCL requirement is already enforced
+   * (every non-plain flag exits 2 during parsing above); read the model
+   * now, before --print-config (main.cpp:2114-2121 precedes :2303). */
+  int8_t* initial_phases = NULL;
+  size_t initial_phases_len = 0;
+  if (initial_phases_path != NULL) {
+    char* phases_error = NULL;
+    if (!cf_read_initial_phases(initial_phases_path, &initial_phases, &initial_phases_len,
+                                &phases_error)) {
+      fprintf(stderr, "--initial-phases: %s: %s\n", initial_phases_path,
+              phases_error != NULL ? phases_error : "cannot read file (E1)");
+      free(phases_error);
+      return 2;
+    }
+    free(phases_error);
+  }
+
+  if (print_config) {
+    cf_print_config(input_path, &opt, initial_phases_path, time_limit, print_stats,
+                    print_stats_json, no_model, progress_override, strategy_arg, argv[0]);
+    free(initial_phases);
+    return 0;
+  }
+
+  uint64_t started_ns = cf_now_ns();
+
+  /* configure: first-phase conflicts for VSIDS-focused variant (main.cpp) */
+  if (opt.mode_switching && !opt.mode_focused_vmtf) opt.first_mode_phase_conflicts = 5000;
+
+  CfSolver* solver = cf_new();
+  if (solver == NULL) {
+    fprintf(stderr, "synsat: out of memory\n");
+    free(initial_phases);
+    return 2;
+  }
+  CfStatus configure_status = cf_configure(solver, &opt);
+  if (configure_status != CF_OK || solver->terminal_error) {
+    /* Configure-time OOM (e.g. CF_RED_SCOPE metadata grow inside
+     * cf_set_reduce_policy, or the subsumption rebuild inside
+     * cf_set_clause_subsumption): cf_configure returns CF_OOM for both,
+     * and the sticky terminal_error check covers any future setter.
+     * Baseline throws inside configure() (main.cpp:3121) and its
+     * top-level catch exits 2. Without this check, parsing would fail
+     * later via cf_on_header/cf_on_clause and misreport 'invalid or
+     * incomplete DIMACS CNF input'. Exit before the watchdog/input are
+     * opened; the OOM bytes match the cf_new-failure and post-solve
+     * sites below. Single unified branch: exactly one message. */
+    fprintf(stderr, "synsat: out of memory\n");
+    cf_free(solver);
+    free(initial_phases);
+    return 2;
+  }
+  if (initial_phases_len > 0) {
+    /* main.cpp:3117 configure() applies the pending phases. */
+    if (cf_set_initial_phases(solver, initial_phases, initial_phases_len) != CF_OK) {
+      fprintf(stderr, "synsat: out of memory\n");
+      cf_free(solver);
+      free(initial_phases);
+      return 2;
+    }
+  }
+
+  /* Open input by magic bytes (decompress.cpp open_cnf_file parity):
+   * plain passthrough, gzip inflated to an exclusive-create temp file,
+   * .xz rejected with the baseline remedy. Errors are the baseline's
+   * one-line diagnostics, printed verbatim, exit 2. */
+  FILE* input = stdin;
+  CfCnfInput cnf_input;
+  memset(&cnf_input, 0, sizeof(cnf_input));
+  if (input_path == NULL) {
+    setvbuf(stdin, NULL, _IOFBF, 256 * 1024);
+  } else {
+    char input_error[4096];
+    if (!cf_open_cnf_input(input_path, &cnf_input, input_error, sizeof(input_error))) {
+      fprintf(stderr, "%s\n", input_error);
+      cf_free(solver);
+      free(initial_phases);
+      return 2;
+    }
+    input = cnf_input.file;
+    /* No second setvbuf here: cf_open_cnf_input already set the buffer
+     * before its magic peek; setvbuf after I/O is undefined (and broke
+     * plain-file parsing under MSVC). cf_dimacs buffers 1 MiB itself. */
+  }
+
+  /* watchdog */
+  CfWatchdog watchdog;
+  watchdog.solver = solver;
+#if defined(_WIN32)
+  watchdog.stop = 0; /* initialized before thread creation */
+#else
+  atomic_init(&watchdog.stop, false);
+#endif
+  /* Saturating clamp before the unsigned cast: time_limit is finite
+   * (parse rejects non-finite) but unbounded above, and casting an
+   * out-of-range double to unsigned long long is UB. INT_MAX ms
+   * (~24.8 days) is indistinguishable from unbounded for any run. */
+  watchdog.sleep_ms = 0;
+  if (time_limit > 0) {
+    double ms = time_limit * 1000.0;
+    watchdog.sleep_ms =
+        ms >= (double)INT_MAX ? (unsigned long long)INT_MAX : (unsigned long long)ms;
+    /* Sub-ms limits (e.g. 0.0005 -> 0 ms): truncating to 0 would make the
+     * watchdog interrupt before parsing starts. Baseline waits a true
+     * duration<double>(time_limit) (main.cpp:3274); clamp to the closest
+     * representable 1 ms (overshoot <= 1 ms vs the requested limit). */
+    if (watchdog.sleep_ms == 0) watchdog.sleep_ms = 1;
+  }
+#if defined(_WIN32)
+  HANDLE watchdog_thread = NULL;
+  if (time_limit > 0) {
+    uintptr_t thread_id = _beginthreadex(NULL, 0, cf_watchdog_main, &watchdog, 0, NULL);
+    watchdog_thread = thread_id != 0 ? (HANDLE)thread_id : NULL;
+    if (watchdog_thread == NULL) {
+      /* Baseline std::thread construction throws system_error
+       * (uncaught -> terminate) on failure (main.cpp:3272); the old
+       * cfull code silently left --time-limit unenforced. Graceful
+       * rc2 is the documented cfull-side divergence (below). */
+      fprintf(stderr, "synsat: cannot start --time-limit watchdog\n");
+      if (input_path != NULL) cf_close_cnf_input(&cnf_input);
+      cf_free(solver);
+      free(initial_phases);
+      return 2;
+    }
+  }
+#else
+  pthread_t watchdog_thread;
+  bool watchdog_started = false;
+  if (time_limit > 0) {
+    if (pthread_create(&watchdog_thread, NULL, cf_watchdog_main, &watchdog) != 0) {
+      /* Same disposition as the _WIN32 thread-start failure above:
+       * message, input/solver cleanup, exit 2 (never silently run
+       * with --time-limit unenforced). */
+      fprintf(stderr, "synsat: cannot start --time-limit watchdog\n");
+      if (input_path != NULL) cf_close_cnf_input(&cnf_input);
+      cf_free(solver);
+      free(initial_phases);
+      return 2;
+    }
+    watchdog_started = true;
+  }
+#endif
+
+  CfParseCtx parse_ctx;
+  memset(&parse_ctx, 0, sizeof(parse_ctx));
+  parse_ctx.solver = solver;
+  parse_ctx.builder.seeded = false;
+  cf_sha256_reset(&parse_ctx.builder.sha);
+  CfDimacsCallbacks callbacks;
+  callbacks.ctx = &parse_ctx;
+  callbacks.on_header = cf_on_header;
+  callbacks.on_clause = cf_on_clause;
+  int32_t declared_variables = 0;
+  bool parsed = cf_read_dimacs(input, &declared_variables, &callbacks);
+  if (input_path != NULL) cf_close_cnf_input(&cnf_input);
+  if (!parsed) {
+    fprintf(stderr, "invalid or incomplete DIMACS CNF input\n");
+#if defined(_WIN32)
+    if (watchdog_thread) {
+      InterlockedExchange(&watchdog.stop, 1); /* inside _WIN32 guard */
+      WaitForSingleObject(watchdog_thread, INFINITE);
+      CloseHandle(watchdog_thread);
+    }
+#else
+    if (watchdog_started) {
+      atomic_store_explicit(&watchdog.stop, true, memory_order_release);
+      (void)pthread_join(watchdog_thread, NULL);
+      watchdog_started = false;
+    }
+#endif
+    cf_free(solver);
+    free(initial_phases);
+    return 2;
+  }
+
+  /* --initial-phases E7 + summary (main.cpp:4462-4476) */
+  if (initial_phases_len > 0 && initial_phases_len > (size_t)declared_variables) {
+    fprintf(stderr,
+            "--initial-phases: model covers %zu variables but CNF declares %d (E7)\n",
+            initial_phases_len, declared_variables);
+#if defined(_WIN32)
+    if (watchdog_thread) {
+      InterlockedExchange(&watchdog.stop, 1); /* inside _WIN32 guard */
+      WaitForSingleObject(watchdog_thread, INFINITE);
+      CloseHandle(watchdog_thread);
+      watchdog_thread = NULL;
+    }
+#else
+    if (watchdog_started) {
+      atomic_store_explicit(&watchdog.stop, true, memory_order_release);
+      (void)pthread_join(watchdog_thread, NULL);
+      watchdog_started = false;
+    }
+#endif
+    cf_free(solver);
+    free(initial_phases);
+    return 2;
+  }
+  if (initial_phases_len > 0) {
+    size_t pos = 0, neg = 0, pi;
+    for (pi = 0; pi < initial_phases_len; pi++) {
+      if (initial_phases[pi] > 0) pos++;
+      else if (initial_phases[pi] < 0) neg++;
+    }
+    fprintf(stderr, "c initial-phases=%s vars=%zu pos=%zu neg=%zu declared=%d\n",
+            initial_phases_path, initial_phases_len, pos, neg, declared_variables);
+  }
+
+  uint64_t search_started_ns = cf_now_ns();
+  int result = cf_solve(solver);
+  solver->stats.search_ns += cf_now_ns() - search_started_ns;
+#if defined(_WIN32)
+  if (watchdog_thread) {
+    InterlockedExchange(&watchdog.stop, 1); /* inside _WIN32 guard */
+    WaitForSingleObject(watchdog_thread, INFINITE);
+    CloseHandle(watchdog_thread);
+    watchdog_thread = NULL;
+  }
+#else
+  if (watchdog_started) {
+    atomic_store_explicit(&watchdog.stop, true, memory_order_release);
+    (void)pthread_join(watchdog_thread, NULL);
+    watchdog_started = false;
+  }
+#endif
+  if (result == CF_PROP_OOM || solver->terminal_error) {
+    /* terminal error: error exit, NO definitive verdict line */
+    fprintf(stderr, "synsat: out of memory\n");
+    cf_free(solver);
+    free(initial_phases);
+    return 2;
+  }
+  if (result == CF_PROP_CONFIG) {
+    fprintf(stderr, "synsat: solver configuration error\n");
+    cf_free(solver);
+    free(initial_phases);
+    return 2;
+  }
+  double elapsed_s = (double)(cf_now_ns() - started_ns) / 1e9;
+
+  /* verdict formula ids */
+  char formula_id_original[65] = "";
+  char formula_id_solved[65] = "";
+  if (parse_ctx.builder.seeded) {
+    cf_formula_id_finish_hex(&parse_ctx.builder, formula_id_solved);
+    memcpy(formula_id_original, formula_id_solved, sizeof(formula_id_original));
+  }
+  bool transform_applied = strcmp(formula_id_original, formula_id_solved) != 0 &&
+                           formula_id_original[0] != '\0' && formula_id_solved[0] != '\0';
+
+  bool model_truncated = result == CF_RESULT_SAT && declared_variables > CF_KMAX_DENSE_VAR;
+  bool model_emitted = result == CF_RESULT_SAT && !no_model;
+  const char* trust_tier;
+  if (result == CF_RESULT_UNKNOWN) trust_tier = "unknown";
+  else if (result == CF_RESULT_SAT)
+    trust_tier = (no_model || model_truncated || !model_emitted) ? "unverified" : "proof-backed";
+  else trust_tier = "unverified"; /* plain UNSAT, no proof recording */
+
+  /* ---- stdout verdict ---- */
+  if (strcmp(trust_tier, "unverified") == 0) {
+    if (result == CF_RESULT_SAT && no_model) {
+      printf("c UNVERIFIED: SAT model suppressed (--no-model); no witness emitted to check\n");
+    } else if (result == CF_RESULT_SAT && model_truncated) {
+      printf("c UNVERIFIED: SAT model truncated at var cap; no complete witness emitted to check\n");
+    } else if (result == CF_RESULT_UNSAT) {
+      printf("c UNVERIFIED: UNSAT without proof recording (no --proof/--lrup certificate "
+             "emitted and --certified/--require-proof not given)\n");
+    }
+  }
+  if (result == CF_RESULT_SAT && no_model) {
+    printf("s SATISFIABLE\n");
+  } else if (result == CF_RESULT_SAT) {
+    int print_variables = declared_variables < CF_KMAX_DENSE_VAR ? declared_variables
+                                                                 : CF_KMAX_DENSE_VAR;
+    if (declared_variables > CF_KMAX_DENSE_VAR)
+      printf("c model truncated at var cap (declared %" PRId32 ")\n", declared_variables);
+    /* assignment: default -1, model overrides */
+    /* model_ is solver->model (len = variable_count at SAT) */
+    printf("s SATISFIABLE\nv");
+    int column = 0;
+    size_t model_len = solver->model.len;
+    for (int variable = 1; variable <= print_variables; variable++) {
+      int positive = 0;
+      if ((size_t)(variable - 1) < model_len) {
+        int32_t lit = solver->model.data[variable - 1];
+        positive = lit > 0;
+      }
+      printf(" %d", positive ? variable : -variable);
+      if (++column == 20) { printf("\nv"); column = 0; }
+    }
+    printf(" 0\n");
+  } else if (result == CF_RESULT_UNSAT) {
+    printf("s UNSATISFIABLE\n");
+  } else {
+    printf("s UNKNOWN\n");
+  }
+  fflush(stdout);
+
+  /* ---- stderr stats ---- */
+  if (print_stats || print_stats_json) {
+    const CfStats* s = &solver->stats;
+    fprintf(stderr,
+            "c conflicts %" PRIu64 " decisions %" PRIu64 " propagations %" PRIu64
+            " restarts %" PRIu64 " reused_levels %" PRIu64 " learned %" PRIu64
+            " deleted %" PRIu64 " reason_uses %" PRIu64 " blocker_hits %" PRIu64
+            " watcher_visits %" PRIu64 " clause_fetches %" PRIu64
+            " stale_watchers %" PRIu64 " watch_moves %" PRIu64
+            " binary_visits %" PRIu64 " binary_propagations %" PRIu64
+            " binary_conflicts %" PRIu64 " minimized_literals %" PRIu64
+            " shrunk_literals %" PRIu64 " gc_runs %" PRIu64
+            " clauses_relocated %" PRIu64 " watcher_clause_remaps %" PRIu64
+            " binary_clause_remaps %" PRIu64 " long_clause_literal_scans %" PRIu64
+            " lbd_updates %" PRIu64 " subsumed_clauses %" PRIu64
+            " binary_clauses_simplified %" PRIu64 "\n",
+            s->conflicts, s->decisions, s->propagations, s->restarts, s->reused_levels,
+            s->learned, s->deleted, s->reason_uses, s->watcher_blocker_hits,
+            s->watcher_visits, s->watcher_clause_fetches, s->watcher_stale_entries,
+            s->watcher_relocations, s->binary_visits, s->binary_propagations,
+            s->binary_conflicts, s->learned_literals_removed, s->learned_literals_shrunk,
+            s->garbage_collections, s->clauses_relocated, s->watcher_clause_remaps,
+            s->binary_clause_remaps, s->long_clause_literal_scans,
+            s->learned_lbd_updates, s->subsumed_clauses, s->binary_clauses_simplified);
+    fprintf(stderr, "c modes switches %" PRIu64 " stable_conflicts %" PRIu64
+                    " rephases %" PRIu64 " restarts %" PRIu64 "\n",
+            s->mode_switches, s->stable_conflicts, s->rephases, s->restarts);
+    if (s->cold_restarts) fprintf(stderr, "c cold_restarts %" PRIu64 "\n", s->cold_restarts);
+    if (s->focused_vmtf_conflicts)
+      fprintf(stderr, "c focused_vmtf_conflicts %" PRIu64 "\n", s->focused_vmtf_conflicts);
+    if (s->stall_triggers) fprintf(stderr, "c stall_triggers %" PRIu64 "\n", s->stall_triggers);
+    if (s->walk_flips || s->walk_improved)
+      fprintf(stderr, "c walk flips %" PRIu64 " improved %" PRIu64 "\n",
+              s->walk_flips, s->walk_improved);
+    if (s->focused_mode_ns || s->stable_mode_ns)
+      fprintf(stderr,
+              "c mode_time focused_ns %" PRIu64 " stable_ns %" PRIu64
+              " focused_conflicts %" PRIu64 " stable_conflicts_mode %" PRIu64
+              " focused_props %" PRIu64 " stable_props %" PRIu64 "\n",
+              s->focused_mode_ns, s->stable_mode_ns, s->focused_mode_conflicts,
+              s->stable_mode_conflicts, s->focused_mode_propagations,
+              s->stable_mode_propagations);
+    if (s->sc_decisions || s->mc_decisions || s->clean_decisions || s->sc_learned || s->mc_learned)
+      fprintf(stderr,
+              "c scmc decisions sc %" PRIu64 " mc %" PRIu64 " clean %" PRIu64
+              " sc_learned %" PRIu64 " mc_learned %" PRIu64
+              " sc_lbd_sum %" PRIu64 " mc_lbd_sum %" PRIu64 "\n",
+              s->sc_decisions, s->mc_decisions, s->clean_decisions, s->sc_learned,
+              s->mc_learned, s->sc_learned_lbd_sum, s->mc_learned_lbd_sum);
+    fprintf(stderr, "c stats_version 1\n");
+    fprintf(stderr, "c trust_tier %s\n", trust_tier);
+    fprintf(stderr, "c proof_recorded 0 proof_emitted 0 model_emitted %d model_truncated %d\n",
+            model_emitted ? 1 : 0, model_truncated ? 1 : 0);
+    fprintf(stderr, "c elapsed %g\n", elapsed_s);
+    if (print_stats_json) {
+      double now_elapsed = (double)(cf_now_ns() - started_ns) / 1e9;
+      fprintf(stderr, "{\"version\":1,\"stats_schema\":1,\"elapsed_s\":%.15g", now_elapsed);
+#define JNUM(key, val) fprintf(stderr, ",\"%s\":%" PRIu64, key, (uint64_t)(val))
+#define JNUMD(key, val) fprintf(stderr, ",\"%s\":%.15g", key, (double)(val))
+      JNUM("conflicts", s->conflicts);
+      JNUM("decisions", s->decisions);
+      JNUM("propagations", s->propagations);
+      JNUM("restarts", s->restarts);
+      JNUM("reused_levels", s->reused_levels);
+      JNUM("learned", s->learned);
+      JNUM("learnt", s->learned);
+      JNUM("deleted", s->deleted);
+      JNUM("reason_uses", s->reason_uses);
+      JNUM("blocker_hits", s->watcher_blocker_hits);
+      JNUM("watcher_blocker_hits", s->watcher_blocker_hits);
+      JNUM("watcher_visits", s->watcher_visits);
+      JNUM("clause_fetches", s->watcher_clause_fetches);
+      JNUM("watcher_clause_fetches", s->watcher_clause_fetches);
+      JNUM("stale_watchers", s->watcher_stale_entries);
+      JNUM("watcher_stale_entries", s->watcher_stale_entries);
+      JNUM("watch_moves", s->watcher_relocations);
+      JNUM("watcher_relocations", s->watcher_relocations);
+      JNUM("binary_visits", s->binary_visits);
+      JNUM("binary_propagations", s->binary_propagations);
+      JNUM("binary_conflicts", s->binary_conflicts);
+      JNUM("learned_literals_before_minimization", s->learned_literals_before_minimization);
+      JNUM("minimized_literals", s->learned_literals_removed);
+      JNUM("learned_literals_removed", s->learned_literals_removed);
+      JNUM("dwarf_scans", s->dwarf_scans);
+      JNUM("shrunk_literals", s->learned_literals_shrunk);
+      JNUM("learned_literals_shrunk", s->learned_literals_shrunk);
+      JNUM("gc_runs", s->garbage_collections);
+      JNUM("garbage_collections", s->garbage_collections);
+      JNUM("clauses_relocated", s->clauses_relocated);
+      JNUM("watcher_clause_remaps", s->watcher_clause_remaps);
+      JNUM("binary_clause_remaps", s->binary_clause_remaps);
+      JNUM("native_cardinality_propagations", s->native_cardinality_propagations);
+      JNUM("native_cardinality_conflicts", s->native_cardinality_conflicts);
+      JNUM("long_clause_literal_scans", s->long_clause_literal_scans);
+      JNUM("lbd_updates", s->learned_lbd_updates);
+      JNUM("learned_lbd_updates", s->learned_lbd_updates);
+      JNUM("subsumed_clauses", s->subsumed_clauses);
+      JNUM("exported_clauses", s->exported_clauses);
+      JNUM("imported_clauses", s->imported_clauses);
+      JNUM("binary_clauses_simplified", s->binary_clauses_simplified);
+      JNUM("inprocess_rounds", s->inprocess_rounds);
+      JNUM("inprocess_propagations", s->inprocess_propagations);
+      JNUM("root_simplified_clauses", s->root_simplified_clauses);
+      JNUM("probes", s->probes);
+      JNUM("failed_literals", s->failed_literals);
+      JNUM("vivify_checks", s->vivify_checks);
+      JNUM("vivified_clauses", s->vivified_clauses);
+      JNUM("vivified_literals", s->vivified_literals);
+      JNUM("inprocess_subsumed", s->inprocess_subsumed);
+      JNUM("strengthened_clauses", s->strengthened_clauses);
+      JNUM("eliminated_variables", s->eliminated_variables);
+      JNUM("resolvents", s->resolvents);
+      JNUM("gates", s->gates);
+      JNUM("substituted_variables", s->substituted_variables);
+      JNUM("subsume_steps", s->subsume_steps);
+      JNUM("eliminate_steps", s->eliminate_steps);
+      JNUM("gate_detection_steps", s->gate_detection_steps);
+      JNUM("root_simplify_calls", s->root_simplify_calls);
+      JNUM("root_simplify_scans", s->root_simplify_scans);
+      JNUM("root_simplify_literals", s->root_simplify_literals);
+      JNUM("search_ns", s->search_ns);
+      JNUM("proof_record_ns", s->proof_record_ns);
+      JNUM("mode_switches", s->mode_switches);
+      JNUM("stable_conflicts", s->stable_conflicts);
+      JNUM("rephases", s->rephases);
+      JNUM("cold_restarts", s->cold_restarts);
+      JNUM("stall_triggers", s->stall_triggers);
+      JNUM("focused_vmtf_conflicts", s->focused_vmtf_conflicts);
+      JNUM("focused_mode_ns", s->focused_mode_ns);
+      JNUM("stable_mode_ns", s->stable_mode_ns);
+      JNUM("focused_mode_conflicts", s->focused_mode_conflicts);
+      JNUM("stable_mode_conflicts", s->stable_mode_conflicts);
+      JNUM("focused_mode_propagations", s->focused_mode_propagations);
+      JNUM("stable_mode_propagations", s->stable_mode_propagations);
+      JNUM("sc_decisions", s->sc_decisions);
+      JNUM("mc_decisions", s->mc_decisions);
+      JNUM("clean_decisions", s->clean_decisions);
+      JNUM("sc_learned", s->sc_learned);
+      JNUM("mc_learned", s->mc_learned);
+      JNUM("sc_learned_lbd_sum", s->sc_learned_lbd_sum);
+      JNUM("mc_learned_lbd_sum", s->mc_learned_lbd_sum);
+      if (s->phase_timing_enabled > 0) {
+        JNUM("propagate_ns", s->propagate_ns);
+        JNUM("minimize_ns", s->minimize_ns);
+        JNUM("reduce_database_ns", s->reduce_database_ns);
+        JNUM("garbage_collect_ns", s->garbage_collect_ns);
+        JNUM("phase_timing_enabled", s->phase_timing_enabled);
+      }
+      fprintf(stderr, ",\"trust_tier\":\"%s\"", trust_tier);
+      fprintf(stderr, ",\"formula_id_original\":\"%s\"", formula_id_original);
+      fprintf(stderr, ",\"formula_id_solved\":\"%s\"", formula_id_solved);
+      fprintf(stderr, ",\"transform_applied\":%s", transform_applied ? "true" : "false");
+      fprintf(stderr, ",\"certified\":false,\"require_proof\":false");
+      fprintf(stderr, ",\"proof_recorded\":false,\"proof_emitted\":false");
+      fprintf(stderr, ",\"model_emitted\":%s,\"model_truncated\":%s",
+              model_emitted ? "true" : "false", model_truncated ? "true" : "false");
+      if (input_path != NULL) {
+        JNUM("enc_vars", (uint64_t)declared_variables);
+        JNUM("enc_clauses", parse_ctx.enc_clauses);
+        JNUM("enc_lits", parse_ctx.enc_lits);
+        JNUM("enc_len1", parse_ctx.enc_len1);
+        JNUM("enc_len2", parse_ctx.enc_len2);
+        JNUM("enc_len3", parse_ctx.enc_len3);
+        JNUM("enc_len4_7", parse_ctx.enc_len4_7);
+        JNUM("enc_len8plus", parse_ctx.enc_len8plus);
+        JNUM("enc_maxlen", parse_ctx.enc_maxlen);
+        JNUMD("enc_frac_binary",
+              parse_ctx.enc_clauses > 0
+                  ? (double)parse_ctx.enc_len2 / (double)parse_ctx.enc_clauses
+                  : 0.0);
+      }
+      fprintf(stderr, "}\n");
+#undef JNUM
+#undef JNUMD
+    }
+  }
+
+  cf_free(solver);
+  free(initial_phases);
+  return result == CF_RESULT_SAT ? 10 : result == CF_RESULT_UNSAT ? 20 : 0;
+}
+
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif

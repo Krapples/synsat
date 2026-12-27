@@ -1,0 +1,3252 @@
+/* cf_solver.c - transliteration of the plain-CDCL subset of
+ * cdcl/synsat.cpp (see cf_solver.h). Operation order / FP arithmetic
+ * preserved; no /fp:fast (plan 2.4). */
+#if !defined(_WIN32)
+#define _POSIX_C_SOURCE 200809L /* clock_gettime/timespec/CLOCK_MONOTONIC under -std=c17 */
+#endif
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunsafe-buffer-usage"
+#pragma clang diagnostic ignored "-Wdeclaration-after-statement"
+/* Exact double equality is the transliterated heap-order semantics
+ * (C++ heap_entry_higher compares scores with !=). */
+#pragma clang diagnostic ignored "-Wfloat-equal"
+#endif
+#include "cf_solver.h"
+
+#include <limits.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#if defined(_WIN32)
+#include <Windows.h>
+#include <intrin.h>
+#else
+#include <time.h>
+#endif
+
+/* Allocator indirection defaults (see cf_vec.h); OOM test repoints.
+ * Wrapper functions (not dllimport addresses) keep MSVC /W4 clean. */
+static void* cf_def_malloc(size_t n) { return malloc(n); }
+static void* cf_def_calloc(size_t a, size_t b) { return calloc(a, b); }
+static void* cf_def_realloc(void* p, size_t n) { return realloc(p, n); }
+void* (*cfp_malloc)(size_t) = cf_def_malloc;
+void* (*cfp_calloc)(size_t, size_t) = cf_def_calloc;
+void* (*cfp_realloc)(void*, size_t) = cf_def_realloc;
+
+enum { CF_KMAX_VARIABLE = 1073741824 };
+enum { CF_KMAX_DENSE = 1 << 24 };
+enum { CF_CLAUSE_HEADER = 4, CF_HEADER_USES = 3 };
+static const uint8_t CF_KMAX_USED = 31;
+
+uint64_t cf_now_ns(void) {
+#if defined(_WIN32)
+  static long long freq = 0;
+  if (freq == 0) {
+    LARGE_INTEGER f;
+    QueryPerformanceFrequency(&f);
+    freq = f.QuadPart;
+  }
+  LARGE_INTEGER now;
+  QueryPerformanceCounter(&now);
+  uint64_t ticks = (uint64_t)now.QuadPart;
+  uint64_t sec = ticks / (uint64_t)freq;
+  uint64_t rem = ticks % (uint64_t)freq;
+  return sec * 1000000000ULL + (uint64_t)((long double)rem * 1000000000.0L / (long double)freq);
+#else
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+#endif
+}
+
+typedef struct { uint64_t start; uint64_t* total; bool active; } CfTimer;
+static CfTimer cf_timer_begin(uint64_t* total_slot, bool enabled) {
+  CfTimer t;
+  t.total = total_slot;
+  t.active = enabled && total_slot != NULL;
+  t.start = t.active ? cf_now_ns() : 0;
+  return t;
+}
+static void cf_timer_end(CfTimer* t) {
+  if (!t->active) return;
+  uint64_t now = cf_now_ns();
+  if (now > t->start) *t->total += now - t->start;
+}
+
+void cf_solver_interrupt(CfSolver* s) {
+#if defined(_WIN32)
+  _InterlockedExchange(&s->interrupted, 1);
+#else
+  atomic_store_explicit(&s->interrupted, 1, memory_order_relaxed);
+#endif
+}
+bool cf_solver_is_interrupted(const CfSolver* s) {
+#if defined(_WIN32)
+  return s->interrupted != 0;
+#else
+  return atomic_load_explicit(&s->interrupted, memory_order_relaxed) != 0;
+#endif
+}
+
+static int64_t cf_abs64(int32_t lit) { int64_t v = lit; return v < 0 ? -v : v; }
+static int32_t cf_abs_lit(int32_t lit) { return (int32_t)cf_abs64(lit); }
+
+int32_t cf_literal_index_of(int32_t literal) {
+  int32_t variable = cf_abs_lit(literal) - 1;
+  return 2 * variable + (literal < 0 ? 1 : 0);
+}
+static int cf_decision_level(const CfSolver* s) { return (int)s->trail_limits_len; }
+static int32_t cf_variable_value(const CfSolver* s, int32_t variable /*0-based*/) {
+  return (int32_t)s->values[variable + 1];
+}
+static int cf_lit_value(const CfSolver* s, int32_t lit) {
+  if (lit == 0 || lit == INT32_MIN) return 0;
+  if (cf_abs64(lit) > s->variable_count) return 0;
+  return (int32_t)s->values[lit];
+}
+int32_t cf_literal_value_pub(const CfSolver* s, int32_t literal) { return cf_lit_value(s, literal); }
+int cf_decision_level_pub(const CfSolver* s) { return cf_decision_level(s); }
+
+/* ---------- heap ---------- */
+static double cf_branching_score(const CfSolver* s, int32_t variable) {
+  return s->variable_activity.data[variable];
+}
+static bool cf_heap_tie_higher(const CfSolver* s, int32_t left, int32_t right) {
+  if (s->initial_order == CF_ORDER_REVERSE) return left > right;
+  return left < right;
+}
+static bool cf_heap_entry_higher(const CfSolver* s, const CfHeapEntry* l, const CfHeapEntry* r) {
+  if (l->score != r->score) return l->score > r->score;
+  if (s->initial_order == CF_ORDER_CREATION) return l->variable < r->variable;
+  return cf_heap_tie_higher(s, l->variable, r->variable);
+}
+static bool cf_heap_higher_priority(const CfSolver* s, int32_t left, int32_t right) {
+  double ls = cf_branching_score(s, left), rs = cf_branching_score(s, right);
+  if (ls != rs) return ls > rs;
+  return cf_heap_tie_higher(s, left, right);
+}
+static void cf_refresh_heap_scores(CfSolver* s) {
+  for (size_t i = 0; i < s->heap_len; i++)
+    s->heap_storage[i].score = cf_branching_score(s, s->heap_storage[i].variable);
+}
+static void cf_sift_heap_up(CfSolver* s, size_t position) {
+  CfHeapEntry* heap = s->heap_storage;
+  int32_t* where = s->heap_position.data;
+  CfHeapEntry entry = heap[position];
+  size_t start = position;
+  while (position > 0) {
+    size_t parent = (position - 1) / 2;
+    if (!cf_heap_entry_higher(s, &entry, &heap[parent])) break;
+    heap[position] = heap[parent];
+    where[heap[position].variable] = (int32_t)position;
+    position = parent;
+  }
+  if (position != start) {
+    heap[position] = entry;
+    where[entry.variable] = (int32_t)position;
+  }
+}
+static void cf_sift_heap_down(CfSolver* s, size_t position) {
+  size_t size = s->heap_len;
+  if (position >= size / 2) return;
+  CfHeapEntry* heap = s->heap_storage;
+  int32_t* where = s->heap_position.data;
+  CfHeapEntry entry = heap[position];
+  size_t start = position;
+  while (position < size / 2) {
+    size_t left = 2 * position + 1;
+    size_t right = left + 1;
+    size_t best = left;
+    if (right < size && cf_heap_entry_higher(s, &heap[right], &heap[left])) best = right;
+    if (!cf_heap_entry_higher(s, &heap[best], &entry)) break;
+    heap[position] = heap[best];
+    where[heap[position].variable] = (int32_t)position;
+    position = best;
+  }
+  if (position != start) {
+    heap[position] = entry;
+    where[entry.variable] = (int32_t)position;
+  }
+}
+/* synsat.cpp:526-530 rebuild_heap: refresh scores then heapify by
+ * sifting down from the last parent to the root. Caller: seeded cold
+ * restart (synsat.cpp:1209). */
+static void cf_rebuild_heap(CfSolver* s) {
+  cf_refresh_heap_scores(s);
+  for (size_t position = s->heap_len / 2; position > 0; --position)
+    cf_sift_heap_down(s, position - 1);
+}
+
+/* synsat.cpp:1184-1211 cold_restart_forget_order: decay activities
+ * halfway toward their mean, jitter by seeded U(0.5,1.5) via the top-53
+ * bits mapping, rebuild heap, count. VMTF queue untouched (same skip). */
+static void cf_cold_restart_forget_order(CfSolver* s) {
+  double sum = 0.0;
+  double mean;
+  size_t i;
+  if (s->seed == 0 || s->cold_restart_interval == 0 || s->variable_activity.len == 0)
+    return;
+  for (i = 0; i < s->variable_activity.len; i++) sum += s->variable_activity.data[i];
+  mean = sum / (double)s->variable_activity.len;
+  for (i = 0; i < s->variable_activity.len; i++) {
+    double decayed = 0.5 * s->variable_activity.data[i] + 0.5 * mean;
+    double unit =
+        (double)(cf_mt64_next(&s->rng) >> 11) * (1.0 / 9007199254740992.0);
+    s->variable_activity.data[i] = decayed * (0.5 + unit);
+  }
+  cf_rebuild_heap(s);
+  s->stats.cold_restarts++;
+}
+static bool cf_heap_push(CfSolver* s, CfHeapEntry e) {
+  void* next = cf_grow_bytes(s->heap_storage, &s->heap_cap, s->heap_len + 1, sizeof(CfHeapEntry));
+  if (next == NULL) return false;
+  s->heap_storage = (CfHeapEntry*)next;
+  s->heap_storage[s->heap_len++] = e;
+  return true;
+}
+static bool cf_add_heap_entry(CfSolver* s, int32_t variable) {
+  if (variable < 0 || variable >= s->variable_count) return true;
+  if (cf_variable_value(s, variable) != 0) return true;
+  if (s->variable_active.data[variable] == CF_VAR_INACTIVE) return true;
+  if (s->heap_position.data[variable] >= 0) return true;
+  s->heap_position.data[variable] = (int32_t)s->heap_len;
+  CfHeapEntry e;
+  e.score = cf_branching_score(s, variable);
+  e.variable = variable;
+  if (!cf_heap_push(s, e)) { s->heap_position.data[variable] = -1; return false; }
+  cf_sift_heap_up(s, s->heap_len - 1);
+  return true;
+}
+static void cf_remove_heap_entry(CfSolver* s, int32_t variable) {
+  if (variable < 0 || (size_t)variable >= s->heap_position.len) return;
+  int32_t stored = s->heap_position.data[variable];
+  if (stored < 0) return;
+  size_t position = (size_t)stored;
+  size_t last = s->heap_len - 1;
+  s->heap_position.data[variable] = -1;
+  if (position == last) { s->heap_len--; return; }
+  s->heap_storage[position] = s->heap_storage[last];
+  s->heap_position.data[s->heap_storage[position].variable] = (int32_t)position;
+  s->heap_len--;
+  if (position > 0 && cf_heap_entry_higher(s, &s->heap_storage[position],
+                                           &s->heap_storage[(position - 1) / 2]))
+    cf_sift_heap_up(s, position);
+  else
+    cf_sift_heap_down(s, position);
+}
+
+/* ---------- VMTF ---------- */
+static void cf_vmtf_enqueue(CfSolver* s, int32_t variable) {
+  size_t v = (size_t)variable;
+  s->vmtf_prev.data[v] = s->vmtf_last;
+  s->vmtf_next.data[v] = -1;
+  if (s->vmtf_last >= 0) s->vmtf_next.data[s->vmtf_last] = variable;
+  else s->vmtf_first = variable;
+  s->vmtf_last = variable;
+  s->vmtf_stamp.data[v] = ++s->vmtf_counter;
+}
+static void cf_vmtf_dequeue(CfSolver* s, int32_t variable) {
+  size_t v = (size_t)variable;
+  int32_t prev = s->vmtf_prev.data[v], next = s->vmtf_next.data[v];
+  if (prev >= 0) s->vmtf_next.data[prev] = next;
+  else s->vmtf_first = next;
+  if (next >= 0) s->vmtf_prev.data[next] = prev;
+  else s->vmtf_last = prev;
+  if (s->vmtf_search == variable) s->vmtf_search = prev >= 0 ? prev : next;
+}
+static void cf_vmtf_note_unassigned(CfSolver* s, int32_t variable) {
+  if (s->vmtf_search < 0 ||
+      s->vmtf_stamp.data[variable] > s->vmtf_stamp.data[s->vmtf_search])
+    s->vmtf_search = variable;
+}
+static CfSolver* g_sort_ctx = NULL;
+static int cf_cmp_stamp(const void* a, const void* b) {
+  int32_t x = *(const int32_t*)a, y = *(const int32_t*)b;
+  uint64_t sx = g_sort_ctx->vmtf_stamp.data[x], sy = g_sort_ctx->vmtf_stamp.data[y];
+  return sx < sy ? -1 : sx > sy ? 1 : 0;
+}
+static void cf_vmtf_bump(CfSolver* s, CfIntVec* variables) {
+  CfSolver* saved = g_sort_ctx;
+  g_sort_ctx = s;
+  if (variables->len > 1) qsort(variables->data, variables->len, sizeof(int32_t), cf_cmp_stamp);
+  g_sort_ctx = saved;
+  for (size_t i = 0; i < variables->len; i++) {
+    int32_t variable = variables->data[i];
+    if (variable != s->vmtf_last) {
+      cf_vmtf_dequeue(s, variable);
+      cf_vmtf_enqueue(s, variable);
+    }
+    if (cf_variable_value(s, variable) == 0) s->vmtf_search = variable;
+  }
+}
+static int32_t cf_vmtf_next_unassigned(CfSolver* s) {
+  int32_t variable = s->vmtf_search;
+  while (variable >= 0 && (cf_variable_value(s, variable) != 0 ||
+                           s->variable_active.data[variable] == CF_VAR_INACTIVE))
+    variable = s->vmtf_prev.data[variable];
+  if (variable >= 0) s->vmtf_search = variable;
+  return variable;
+}
+
+/* ---------- values / ensure_variable ---------- */
+static bool cf_grow_values(CfSolver* s, int32_t variable_count) {
+  if (variable_count <= s->value_capacity) return true;
+  int32_t doubled = s->value_capacity > CF_KMAX_VARIABLE / 2 ? CF_KMAX_VARIABLE
+                                                           : 2 * s->value_capacity;
+  int32_t capacity = variable_count > doubled ? variable_count : doubled;
+  int8_t* storage = (int8_t*)cfp_calloc((size_t)(2 * (int64_t)capacity + 1), 1);
+  if (storage == NULL) return false;
+  if (s->value_storage != NULL) {
+    memcpy(storage + (capacity - s->value_capacity), s->value_storage,
+           (size_t)(2 * (int64_t)s->value_capacity + 1));
+  }
+  free(s->value_storage);
+  s->value_storage = storage;
+  s->values = storage + capacity;
+  s->value_capacity = capacity;
+  return true;
+}
+
+/* ---------- clause-occurrence CSR (synsat.cpp:3645-3683) ---------- */
+/* Segment i (literal_index) holds clause ids in attach/id order,
+ * including ids of clauses deleted since the last rebuild (baseline
+ * vector-of-vectors keeps them; subsumed_by_existing skips deleted).
+ * Rebuilds happen only at baseline points (enable, GC), so candidate
+ * list sizes/tie-breaks match exactly. Append growth relocates only
+ * the overflowing segment (never a clause-scan rebuild). */
+static bool cf_subocc_grow_segment(CfSolver* s, size_t idx) {
+  /* Relocate this segment to a fresh block appended at the entries
+   * high-water end (copying only this segment); the abandoned block is
+   * reclaimed at the next rebuild. Repacking every segment on each
+   * growth was quadratic on literal-heavy streaming parses. */
+  size_t oldcap = s->subocc_caps[idx];
+  size_t newcap = oldcap != 0 ? oldcap * 2 : 16;
+  while (newcap <= (size_t)s->subocc_counts[idx]) newcap *= 2;
+  size_t new_total = s->subocc_entries_len + newcap;
+  if (new_total > (size_t)UINT32_MAX) {
+    s->callback_oom = true;
+    s->terminal_error = true;
+    return false;
+  }
+  void* next = cf_grow_bytes(s->subocc_entries, &s->subocc_entries_cap, new_total,
+                             sizeof(int32_t));
+  if (next == NULL) {
+    s->callback_oom = true;
+    s->terminal_error = true;
+    return false;
+  }
+  s->subocc_entries = (int32_t*)next;
+  size_t newoff = s->subocc_entries_len;
+  if (s->subocc_counts[idx] != 0)
+    memcpy(s->subocc_entries + newoff,
+           s->subocc_entries + s->subocc_offsets[idx],
+           (size_t)s->subocc_counts[idx] * sizeof(int32_t));
+  s->subocc_offsets[idx] = (uint32_t)newoff;
+  s->subocc_caps[idx] = (uint32_t)newcap;
+  s->subocc_entries_len = new_total;
+  return true;
+}
+static bool cf_subocc_append(CfSolver* s, int32_t literal, int32_t id) {
+  int32_t idx32 = cf_literal_index_of(literal);
+  if (idx32 < 0 || (size_t)idx32 >= s->subocc_len) {
+    s->callback_oom = true;
+    s->terminal_error = true;
+    return false;
+  }
+  size_t idx = (size_t)idx32;
+  if ((size_t)s->subocc_counts[idx] >= (size_t)s->subocc_caps[idx] &&
+      !cf_subocc_grow_segment(s, idx))
+    return false;
+  s->subocc_entries[(size_t)s->subocc_offsets[idx] + s->subocc_counts[idx]++] = id;
+  return true;
+}
+static bool cf_subocc_resize(CfSolver* s, size_t nlit) {
+  if (nlit <= s->subocc_len) { s->subocc_len = nlit; return true; }
+  void* next = cf_grow_bytes(s->subocc_offsets, &s->subocc_offsets_cap, nlit,
+                             sizeof(uint32_t));
+  if (next == NULL) return false;
+  s->subocc_offsets = (uint32_t*)next;
+  next = cf_grow_bytes(s->subocc_counts, &s->subocc_counts_cap, nlit, sizeof(uint32_t));
+  if (next == NULL) return false;
+  s->subocc_counts = (uint32_t*)next;
+  next = cf_grow_bytes(s->subocc_caps, &s->subocc_caps_cap, nlit, sizeof(uint32_t));
+  if (next == NULL) return false;
+  s->subocc_caps = (uint32_t*)next;
+  for (size_t i = s->subocc_len; i < nlit; i++) {
+    s->subocc_offsets[i] = (uint32_t)s->subocc_entries_len;
+    s->subocc_counts[i] = 0;
+    s->subocc_caps[i] = 0;
+  }
+  s->subocc_len = nlit;
+  return true;
+}
+static bool cf_subocc_rebuild(CfSolver* s) {
+  size_t nlit = 2 * (size_t)s->variable_count;
+  /* cf_grow_bytes with need 0 returns the (possibly NULL) data: success. */
+  void* next = cf_grow_bytes(s->subocc_offsets, &s->subocc_offsets_cap, nlit,
+                             sizeof(uint32_t));
+  if (next == NULL && nlit > 0) { s->callback_oom = true; s->terminal_error = true; return false; }
+  s->subocc_offsets = (uint32_t*)next;
+  next = cf_grow_bytes(s->subocc_counts, &s->subocc_counts_cap, nlit, sizeof(uint32_t));
+  if (next == NULL && nlit > 0) { s->callback_oom = true; s->terminal_error = true; return false; }
+  s->subocc_counts = (uint32_t*)next;
+  next = cf_grow_bytes(s->subocc_caps, &s->subocc_caps_cap, nlit, sizeof(uint32_t));
+  if (next == NULL && nlit > 0) { s->callback_oom = true; s->terminal_error = true; return false; }
+  s->subocc_caps = (uint32_t*)next;
+  if (nlit > 0) memset(s->subocc_counts, 0, nlit * sizeof(uint32_t));
+  for (size_t id = 0; id < s->clauses_len; id++) {
+    if (s->clauses[id].deleted) continue;
+    const int32_t* lits = s->arena + s->clauses[id].offset;
+    for (uint32_t pos = 0; pos < s->clauses[id].size; pos++) {
+      int32_t idx = cf_literal_index_of(lits[pos]);
+      if (idx >= 0 && (size_t)idx < nlit) s->subocc_counts[idx]++;
+    }
+  }
+  size_t total = 0;
+  for (size_t i = 0; i < nlit; i++) {
+    uint32_t cnt = s->subocc_counts[i];
+    size_t cap = cnt != 0 ? (size_t)cnt + (size_t)cnt / 2 + 16 : 0;
+    s->subocc_offsets[i] = (uint32_t)total;
+    s->subocc_caps[i] = (uint32_t)cap;
+    total += cap;
+    if (total > (size_t)UINT32_MAX) {
+      s->callback_oom = true;
+      s->terminal_error = true;
+      return false;
+    }
+  }
+  int32_t* fresh = NULL;
+  size_t entries_cap = 0;
+  if (total > 0) {
+    next = cf_grow_bytes(NULL, &entries_cap, total, sizeof(int32_t));
+    if (next == NULL) { s->callback_oom = true; s->terminal_error = true; return false; }
+    fresh = (int32_t*)next;
+  }
+  free(s->subocc_entries);
+  s->subocc_entries = fresh;
+  s->subocc_entries_cap = entries_cap;
+  s->subocc_entries_len = total;
+  s->subocc_len = nlit;
+  if (nlit > 0) memset(s->subocc_counts, 0, nlit * sizeof(uint32_t));
+  for (size_t id = 0; id < s->clauses_len; id++) {
+    if (s->clauses[id].deleted) continue;
+    const int32_t* lits = s->arena + s->clauses[id].offset;
+    for (uint32_t pos = 0; pos < s->clauses[id].size; pos++) {
+      int32_t idx = cf_literal_index_of(lits[pos]);
+      if (idx >= 0 && (size_t)idx < nlit)
+        fresh[(size_t)s->subocc_offsets[idx] + s->subocc_counts[idx]++] = (int32_t)id;
+    }
+  }
+  return true;
+}
+bool cf_set_clause_subsumption(CfSolver* s, bool enabled) {
+  if (s == NULL) return false;
+  if (s->clause_subsumption == enabled) return true;
+  if (enabled) {
+    if (!cf_subocc_rebuild(s)) return false;
+  } else {
+    s->subocc_len = 0;
+    s->subocc_entries_len = 0;
+  }
+  s->clause_subsumption = enabled;
+  return true;
+}
+void cf_set_binary_implication_simplification(CfSolver* s, bool enabled) {
+  if (s == NULL) return;
+  s->binary_implication_simplification = enabled;
+  s->binary_implication_simplification_pending = enabled;
+}
+static bool cf_subsumed_by_existing(CfSolver* s, const int32_t* literals, size_t n) {
+  if (n == 0) return false;
+  size_t best = 0;
+  uint32_t best_count = 0;
+  bool have = false;
+  for (size_t i = 0; i < n; i++) {
+    int32_t idx32 = cf_literal_index_of(literals[i]);
+    if (idx32 < 0 || (size_t)idx32 >= s->subocc_len) continue;
+    uint32_t cnt = s->subocc_counts[idx32];
+    if (cnt != 0 && (!have || cnt < best_count)) {
+      have = true;
+      best = (size_t)idx32;
+      best_count = cnt;
+    }
+  }
+  if (!have) return false;
+  for (uint32_t k = 0; k < s->subocc_counts[best]; k++) {
+    int32_t id = s->subocc_entries[(size_t)s->subocc_offsets[best] + k];
+    if (id < 0 || (size_t)id >= s->clauses_len) continue;
+    const CfClause* clause = &s->clauses[id];
+    if (clause->deleted || (size_t)clause->size > n) continue;
+    bool subset = true;
+    const int32_t* clits = s->arena + clause->offset;
+    for (uint32_t pos = 0; pos < clause->size && subset; pos++) {
+      bool found = false;
+      for (size_t j = 0; j < n; j++)
+        if (literals[j] == clits[pos]) { found = true; break; }
+      if (!found) subset = false;
+    }
+    if (subset) return true;
+  }
+  return false;
+}
+
+/* Roll back ensure lengths to old_count (shrinking never allocates). */
+static void cf_ensure_rollback(CfSolver* s, int32_t old_count) {
+  s->seen.len = (size_t)old_count;
+  s->minimize_membership.len = (size_t)old_count;
+  s->literal_marks.len = 2 * (size_t)old_count + 1;
+  if (old_count == 0 && s->literal_marks.len > 1 && s->variable_count == 0) s->literal_marks.len = 1;
+  s->shrink_mark.len = (size_t)old_count;
+  s->minimize_visit.len = (size_t)old_count;
+  s->level_seen.len = (size_t)old_count + 1;
+  s->variable_activity.len = (size_t)old_count;
+  s->heap_position.len = (size_t)old_count;
+  s->saved_phase.len = (size_t)old_count;
+  s->target_phase.len = (size_t)old_count;
+  s->best_phase.len = (size_t)old_count;
+  s->variable_active.len = (size_t)old_count;
+  s->assumption_by_level.len = (size_t)old_count + 1;
+  s->vmtf_prev.len = (size_t)old_count;
+  s->vmtf_next.len = (size_t)old_count;
+  s->vmtf_stamp.len = (size_t)old_count;
+  s->watch_lists_len = 2 * (size_t)old_count;
+  s->info_len = (size_t)old_count;
+  /* Tail segments added by a failed grow had zero capacity, so the
+   * entries extent is unchanged (synsat.cpp:280-281 resize rollback). */
+  s->subocc_len = s->clause_subsumption ? 2 * (size_t)old_count : 0;
+}
+
+static bool cf_ensure_variable_bool(CfSolver* s, int32_t variable, bool active) {
+  if (s->terminal_error) return false;
+  if (variable <= s->variable_count) return true;
+  if (variable > CF_KMAX_VARIABLE || variable > CF_KMAX_DENSE) return false;
+  int32_t old_count = s->variable_count;
+  bool ok = true;
+  size_t v = (size_t)variable;
+  ok = ok && cf_grow_values(s, variable);
+  /* watch lists/info: geometric capacity (Stage B), logical extent
+   * exactly 2*variable / variable; only new logical entries init. */
+  if (ok) {
+    void* next = cf_grow_bytes(s->watch_lists, &s->watch_lists_cap, 2 * v, sizeof(CfWatchLists));
+    if (next == NULL) ok = false;
+    else {
+      s->watch_lists = (CfWatchLists*)next;
+      memset(s->watch_lists + 2 * (size_t)old_count, 0,
+             2 * (v - (size_t)old_count) * sizeof(CfWatchLists));
+      s->watch_lists_len = 2 * v;
+    }
+  }
+  if (ok) {
+    void* next = cf_grow_bytes(s->info, &s->info_cap, v, sizeof(CfVarInfo));
+    if (next == NULL) ok = false;
+    else {
+      s->info = (CfVarInfo*)next;
+      for (size_t i = (size_t)old_count; i < v; i++) { s->info[i].level = 0; s->info[i].reason = -1; }
+      s->info_len = v;
+    }
+  }
+  int8_t pol = s->initial_polarity_positive ? 1 : -1;
+  ok = ok && cf_u8vec_resize(&s->seen, v);
+  ok = ok && cf_intvec_resize(&s->minimize_membership, v);
+  ok = ok && cf_u8vec_resize(&s->literal_marks, 2 * v + 1);
+  ok = ok && cf_u8vec_resize(&s->shrink_mark, v);
+  ok = ok && cf_u32vec_resize(&s->minimize_visit, v);
+  ok = ok && cf_u32vec_resize(&s->level_seen, v + 1);
+  ok = ok && cf_doublevec_resize(&s->variable_activity, v);
+  /* heap_position new entries must be -1, not 0 */
+  if (ok) {
+    if (!cf_intvec_resize(&s->heap_position, v)) ok = false;
+    else for (size_t i = (size_t)old_count; i < v; i++) s->heap_position.data[i] = -1;
+  }
+  ok = ok && cf_i8vec_resize_fill(&s->saved_phase, v, pol);
+  /* Pending initial phases (synsat.cpp:237-242): newly created entries
+   * in [old_count, min(phases, variable)) take their phase when nonzero. */
+  if (ok && s->initial_phases.len > 0) {
+    const size_t end = s->initial_phases.len < v ? s->initial_phases.len : v;
+    size_t i;
+    for (i = (size_t)old_count; i < end; i++)
+      if (s->initial_phases.data[i] != 0) s->saved_phase.data[i] = s->initial_phases.data[i];
+  }
+  ok = ok && cf_i8vec_resize_fill(&s->target_phase, v, 0);
+  ok = ok && cf_i8vec_resize_fill(&s->best_phase, v, 0);
+  if (ok) {
+    if (!CfU8Vec_reserve(&s->variable_active, v)) ok = false;
+    else {
+      for (size_t i = (size_t)old_count; i < v; i++)
+        s->variable_active.data[i] = active ? CF_VAR_ACTIVE : CF_VAR_INACTIVE;
+      s->variable_active.len = v;
+    }
+  }
+  ok = ok && cf_intvec_resize(&s->assumption_by_level, v + 1);
+  if (ok && s->clause_subsumption) ok = cf_subocc_resize(s, 2 * v);
+  if (ok) {
+    if (!cf_intvec_resize(&s->vmtf_prev, v)) ok = false;
+    else for (size_t i = (size_t)old_count; i < v; i++) s->vmtf_prev.data[i] = -1;
+  }
+  if (ok) {
+    if (!cf_intvec_resize(&s->vmtf_next, v)) ok = false;
+    else for (size_t i = (size_t)old_count; i < v; i++) s->vmtf_next.data[i] = -1;
+  }
+  ok = ok && cf_u64vec_resize(&s->vmtf_stamp, v);
+  /* Stage A pre-size: a variable is on the trail at most once and on
+   * the heap at most once, and decision depth <= variable_count, so
+   * sizing trail/trail_limits/heap_storage to the new count here makes
+   * every later push/reserve in those structures infallible. */
+  if (ok) {
+    void* next = cf_grow_bytes(s->trail, &s->trail_cap, v, sizeof(int32_t));
+    if (next == NULL) ok = false;
+    else {
+      s->trail = (int32_t*)next;
+      if (v > s->trail_sized) {
+        memset(s->trail + s->trail_sized, 0, (v - s->trail_sized) * sizeof(int32_t));
+        s->trail_sized = v;
+      }
+    }
+  }
+  if (ok) {
+    void* next = cf_grow_bytes(s->trail_limits, &s->trail_limits_cap, v, sizeof(int32_t));
+    if (next == NULL) ok = false;
+    else s->trail_limits = (int32_t*)next;
+  }
+  if (ok) {
+    void* next = cf_grow_bytes(s->heap_storage, &s->heap_cap, v, sizeof(CfHeapEntry));
+    if (next == NULL) ok = false;
+    else s->heap_storage = (CfHeapEntry*)next;
+  }
+  if (!ok) {
+    cf_ensure_rollback(s, old_count);
+    s->callback_oom = true; s->terminal_error = true;
+    return false;
+  }
+  /* Heap entries for the new variables BEFORE committing
+   * variable_count (mirrors cf_add_heap_entry minus its count guard;
+   * the pre-reserved capacity makes the pushes infallible, checked
+   * anyway). On failure: truncate + rebuild positions, roll back. */
+  {
+    size_t heap_len_before = s->heap_len;
+    bool heap_ok = true;
+    for (int32_t var = old_count; var < variable; var++) {
+      if (!active) continue;
+      if (cf_variable_value(s, var) != 0) continue;
+      if (s->variable_active.data[var] == CF_VAR_INACTIVE) continue;
+      if (s->heap_position.data[var] >= 0) continue;
+      s->heap_position.data[var] = (int32_t)s->heap_len;
+      CfHeapEntry e;
+      e.score = cf_branching_score(s, var);
+      e.variable = var;
+      if (!cf_heap_push(s, e)) { s->heap_position.data[var] = -1; heap_ok = false; break; }
+      cf_sift_heap_up(s, s->heap_len - 1);
+    }
+    if (!heap_ok) {
+      s->heap_len = heap_len_before;
+      for (size_t i = 0; i < v; i++) s->heap_position.data[i] = -1;
+      for (size_t i = 0; i < s->heap_len; i++)
+        s->heap_position.data[s->heap_storage[i].variable] = (int32_t)i;
+      cf_ensure_rollback(s, old_count);
+      s->callback_oom = true; s->terminal_error = true;
+      return false;
+    }
+  }
+  s->variable_count = variable;
+  for (int32_t var = old_count; var < variable; var++) {
+    cf_vmtf_enqueue(s, var);
+    if (active) cf_vmtf_note_unassigned(s, var);
+  }
+  return true;
+}
+
+CfStatus cf_ensure_variable(CfSolver* s, int32_t variable, bool active) {
+  if (variable < 0) return CF_INVALID;
+  if (variable > CF_KMAX_VARIABLE || variable > CF_KMAX_DENSE) return CF_INVALID;
+  return cf_ensure_variable_bool(s, variable, active) ? CF_OK : CF_OOM;
+}
+
+/* ---------- trail ---------- */
+bool cf_trail_reserve_one(CfSolver* s) {
+  if (s->trail_len + 1 > s->trail_sized) {
+    size_t grown = s->trail_len + 1 + 64;
+    if (grown < s->trail_len + 1) { s->callback_oom = true; s->terminal_error = true; return false; }
+    void* next = cf_grow_bytes(s->trail, &s->trail_cap, grown, sizeof(int32_t));
+    if (next == NULL) { s->callback_oom = true; s->terminal_error = true; return false; }
+    s->trail = (int32_t*)next;
+    memset(s->trail + s->trail_sized, 0, (grown - s->trail_sized) * sizeof(int32_t));
+    s->trail_sized = grown;
+  }
+  return true;
+}
+
+static void cf_set_lit_true(CfSolver* s, int32_t lit) {
+  s->values[lit] = 1;
+  s->values[-lit] = -1;
+}
+/* Reserve-before-assign (Stage A): the trail slot is reserved FIRST; on
+ * failure values/info stay untouched and the sticky terminal error is
+ * set. After cf_ensure_variable_bool pre-sizes the trail to
+ * variable_count the reserve cannot fail for a genuinely unassigned
+ * variable, but the check is kept as the semantic guard. */
+static bool cf_enqueue_unassigned(CfSolver* s, int32_t lit, int32_t reason) {
+  if (!cf_trail_reserve_one(s)) return false;
+  int32_t variable = cf_abs_lit(lit) - 1;
+  cf_set_lit_true(s, lit);
+  s->info[variable].level = cf_decision_level(s);
+  s->info[variable].reason = reason;
+  s->trail[s->trail_len++] = lit;
+  if (reason >= 0) s->stats.propagations++;
+  return true;
+}
+static bool cf_enqueue(CfSolver* s, int32_t lit, int32_t reason) {
+  int value = (int)s->values[lit];
+  if (value != 0) return value > 0;
+  return cf_enqueue_unassigned(s, lit, reason);
+}
+bool cf_enqueue_pub(CfSolver* s, int32_t lit, int32_t reason) {
+  if (lit == 0 || cf_abs64(lit) > CF_KMAX_VARIABLE) return false;
+  if (!cf_ensure_variable_bool(s, cf_abs_lit(lit), true)) return false;
+  return cf_enqueue(s, lit, reason);
+}
+static bool cf_new_decision_level_bool(CfSolver* s) {
+  void* next = cf_grow_bytes(s->trail_limits, &s->trail_limits_cap,
+                             s->trail_limits_len + 1, sizeof(int32_t));
+  if (next == NULL) { s->callback_oom = true; s->terminal_error = true; return false; }
+  s->trail_limits = (int32_t*)next;
+  s->trail_limits[s->trail_limits_len++] = (int32_t)s->trail_len;
+  return true;
+}
+bool cf_new_decision_level_pub(CfSolver* s) { return cf_new_decision_level_bool(s); }
+
+static void cf_cancel_until(CfSolver* s, int level) {
+  if (cf_decision_level(s) <= level) return;
+  size_t target = (size_t)s->trail_limits[level];
+  for (size_t i = s->trail_len; i > target; --i) {
+    int32_t lit = s->trail[i - 1];
+    int32_t variable = cf_abs_lit(lit) - 1;
+    s->saved_phase.data[variable] = lit > 0 ? 1 : -1;
+    s->values[lit] = 0;
+    s->values[-lit] = 0;
+    s->info[variable].level = 0;
+    s->info[variable].reason = -1;
+    if (s->heap_position.data[variable] < 0 &&
+        !cf_add_heap_entry(s, variable)) {
+      /* never discard a failed reinsertion: sticky terminal error */
+      s->callback_oom = true; s->terminal_error = true;
+    }
+    if (s->vmtf) cf_vmtf_note_unassigned(s, variable);
+  }
+  s->trail_len = target;
+  s->trail_limits_len = (size_t)level;
+  if (s->queue_head > s->trail_len) s->queue_head = s->trail_len;
+}
+void cf_cancel_until_pub(CfSolver* s, int level) { cf_cancel_until(s, level); }
+
+static int cf_reuse_trail_level(CfSolver* s, int assumption_level) {
+  if (!s->vmtf) {
+    if (!s->trail_reuse) return assumption_level;
+    while (s->heap_len > 0) {
+      int32_t front = s->heap_storage[0].variable;
+      if (cf_variable_value(s, front) == 0 &&
+          s->variable_active.data[front] != CF_VAR_INACTIVE) break;
+      cf_remove_heap_entry(s, front);
+    }
+    if (s->heap_len == 0) return assumption_level;
+    int32_t next_variable = s->heap_storage[0].variable;
+    int vsids_level = assumption_level;
+    while (vsids_level < cf_decision_level(s)) {
+      int32_t decision = s->trail[s->trail_limits[vsids_level]];
+      if (!cf_heap_higher_priority(s, cf_abs_lit(decision) - 1, next_variable)) break;
+      ++vsids_level;
+    }
+    s->stats.reused_levels += (uint64_t)(vsids_level - assumption_level);
+    return vsids_level;
+  }
+  int32_t next = cf_vmtf_next_unassigned(s);
+  if (next < 0) return assumption_level;
+  uint64_t limit = s->vmtf_stamp.data[next];
+  int level = assumption_level;
+  while (level < cf_decision_level(s)) {
+    int32_t decision = s->trail[s->trail_limits[level]];
+    if (s->vmtf_stamp.data[cf_abs_lit(decision) - 1] < limit) break;
+    ++level;
+  }
+  s->stats.reused_levels += (uint64_t)(level - assumption_level);
+  return level;
+}
+
+/* ---------- clause accessors ---------- */
+static uint32_t cf_clause_size(const CfSolver* s, int32_t id) { return s->clauses[id].size; }
+static int32_t cf_clause_lit(const CfSolver* s, int32_t id, size_t pos) {
+  return s->arena[s->clauses[id].offset + pos];
+}
+static void cf_mark_clause_deleted(CfSolver* s, int32_t id) {
+  s->clauses[id].deleted = true;
+  s->arena[s->clauses[id].offset - CF_CLAUSE_HEADER + 1] = 0;
+}
+/* ---------- VSIDS bump / decay ---------- */
+static void cf_bump_variable(CfSolver* s, int32_t variable) {
+  s->variable_activity.data[variable] += s->variable_increment;
+  if (s->heap_position.data[variable] >= 0) {
+    size_t position = (size_t)s->heap_position.data[variable];
+    s->heap_storage[position].score = cf_branching_score(s, variable);
+    cf_sift_heap_up(s, position);
+  }
+  if (s->variable_activity.data[variable] > 1e100) {
+    for (size_t i = 0; i < s->variable_activity.len; i++) s->variable_activity.data[i] *= 1e-100;
+    s->variable_increment *= 1e-100;
+    cf_refresh_heap_scores(s);
+  }
+}
+static void cf_decay_activities(CfSolver* s) {
+  if (s->mode_switching && s->vmtf) return;
+  s->variable_increment *= 1.0 / 0.95;
+  if (s->variable_increment > 1e100) {
+    for (size_t i = 0; i < s->variable_activity.len; i++) s->variable_activity.data[i] *= 1e-100;
+    s->variable_increment *= 1e-100;
+    cf_refresh_heap_scores(s);
+  }
+}
+
+/* ---------- learned LBD / clause uses ---------- */
+static bool cf_level_stamp_next(CfSolver* s) {
+  if (++s->level_stamp == 0) {
+    memset(s->level_seen.data, 0, s->level_seen.len * sizeof(uint32_t));
+    s->level_stamp = 1;
+  }
+  return true;
+}
+static bool cf_level_seen_ensure(CfSolver* s, int32_t level) {
+  if ((size_t)level < s->level_seen.len) return true;
+  if (!cf_u32vec_resize(&s->level_seen, (size_t)level + 1)) {
+    s->callback_oom = true; s->terminal_error = true;
+    return false;
+  }
+  return true;
+}
+static void cf_update_learned_lbd(CfSolver* s, int32_t clause_id) {
+  CfClause* clause = &s->clauses[clause_id];
+  if (!clause->learned || s->reduce_policy != CF_RED_TIERED_LBD) return;
+  cf_level_stamp_next(s);
+  int current_lbd = 0;
+  const int32_t* literals = s->arena + clause->offset;
+  uint32_t size = clause->size;
+  for (uint32_t i = 0; i < size; i++) {
+    int32_t variable = cf_abs_lit(literals[i]) - 1;
+    int level = s->info[variable].level;
+    if (level <= 0) continue;
+    if (!cf_level_seen_ensure(s, level)) { s->callback_oom = true; s->terminal_error = true; return; }
+    if (s->level_seen.data[level] != s->level_stamp) {
+      s->level_seen.data[level] = s->level_stamp;
+      ++current_lbd;
+    }
+  }
+  if (current_lbd == 0) current_lbd = 1;
+  clause = &s->clauses[clause_id];
+  if (current_lbd < clause->lbd) {
+    clause->lbd = current_lbd;
+    s->stats.learned_lbd_updates++;
+  }
+  clause->tier = clause->lbd <= 2 ? CF_TIER_CORE
+                                  : (clause->lbd <= 6 || clause->reason_uses >= 4
+                                         ? CF_TIER_ACTIVE : CF_TIER_DISPOSABLE);
+}
+void cf_refresh_used_clause(CfSolver* s, int32_t clause_id) {
+  CfClause* clause = &s->clauses[clause_id];
+  if (clause->reason_uses != UINT32_MAX) ++clause->reason_uses;
+  clause->recent_activity += 1.0;
+  cf_update_learned_lbd(s, clause_id);
+}
+static void cf_note_clause_use(CfSolver* s, int32_t clause_id) {
+  if (clause_id < 0 || (size_t)clause_id >= s->clauses_len) return;
+  s->stats.reason_uses++;
+  if (s->reduce_policy == CF_RED_TIERED_LBD) {
+    cf_refresh_used_clause(s, clause_id);
+    return;
+  }
+  int32_t* slot = &s->arena[s->clauses[clause_id].offset - CF_CLAUSE_HEADER + CF_HEADER_USES];
+  *slot = (int32_t)((uint32_t)*slot + 1u);
+}
+static double cf_add_ones(double value, uint32_t count) {
+  double addend = (double)count;
+  double sum = value + addend;
+  double addend_part = sum - value;
+  double error = (value - (sum - addend_part)) + (addend - addend_part);
+  if (error == 0.0 && sum <= 9007199254740992.0) return sum;
+  for (uint32_t i = 0; i < count; ++i) value += 1.0;
+  return value;
+}
+static void cf_flush_clause_uses(CfSolver* s, int32_t clause_id) {
+  CfClause* clause = &s->clauses[clause_id];
+  int32_t* slot = &s->arena[clause->offset - CF_CLAUSE_HEADER + CF_HEADER_USES];
+  uint32_t uses = (uint32_t)*slot;
+  if (uses == 0) return;
+  *slot = 0;
+  const uint32_t kMaxUses = UINT32_MAX;
+  clause->reason_uses = uses > kMaxUses - clause->reason_uses ? kMaxUses
+                                                              : clause->reason_uses + uses;
+  clause->recent_activity = cf_add_ones(clause->recent_activity, uses);
+}
+static void cf_flush_all_clause_uses(CfSolver* s) {
+  for (size_t id = 0; id < s->clauses_len; id++)
+    if (!s->clauses[id].deleted) cf_flush_clause_uses(s, (int32_t)id);
+}
+
+/* Scope metadata (synsat.cpp:839-869). The plain CLI path never assigns
+ * variable scopes (the header reserve uses the default VariableScope{},
+ * synsat.hpp:65-69: role Unknown, gate/row -1) and cfull exposes no scope
+ * setter, so role/gate/row fold to those defaults: every valid literal is
+ * role 0 (Unknown), gate_scope == row_scope == 0. */
+static void cf_compute_clause_metadata(CfSolver* s, int32_t clause_id) {
+  CfClauseMeta* meta = &s->scope_meta[clause_id];
+  memset(meta, 0, sizeof(*meta));
+  const int32_t* literals = s->arena + s->clauses[clause_id].offset;
+  uint32_t size = s->clauses[clause_id].size;
+  for (uint32_t i = 0; i < size; i++) {
+    int32_t variable = cf_abs_lit(literals[i]) - 1;
+    if (variable < 0 || variable >= s->variable_count) continue;
+    meta->role_histogram[0]++;
+  }
+  meta->role_kinds = meta->role_histogram[0] > 0 ? 1 : 0;
+}
+
+/* ---------- attach ---------- */
+static int32_t cf_attach_clause(CfSolver* s, const int32_t* literals, size_t n,
+                                bool learned, int32_t lbd, bool attach_watches) {
+  if (n == 0) { s->callback_oom = true; s->terminal_error = true; return -1; }
+  int32_t id = (int32_t)s->clauses_len;
+  if (n > (size_t)INT32_MAX ||
+      (uint64_t)s->arena_len + CF_CLAUSE_HEADER + (uint64_t)n > (uint64_t)UINT32_MAX) {
+    s->callback_oom = true; s->terminal_error = true;
+    return -1;
+  }
+  /* Transactional attach (Stage A): bulk-reserve arena header+literals,
+   * the clause descriptor and (for learned) live_long_learned FIRST;
+   * append watches (invisible until publish) next, undoing the first
+   * append if the second fails; only then publish arena/descriptor.
+   * On any failure no partial clause is visible and the sticky
+   * terminal error is set. Success state/growth order is identical
+   * to the previous publish-then-append order. */
+  {
+    void* next_arena = cf_grow_bytes(s->arena, &s->arena_cap,
+                                     s->arena_len + CF_CLAUSE_HEADER + n, sizeof(int32_t));
+    if (next_arena == NULL) { s->callback_oom = true; s->terminal_error = true; return -1; }
+    s->arena = (int32_t*)next_arena;
+    void* next_clauses = cf_grow_bytes(s->clauses, &s->clauses_cap, s->clauses_len + 1, sizeof(CfClause));
+    if (next_clauses == NULL) { s->callback_oom = true; s->terminal_error = true; return -1; }
+    s->clauses = (CfClause*)next_clauses;
+    if (learned && n > 2 && !CfIntVec_reserve(&s->live_long_learned, s->live_long_learned.len + 1)) {
+      s->callback_oom = true; s->terminal_error = true; return -1;
+    }
+    if (s->reduce_policy == CF_RED_SCOPE) {
+      void* next_meta = cf_grow_bytes(s->scope_meta, &s->scope_meta_cap,
+                                      s->clauses_len + 1, sizeof(CfClauseMeta));
+      if (next_meta == NULL) { s->callback_oom = true; s->terminal_error = true; return -1; }
+      s->scope_meta = (CfClauseMeta*)next_meta;
+    }
+  }
+  uint32_t offset = (uint32_t)(s->arena_len + CF_CLAUSE_HEADER);
+  if (attach_watches && n == 2) {
+    int32_t first = literals[0], second = literals[1];
+    size_t first_index = (size_t)cf_literal_index_of(-first);
+    CfBinaryImplication a; a.implied = second; a.reason = id;
+    CfBinaryImplication b; b.implied = first; b.reason = id;
+    if (!cf_append_binary_implication(s, first_index, a)) {
+      s->callback_oom = true; s->terminal_error = true;
+      return -1;
+    }
+    if (!cf_append_binary_implication(s, (size_t)cf_literal_index_of(-second), b)) {
+      s->watch_lists[first_index].binary.size--;
+      s->callback_oom = true; s->terminal_error = true;
+      return -1;
+    }
+  } else if (attach_watches && n >= 3) {
+    int32_t first = literals[0], second = literals[1];
+    size_t first_index = (size_t)cf_literal_index_of(-first);
+    CfWatcher a; a.ref = offset; a.blocker = second;
+    CfWatcher b; b.ref = offset; b.blocker = first;
+    if (!cf_append_watcher(s, first_index, a)) {
+      s->callback_oom = true; s->terminal_error = true;
+      return -1;
+    }
+    if (!cf_append_watcher(s, (size_t)cf_literal_index_of(-second), b)) {
+      s->watch_lists[first_index].clauses.size--;
+      s->callback_oom = true; s->terminal_error = true;
+      return -1;
+    }
+  }
+  CfClause clause;
+  memset(&clause, 0, sizeof(clause));
+  clause.offset = offset;
+  clause.size = (uint32_t)n;
+  clause.learned = learned;
+  clause.lbd = lbd;
+  clause.tier = lbd <= 2 ? CF_TIER_CORE : (lbd <= 6 ? CF_TIER_ACTIVE : CF_TIER_DISPOSABLE);
+  clause.recent_activity = 0.0;
+  s->arena[s->arena_len] = id;
+  s->arena[s->arena_len + 1] = (int32_t)n;
+  s->arena[s->arena_len + 2] = 2;
+  s->arena[s->arena_len + 3] = 0;
+  memcpy(s->arena + s->arena_len + CF_CLAUSE_HEADER, literals, n * sizeof(int32_t));
+  {
+    /* Transactional publish (item 8): remember the pending flag so a
+     * subocc append failure below can fully roll back -- occurrence
+     * counts appended so far, both watch appends, the pending flag,
+     * and the arena/descriptor publish -- leaving no partially
+     * visible clause (scope metadata is computed only after the
+     * appends succeed, so it needs no rollback). The sticky terminal
+     * error is still set by the failing append/grow. Success-path
+     * append order (per literal position, synsat.cpp:791-795) and all
+     * counters are unchanged. */
+    bool saved_pending = s->binary_implication_simplification_pending;
+    s->arena_len += CF_CLAUSE_HEADER + n;
+    s->clauses[s->clauses_len++] = clause;
+    if (!learned) s->binary_implication_simplification_pending = true;
+    if (s->clause_subsumption) {
+      size_t appended = 0;
+      bool append_failed = false;
+      for (size_t pos = 0; pos < n; pos++) {
+        if (!cf_subocc_append(s, literals[pos], id)) {
+          append_failed = true;
+          break;
+        }
+        appended++;
+      }
+      if (append_failed) {
+        for (size_t pos = 0; pos < appended; pos++) {
+          int32_t idx32 = cf_literal_index_of(literals[pos]);
+          if (idx32 >= 0 && (size_t)idx32 < s->subocc_len)
+            s->subocc_counts[(size_t)idx32]--;
+        }
+        if (attach_watches && n == 2) {
+          s->watch_lists[(size_t)cf_literal_index_of(-literals[0])].binary.size--;
+          s->watch_lists[(size_t)cf_literal_index_of(-literals[1])].binary.size--;
+        } else if (attach_watches && n >= 3) {
+          s->watch_lists[(size_t)cf_literal_index_of(-literals[0])].clauses.size--;
+          s->watch_lists[(size_t)cf_literal_index_of(-literals[1])].clauses.size--;
+        }
+        s->binary_implication_simplification_pending = saved_pending;
+        s->clauses_len--;
+        s->arena_len -= CF_CLAUSE_HEADER + n;
+        return -1;
+      }
+    }
+  }
+  s->active_clause_count++;
+  if (learned) {
+    s->stats.learned++;
+    if (n > 2) s->live_long_learned.data[s->live_long_learned.len++] = id;
+    s->learned_since_reduce++;
+  }
+  if (s->reduce_policy == CF_RED_SCOPE) {
+    s->scope_meta_len = s->clauses_len;
+    cf_compute_clause_metadata(s, id);
+  }
+  return id;
+}
+
+int32_t cf_amo_reason(CfSolver* s, int32_t first_variable, int32_t second_variable) {
+  (void)s; (void)first_variable; (void)second_variable;
+  return -1; /* unreachable stub Phase 1 */
+}
+
+/* ---------- normalize / add_clause ---------- */
+static int cf_cmp_lit_var(const void* a, const void* b) {
+  int32_t x = *(const int32_t*)a, y = *(const int32_t*)b;
+  int64_t xv = cf_abs64(x), yv = cf_abs64(y);
+  if (xv != yv) return xv < yv ? -1 : 1;
+  return x < y ? -1 : x > y ? 1 : 0;
+}
+static bool cf_normalize_clause_inplace(CfIntVec* v) {
+  size_t write = 0;
+  /* zeros already removed by caller for >8 path via compaction below */
+  for (size_t read = 0; read < v->len; read++) {
+    int32_t lit = v->data[read];
+    if (write != 0 && v->data[write - 1] == lit) continue;
+    if (write != 0 && v->data[write - 1] == -lit) return false;
+    v->data[write++] = lit;
+  }
+  v->len = write;
+  return true;
+}
+/* Returns 1 ok, 0 tautology, -1 OOM. out is reused scratch. */
+static int cf_normalize_input(const int32_t* input, size_t n, CfIntVec* out) {
+  if (n > 8) {
+    out->len = 0;
+    for (size_t i = 0; i < n; i++)
+      if (!CfIntVec_push(out, input[i])) return -1;
+    /* remove zeros, sort, dedup (normalize_clause semantics) */
+    size_t w = 0;
+    for (size_t r = 0; r < out->len; r++) if (out->data[r] != 0) out->data[w++] = out->data[r];
+    out->len = w;
+    if (out->len > 1) qsort(out->data, out->len, sizeof(int32_t), cf_cmp_lit_var);
+    return cf_normalize_clause_inplace(out) ? 1 : 0;
+  }
+  out->len = 0;
+  for (size_t i = 0; i < n; i++) {
+    int32_t lit = input[i];
+    if (lit == 0) continue;
+    int64_t variable = cf_abs64(lit);
+    if (out->len == 0 || cf_abs64(out->data[out->len - 1]) < variable) {
+      if (!CfIntVec_push(out, lit)) return -1;
+      continue;
+    }
+    size_t pos = out->len;
+    while (pos && cf_abs64(out->data[pos - 1]) > variable) --pos;
+    if (pos && cf_abs64(out->data[pos - 1]) == variable) {
+      if (out->data[pos - 1] != lit) return 0;
+      continue;
+    }
+    if (!CfIntVec_push(out, lit)) return -1;
+    for (size_t j = out->len - 1; j > pos; --j) out->data[j] = out->data[j - 1];
+    out->data[pos] = lit;
+  }
+  return 1;
+}
+static void cf_mark_variable_referenced(CfSolver* s, int32_t variable /*1-based*/) {
+  size_t index = (size_t)(variable - 1);
+  bool was_inactive = s->variable_active.data[index] == CF_VAR_INACTIVE;
+  s->variable_active.data[index] = CF_VAR_REFERENCED;
+  if (was_inactive) {
+    if (!cf_add_heap_entry(s, variable - 1)) { s->callback_oom = true; s->terminal_error = true; }
+    cf_vmtf_note_unassigned(s, variable - 1);
+  }
+}
+
+int cf_add_clause(CfSolver* s, const int32_t* input, size_t n) {
+  int32_t largest = 0;
+  for (size_t i = 0; i < n; i++) {
+    int32_t lit = input[i];
+    if (lit < -CF_KMAX_VARIABLE || lit > CF_KMAX_VARIABLE) return -1;
+    int32_t av = cf_abs_lit(lit);
+    if (av > largest) largest = av;
+  }
+  if (s->consistent && !cf_ensure_variable_bool(s, largest, true)) return -2;
+  s->input_clause_count++;
+  if (!s->consistent) return 0;
+  CfIntVec* literals = &s->add_clause_scratch;
+  int norm = cf_normalize_input(input, n, literals);
+  if (norm < 0) { s->callback_oom = true; s->terminal_error = true; return -2; }
+  if (norm == 0) return 1; /* tautology; variables stay ensured */
+  if (s->trail_len > 0 && cf_decision_level(s) == 0) {
+    size_t write = 0;
+    for (size_t read = 0; read < literals->len; read++) {
+      int32_t lit = literals->data[read];
+      int value = (int)s->values[lit];
+      if (value > 0) return 1;
+      if (value == 0) literals->data[write++] = lit;
+    }
+    literals->len = write;
+  }
+  if (literals->len == 0) {
+    s->consistent = false;
+    return 0;
+  }
+  if (s->clause_subsumption && cf_subsumed_by_existing(s, literals->data, literals->len)) {
+    s->stats.subsumed_clauses++;
+    return 1;
+  }
+  for (size_t i = 0; i < literals->len; i++)
+    cf_mark_variable_referenced(s, cf_abs_lit(literals->data[i]));
+  int32_t id = cf_attach_clause(s, literals->data, literals->len, false, 0, true);
+  if (id < 0) return -2;
+  if (cf_clause_size(s, id) == 1 && !cf_enqueue(s, cf_clause_lit(s, id, 0), id)) {
+    if (s->terminal_error || s->callback_oom) return -2;
+    s->consistent = false;
+    return 0;
+  }
+  return 1;
+}
+
+/* ---------- luby ---------- */
+static uint64_t cf_luby_value(uint64_t index) {
+  if (index == 0) return 1;
+  for (;;) {
+    uint64_t size = 1;
+    while (size <= index) {
+      if (size > UINT64_MAX / 2) return 1;
+      size <<= 1;
+    }
+    if (index == size - 1) return size >> 1;
+    index = index - (size >> 1) + 1;
+  }
+}
+
+/* ---------- diag ---------- */
+static void cf_diag_flush(CfSolver* s) {
+  if (!s->diag_timing_active) return;
+  uint64_t now = cf_now_ns();
+  uint64_t elapsed = now > s->diag_segment_start_ns ? now - s->diag_segment_start_ns : 0;
+  uint64_t dconf = s->stats.conflicts >= s->diag_segment_conflicts
+                       ? s->stats.conflicts - s->diag_segment_conflicts : 0;
+  uint64_t dprops = s->stats.propagations >= s->diag_segment_propagations
+                        ? s->stats.propagations - s->diag_segment_propagations : 0;
+  if (s->stable) {
+    s->stats.stable_mode_ns += elapsed;
+    s->stats.stable_mode_conflicts += dconf;
+    s->stats.stable_mode_propagations += dprops;
+  } else {
+    s->stats.focused_mode_ns += elapsed;
+    s->stats.focused_mode_conflicts += dconf;
+    s->stats.focused_mode_propagations += dprops;
+  }
+  s->diag_segment_start_ns = now;
+  s->diag_segment_conflicts = s->stats.conflicts;
+  s->diag_segment_propagations = s->stats.propagations;
+}
+static void cf_diag_finalize_excursion(CfSolver* s) {
+  if (!s->diag_excursion_pending) return;
+  if (s->diag_excursion_conflicts == 1) s->stats.sc_decisions++;
+  else if (s->diag_excursion_conflicts >= 2) s->stats.mc_decisions++;
+  else s->stats.clean_decisions++;
+  s->diag_excursion_pending = false;
+  s->diag_excursion_conflicts = 0;
+}
+
+/* ---------- mode switching / rephase (legacy) ---------- */
+static void cf_update_target_phases(CfSolver* s) {
+  int level = cf_decision_level(s);
+  if (level == 0) return;
+  size_t consistent = (size_t)s->trail_limits[level - 1];
+  bool target = s->stable && consistent > s->target_assigned;
+  /* Kissat snapshots best in stable mode only (synsat.cpp:2413). */
+  bool best = (!s->rephase_kissat || s->stable) && consistent > s->best_assigned;
+  if (!target && !best) return;
+  for (size_t i = 0; i < consistent; i++) {
+    int32_t lit = s->trail[i];
+    int8_t phase = lit > 0 ? 1 : -1;
+    size_t variable = (size_t)(cf_abs_lit(lit) - 1);
+    if (target) s->target_phase.data[variable] = phase;
+    if (best) s->best_phase.data[variable] = phase;
+  }
+  if (target) s->target_assigned = consistent;
+  if (best) s->best_assigned = consistent;
+}
+/* Bounded walking local search for a Kissat 'W' rephase slot:
+ * transliteration of Solver::walking_rephase (synsat.cpp:2436-2573).
+ * Greedily flips variables of the saved assignment to reduce unsatisfied
+ * irredundant clauses (deduped per clause, tautologies dropped); the
+ * saved phases are overwritten only on strict improvement. Deterministic;
+ * touches phases and walk counters only. Cold allocations fail terminal
+ * (the C++ path throws bad_alloc there). */
+static void cf_walking_rephase(CfSolver* s, uint64_t interval) {
+  size_t vars = (size_t)s->variable_count;
+  if (vars == 0 || s->saved_phase.len < vars || s->clauses_len == 0) return;
+  size_t nlits = 2 * vars;
+  int32_t* uni_lits = NULL;
+  size_t uni_lits_len = 0, uni_lits_cap = 0;
+  int32_t* uni_off = NULL;
+  size_t uni_off_cap = 0;
+  int32_t* uni_cnt = NULL;
+  size_t uni_cnt_cap = 0;
+  size_t uni_len = 0;
+  uint32_t* lit_seen = (uint32_t*)cfp_calloc(nlits, sizeof(uint32_t));
+  int8_t* var_sign = (int8_t*)cfp_calloc(vars, sizeof(int8_t));
+  int32_t* touched = (int32_t*)cfp_malloc(vars * sizeof(int32_t));
+  int32_t* norm = (int32_t*)cfp_malloc(vars * sizeof(int32_t));
+  size_t* occ_off = NULL;
+  size_t* occ_cur = NULL;
+  int32_t* occ_entries = NULL;
+  int32_t* sat_count = NULL;
+  int32_t* unsat_list = NULL;
+  int32_t* unsat_pos = NULL;
+  int8_t* assign = NULL;
+  uint32_t* cand_seen = NULL;
+  int32_t* candidates = NULL;
+  bool oom = (lit_seen == NULL || var_sign == NULL || touched == NULL || norm == NULL);
+  uint32_t stamp = 0;
+  for (size_t id = 0; id < s->clauses_len && !oom; id++) {
+    const CfClause* clause = &s->clauses[id];
+    if (clause->learned || clause->deleted || clause->native_reason || clause->size == 0)
+      continue;
+    if (++stamp == 0) {
+      memset(lit_seen, 0, nlits * sizeof(uint32_t));
+      stamp = 1;
+    }
+    size_t touched_len = 0, norm_len = 0;
+    bool tautology = false;
+    const int32_t* lits = s->arena + clause->offset;
+    for (uint32_t i = 0; i < clause->size; i++) {
+      int32_t literal = lits[i];
+      size_t variable = (size_t)(cf_abs_lit(literal) - 1);
+      int8_t sign = literal > 0 ? 1 : -1;
+      if (var_sign[variable] == (int8_t)-sign) { tautology = true; break; }
+      size_t index = (size_t)cf_literal_index_of(literal);
+      if (lit_seen[index] == stamp) continue;
+      if (var_sign[variable] == 0) touched[touched_len++] = (int32_t)variable;
+      var_sign[variable] = sign;
+      lit_seen[index] = stamp;
+      norm[norm_len++] = literal;
+    }
+    for (size_t t = 0; t < touched_len; t++) var_sign[(size_t)touched[t]] = 0;
+    if (!tautology && norm_len > 0) {
+      if (uni_lits_len + norm_len > (size_t)INT32_MAX) { oom = true; break; }
+      void* next_lits = cf_grow_bytes(uni_lits, &uni_lits_cap,
+                                      uni_lits_len + norm_len, sizeof(int32_t));
+      void* next_off = cf_grow_bytes(uni_off, &uni_off_cap, uni_len + 1, sizeof(int32_t));
+      void* next_cnt = cf_grow_bytes(uni_cnt, &uni_cnt_cap, uni_len + 1, sizeof(int32_t));
+      if (next_lits == NULL || next_off == NULL || next_cnt == NULL) { oom = true; break; }
+      uni_lits = (int32_t*)next_lits;
+      uni_off = (int32_t*)next_off;
+      uni_cnt = (int32_t*)next_cnt;
+      uni_off[uni_len] = (int32_t)uni_lits_len;
+      uni_cnt[uni_len] = (int32_t)norm_len;
+      uni_len++;
+      memcpy(uni_lits + uni_lits_len, norm, norm_len * sizeof(int32_t));
+      uni_lits_len += norm_len;
+    }
+  }
+  if (oom) {
+    s->callback_oom = true;
+    s->terminal_error = true;
+    goto walk_done;
+  }
+  if (uni_len == 0 || uni_len > 0x7FFFFFFFu) goto walk_done;
+  occ_off = (size_t*)cfp_calloc(nlits + 1, sizeof(size_t));
+  occ_cur = (size_t*)cfp_malloc((nlits ? nlits : 1) * sizeof(size_t));
+  occ_entries = (int32_t*)cfp_malloc((uni_lits_len ? uni_lits_len : 1) * sizeof(int32_t));
+  sat_count = (int32_t*)cfp_malloc(uni_len * sizeof(int32_t));
+  unsat_list = (int32_t*)cfp_malloc(uni_len * sizeof(int32_t));
+  unsat_pos = (int32_t*)cfp_malloc(uni_len * sizeof(int32_t));
+  assign = (int8_t*)cfp_malloc(vars * sizeof(int8_t));
+  /* cand_seen/candidates are allocated AFTER the initial_unsat==0
+   * early exit below, matching baseline order (synsat.cpp:2503-2508:
+   * cand_seen/candidates are declared after the initial_unsat check).
+   * Allocating them here made an injected alloc failure go terminal
+   * where the baseline returns no-op. */
+  if (occ_off == NULL || occ_cur == NULL || occ_entries == NULL || sat_count == NULL ||
+      unsat_list == NULL || unsat_pos == NULL || assign == NULL) {
+    s->callback_oom = true;
+    s->terminal_error = true;
+    goto walk_done;
+  }
+  for (size_t ci = 0; ci < uni_len; ci++) {
+    const int32_t* ulits = uni_lits + uni_off[ci];
+    for (int32_t k = 0; k < uni_cnt[ci]; k++)
+      occ_off[(size_t)cf_literal_index_of(ulits[k]) + 1]++;
+  }
+  {
+    size_t running = 0;
+    for (size_t i = 0; i < nlits; i++) {
+      size_t count = occ_off[i + 1];
+      occ_off[i] = running;
+      occ_cur[i] = running;
+      running += count;
+    }
+    occ_off[nlits] = running;
+  }
+  for (size_t ci = 0; ci < uni_len; ci++) {
+    const int32_t* ulits = uni_lits + uni_off[ci];
+    for (int32_t k = 0; k < uni_cnt[ci]; k++)
+      occ_entries[occ_cur[(size_t)cf_literal_index_of(ulits[k])]++] = (int32_t)ci;
+  }
+  memcpy(assign, s->saved_phase.data, vars * sizeof(int8_t));
+  size_t unsat_len = 0;
+  for (size_t ci = 0; ci < uni_len; ci++) {
+    int32_t count = 0;
+    const int32_t* ulits = uni_lits + uni_off[ci];
+    for (int32_t k = 0; k < uni_cnt[ci]; k++) {
+      int32_t literal = ulits[k];
+      bool lit_true = (literal > 0) == (assign[(size_t)(cf_abs_lit(literal) - 1)] > 0);
+      if (lit_true) ++count;
+    }
+    sat_count[ci] = count;
+    unsat_pos[ci] = -1;
+    if (count == 0) {
+      unsat_pos[ci] = (int32_t)unsat_len;
+      unsat_list[unsat_len++] = (int32_t)ci;
+    }
+  }
+  {
+    size_t initial_unsat = unsat_len;
+    if (initial_unsat == 0) goto walk_done;
+    cand_seen = (uint32_t*)cfp_calloc(vars, sizeof(uint32_t));
+    candidates = (int32_t*)cfp_malloc(vars * sizeof(int32_t));
+    if (cand_seen == NULL || candidates == NULL) {
+      s->callback_oom = true;
+      s->terminal_error = true;
+      goto walk_done;
+    }
+    uint64_t budget = interval < 100000 ? interval : 100000;
+    uint64_t flips = 0;
+    uint32_t cand_stamp = 0;
+    while (unsat_len > 0 && flips < budget) {
+      size_t cand_len = 0;
+      if (++cand_stamp == 0) {
+        memset(cand_seen, 0, vars * sizeof(uint32_t));
+        cand_stamp = 1;
+      }
+      for (size_t u = 0; u < unsat_len; u++) {
+        int32_t ci = unsat_list[u];
+        const int32_t* ulits = uni_lits + uni_off[ci];
+        for (int32_t k = 0; k < uni_cnt[ci]; k++) {
+          int variable = cf_abs_lit(ulits[k]) - 1;
+          if (cand_seen[(size_t)variable] != cand_stamp) {
+            cand_seen[(size_t)variable] = cand_stamp;
+            candidates[cand_len++] = variable;
+          }
+        }
+      }
+      if (cand_len == 0) break;
+      int best_variable = -1;
+      long long best_delta = 0;
+      for (size_t c = 0; c < cand_len; c++) {
+        int variable = candidates[c];
+        bool positive = assign[(size_t)variable] > 0;
+        int32_t becomes_true = positive ? -(variable + 1) : variable + 1;
+        int32_t becomes_false = positive ? variable + 1 : -(variable + 1);
+        long long delta = 0;
+        size_t bt = (size_t)cf_literal_index_of(becomes_true);
+        for (size_t o = occ_off[bt]; o < occ_off[bt + 1]; o++)
+          if (sat_count[occ_entries[o]] == 0) --delta;
+        size_t bf = (size_t)cf_literal_index_of(becomes_false);
+        for (size_t o = occ_off[bf]; o < occ_off[bf + 1]; o++)
+          if (sat_count[occ_entries[o]] == 1) ++delta;
+        if (best_variable < 0 || delta < best_delta) {
+          best_delta = delta;
+          best_variable = variable;
+        }
+      }
+      if (best_variable < 0 || best_delta >= 0) break;
+      {
+        bool positive = assign[(size_t)best_variable] > 0;
+        int32_t becomes_true = positive ? -(best_variable + 1) : best_variable + 1;
+        int32_t becomes_false = positive ? best_variable + 1 : -(best_variable + 1);
+        size_t bt = (size_t)cf_literal_index_of(becomes_true);
+        for (size_t o = occ_off[bt]; o < occ_off[bt + 1]; o++) {
+          int32_t ci = occ_entries[o];
+          int32_t count = sat_count[ci];
+          if (count == 0) {
+            int32_t at = unsat_pos[ci];
+            int32_t last = unsat_list[unsat_len - 1];
+            unsat_list[(size_t)at] = last;
+            unsat_pos[last] = at;
+            unsat_len--;
+            unsat_pos[ci] = -1;
+          }
+          sat_count[ci] = count + 1;
+        }
+        size_t bf = (size_t)cf_literal_index_of(becomes_false);
+        for (size_t o = occ_off[bf]; o < occ_off[bf + 1]; o++) {
+          int32_t ci = occ_entries[o];
+          if (--sat_count[ci] == 0) {
+            unsat_pos[ci] = (int32_t)unsat_len;
+            unsat_list[unsat_len++] = ci;
+          }
+        }
+        assign[(size_t)best_variable] = positive ? -1 : 1;
+      }
+      ++flips;
+    }
+    s->stats.walk_flips += flips;
+    if (unsat_len < initial_unsat) {
+      memcpy(s->saved_phase.data, assign, vars * sizeof(int8_t));
+      ++s->stats.walk_improved;
+    }
+  }
+walk_done:
+  free(uni_lits);
+  free(uni_off);
+  free(uni_cnt);
+  free(lit_seen);
+  free(var_sign);
+  free(touched);
+  free(norm);
+  free(occ_off);
+  free(occ_cur);
+  free(occ_entries);
+  free(sat_count);
+  free(unsat_list);
+  free(unsat_pos);
+  free(assign);
+  free(cand_seen);
+  free(candidates);
+}
+
+static void cf_maybe_switch_mode_or_rephase(CfSolver* s, int assumption_level) {
+  uint64_t conflicts = s->stats.conflicts - s->mode_start_conflicts;
+  uint64_t ticks = s->stats.propagations - s->mode_start_propagations;
+  if (!s->mode_stable_only &&
+      (s->mode_ticks == 0 ? conflicts >= s->mode_conflicts : ticks >= s->mode_ticks)) {
+    if (s->mode_ticks == 0) s->mode_ticks = ticks > 1 ? ticks : 1;
+    else if (s->stable) s->mode_ticks *= 2;
+    cf_diag_flush(s);
+    cf_cancel_until(s, assumption_level);
+    s->stable = !s->stable;
+    s->vmtf = !s->stable && s->mode_focused_vmtf;
+    s->vmtf_search = s->vmtf_last;
+    s->target_assigned = 0;
+    s->stable_luby_index = 1;
+    s->stable_restart_interval = 1024;
+    s->conflicts_since_restart = 0;
+    s->mode_start_conflicts = s->stats.conflicts;
+    s->mode_start_propagations = s->stats.propagations;
+    s->stats.mode_switches++;
+  }
+  /* Kissat rephasing fires in stable mode only (synsat.cpp:2602). */
+  if (s->stats.conflicts >= s->next_rephase_at && (!s->rephase_kissat || s->stable)) {
+    s->rephase_count++;
+    int8_t original = s->initial_polarity_positive ? 1 : -1;
+    if (s->rephase_kissat) {
+      /* Kissat cadence (synsat.cpp:2612-2621): interval after fire k is
+       * 1000*k*log10(k+9)^3 with k the count after increment. */
+      double scaling = (double)s->rephase_count *
+          pow(log10((double)s->rephase_count + 9.0), 3.0);
+      double delta = 1000.0 * scaling;
+      uint64_t interval = delta >= 1.8e19 ? UINT64_MAX : (uint64_t)delta;
+      s->next_rephase_at = interval > UINT64_MAX - s->stats.conflicts
+                               ? UINT64_MAX
+                               : s->stats.conflicts + interval;
+      /* Flush before firing (synsat.cpp:2625). */
+      cf_cancel_until(s, assumption_level);
+      char type = 'B';
+      switch ((s->rephase_count - 1) % 6) { /* B, W, I, B, W, O */
+        case 0: case 3:
+          type = 'B';
+          for (size_t v = 0; v < s->best_phase.len; v++)
+            if (s->best_phase.data[v]) s->saved_phase.data[v] = s->best_phase.data[v];
+          break;
+        case 1: case 4:
+          type = 'W';
+          cf_walking_rephase(s, interval);
+          break;
+        case 2:
+          type = 'I';
+          for (size_t v = 0; v < s->saved_phase.len; v++)
+            s->saved_phase.data[v] = (int8_t)(-original);
+          break;
+        default:
+          type = 'O';
+          for (size_t v = 0; v < s->saved_phase.len; v++) s->saved_phase.data[v] = original;
+          break;
+      }
+      if (s->target_phase.len > s->saved_phase.len) s->target_phase.len = s->saved_phase.len;
+      for (size_t v = 0; v < s->saved_phase.len; v++) s->target_phase.data[v] = s->saved_phase.data[v];
+      s->target_assigned = 0;
+      if (type == 'B') s->best_assigned = 0; /* best survives W/I/O */
+    } else {
+      s->next_rephase_at = s->stats.conflicts + 1000 * (s->rephase_count + 1);
+      switch (s->rephase_count % 4) {
+        case 1: case 3:
+          for (size_t v = 0; v < s->best_phase.len; v++)
+            if (s->best_phase.data[v]) s->saved_phase.data[v] = s->best_phase.data[v];
+          break;
+        case 2:
+          for (size_t v = 0; v < s->saved_phase.len; v++) s->saved_phase.data[v] = original;
+          break;
+        default:
+          for (size_t v = 0; v < s->saved_phase.len; v++)
+            s->saved_phase.data[v] = (int8_t)(-original);
+          break;
+      }
+      /* target_phase_ = saved_phase_ (sizes: target len == saved len) */
+      if (s->target_phase.len > s->saved_phase.len) s->target_phase.len = s->saved_phase.len;
+      for (size_t v = 0; v < s->saved_phase.len; v++) s->target_phase.data[v] = s->saved_phase.data[v];
+      s->target_assigned = 0;
+      s->best_assigned = 0;
+    }
+    s->stats.rephases++;
+  }
+}
+
+/* ---------- analyze / minimize ---------- */
+static void cf_bump_reason_clause(CfSolver* s, int32_t clause_id) {
+  CfClause* clause = &s->clauses[clause_id];
+  if (!clause->learned || clause->size <= 2) return;
+  clause->used = CF_KMAX_USED;
+  if (clause->lbd <= 1) return;
+  cf_level_stamp_next(s);
+  int glue = 0;
+  const int32_t* literals = s->arena + clause->offset;
+  uint32_t size = clause->size;
+  for (uint32_t i = 0; i < size; i++) {
+    int level = s->info[cf_abs_lit(literals[i]) - 1].level;
+    if (level <= 0) continue;
+    if (!cf_level_seen_ensure(s, level)) { s->callback_oom = true; s->terminal_error = true; return; }
+    clause = &s->clauses[clause_id];
+    if (s->level_seen.data[level] != s->level_stamp) {
+      s->level_seen.data[level] = s->level_stamp;
+      ++glue;
+    }
+  }
+  if (glue == 0) glue = 1;
+  clause = &s->clauses[clause_id];
+  if (glue < clause->lbd) {
+    clause->lbd = glue;
+    s->stats.learned_lbd_updates++;
+  }
+}
+
+static bool cf_bump_analyzed(CfSolver* s, const CfIntVec* learned) {
+  CfIntVec* bumped = &s->analyze_touched;
+  size_t analyzed_count = bumped->len;
+  if (s->reason_bumping && learned->len > 1) {
+    for (size_t i = 0; i < bumped->len; i++) s->seen.data[bumped->data[i]] = 1;
+    size_t limit = bumped->len + 10 * learned->len;
+    for (size_t i = 1; i < learned->len && bumped->len < limit; i++) {
+      int32_t reason = s->info[cf_abs_lit(learned->data[i]) - 1].reason;
+      if (reason < 0) continue;
+      const int32_t* literals = s->arena + s->clauses[reason].offset;
+      uint32_t csize = s->clauses[reason].size;
+      for (uint32_t k = 0; k < csize && bumped->len < limit; k++) {
+        int32_t variable = cf_abs_lit(literals[k]) - 1;
+        if (s->seen.data[variable] || s->info[variable].level == 0) continue;
+        s->seen.data[variable] = 1;
+        if (!CfIntVec_push(bumped, variable)) return false;
+      }
+    }
+    for (size_t i = 0; i < bumped->len; i++) s->seen.data[bumped->data[i]] = 0;
+  }
+  if (s->vmtf) cf_vmtf_bump(s, bumped);
+  else if (s->reason_bumping) {
+    for (size_t i = analyzed_count; i < bumped->len; i++) cf_bump_variable(s, bumped->data[i]);
+  }
+  return true;
+}
+
+static bool cf_literal_redundant(CfSolver* s, int32_t root, uint32_t abstract_levels,
+                                 uint32_t level_stamp, bool exact_levels,
+                                 uint64_t* scans_left) {
+  uint32_t failed = s->minimize_epoch;
+  uint32_t removable = s->minimize_epoch + 1;
+  s->minimize_stack.len = 0;
+  s->minimize_visited.len = 0;
+  if (!CfIntVec_push(&s->minimize_stack, root)) return false;
+  while (s->minimize_stack.len > 0) {
+    if (*scans_left == 0) {
+      for (size_t i = 0; i < s->minimize_visited.len; i++)
+        s->minimize_visit.data[s->minimize_visited.data[i]] = 0;
+      return false;
+    }
+    --*scans_left;
+    int32_t variable = s->minimize_stack.data[--s->minimize_stack.len];
+    int32_t reason = s->info[variable].reason;
+    const int32_t* literals = s->arena + s->clauses[reason].offset;
+    uint32_t size = s->clauses[reason].size;
+    for (uint32_t i = 0; i < size; i++) {
+      if (*scans_left == 0) {
+        for (size_t j = 0; j < s->minimize_visited.len; j++)
+          s->minimize_visit.data[s->minimize_visited.data[j]] = 0;
+        return false;
+      }
+      --*scans_left;
+      int32_t dependency = cf_abs_lit(literals[i]) - 1;
+      size_t d = (size_t)dependency;
+      CfVarInfo dependency_info = s->info[d];
+      if (dependency == variable || dependency_info.level == 0) continue;
+      if (s->minimize_membership.data[d] != 0) continue;
+      uint32_t mark = s->minimize_visit.data[d];
+      if (mark == removable) continue;
+      int32_t dependency_reason = dependency_info.reason;
+      bool level_absent = exact_levels
+          ? ((size_t)dependency_info.level >= s->level_seen.len ||
+             s->level_seen.data[dependency_info.level] != level_stamp)
+          : (((1U << (dependency_info.level & 31)) & abstract_levels) == 0);
+      if (mark == failed || dependency_reason < 0 || level_absent ||
+          s->clauses[dependency_reason].deleted) {
+        for (size_t j = 0; j < s->minimize_visited.len; j++)
+          s->minimize_visit.data[s->minimize_visited.data[j]] = 0;
+        s->minimize_visit.data[d] = failed;
+        return false;
+      }
+      s->minimize_visit.data[d] = removable;
+      if (!CfIntVec_push(&s->minimize_visited, dependency)) return false;
+      if (!CfIntVec_push(&s->minimize_stack, dependency)) return false;
+    }
+  }
+  return true;
+}
+
+static void cf_dwarf_toggles(bool* exact_levels, bool* cheap_first) {
+  static int state = -1;
+  static bool exact_v = false, cheap_v = false;
+  if (state < 0) {
+    const char* names[2] = {"SYNSAT_DWARF_EXACT", "SYNSAT_DWARF_CHEAP_FIRST"};
+    bool* outs[2] = {&exact_v, &cheap_v};
+    for (int k = 0; k < 2; k++) {
+      char* raw = NULL;
+#if defined(_WIN32)
+      size_t sz = 0;
+#endif
+      bool has = false;
+#if defined(_WIN32)
+      has = (_dupenv_s(&raw, &sz, names[k]) == 0 && raw != NULL);
+#else
+      const char* e = getenv(names[k]);
+      has = e != NULL;
+      raw = e ? (char*)e : NULL;
+#endif
+      if (has && raw) {
+        char buf[32];
+        size_t i = 0;
+        for (; raw[i] && i < sizeof(buf) - 1; i++) {
+          char c = raw[i];
+          if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+          buf[i] = c;
+        }
+        buf[i] = '\0';
+        *outs[k] = strcmp(buf, "1") == 0 || strcmp(buf, "on") == 0 || strcmp(buf, "true") == 0;
+      }
+#if defined(_WIN32)
+      free(raw);
+#endif
+    }
+    state = 1;
+  }
+  *exact_levels = exact_v;
+  *cheap_first = cheap_v;
+}
+
+static bool cf_minimize_learned_clause(CfSolver* s, CfIntVec* learned) {
+  CfTimer timing = cf_timer_begin(&s->stats.minimize_ns, s->phase_timing);
+  bool result = true;
+  s->minimize_removed.len = 0;
+  if (learned->len <= 1) { cf_timer_end(&timing); return true; }
+  if (s->minimize_epoch >= UINT32_MAX - 2) {
+    memset(s->minimize_visit.data, 0, s->minimize_visit.len * sizeof(uint32_t));
+    s->minimize_epoch = 0;
+  }
+  s->minimize_epoch += 2;
+  bool exact_levels, cheap_first;
+  cf_dwarf_toggles(&exact_levels, &cheap_first);
+  uint32_t abstract_levels = 0;
+  uint32_t level_stamp = 0;
+  if (exact_levels) {
+    cf_level_stamp_next(s);
+    level_stamp = s->level_stamp;
+    size_t needed = (size_t)cf_decision_level(s) + 1;
+    if (s->level_seen.len < needed && !cf_u32vec_resize(&s->level_seen, needed)) result = false;
+  }
+  for (size_t i = 0; i < learned->len; i++) {
+    int32_t lit = learned->data[i];
+    size_t variable = (size_t)(cf_abs_lit(lit) - 1);
+    s->minimize_membership.data[variable] = lit;
+    int level = s->info[variable].level;
+    if (exact_levels) {
+      if (level > 0 && (size_t)level < s->level_seen.len)
+        s->level_seen.data[level] = level_stamp;
+    } else {
+      abstract_levels |= 1U << (level & 31);
+    }
+  }
+  uint64_t budget = 4096 + 32 * (uint64_t)learned->len;
+  uint64_t scans_left = budget;
+  size_t write = 1;
+  size_t orig_len = learned->len;
+  if (cheap_first) {
+    /* snapshot bucketed by reason size ascending (stable within bucket) */
+    if (!cf_intvec_resize(&s->minimize_order, orig_len - 1)) { cf_timer_end(&timing); return false; }
+    size_t offsets[9] = {0};
+    for (size_t i = 1; i < orig_len; i++) {
+      int32_t lit = learned->data[i];
+      int32_t reason = s->info[cf_abs_lit(lit) - 1].reason;
+      size_t bucket = 8;
+      if (reason >= 0 && !s->clauses[reason].deleted) {
+        uint32_t sz = s->clauses[reason].size;
+        bucket = sz >= 8 ? 8 : sz;
+      }
+      offsets[bucket]++;
+    }
+    size_t running = 0;
+    size_t starts[9];
+    for (int b = 0; b < 9; b++) { starts[b] = running; running += offsets[b]; }
+    size_t curs[9];
+    memcpy(curs, starts, sizeof(curs));
+    for (size_t i = 1; i < orig_len; i++) {
+      int32_t lit = learned->data[i];
+      int32_t reason = s->info[cf_abs_lit(lit) - 1].reason;
+      size_t bucket = 8;
+      if (reason >= 0 && !s->clauses[reason].deleted) {
+        uint32_t sz = s->clauses[reason].size;
+        bucket = sz >= 8 ? 8 : sz;
+      }
+      s->minimize_order.data[curs[bucket]++] = lit;
+    }
+    for (size_t i = 0; i < s->minimize_order.len; i++) {
+      int32_t lit = s->minimize_order.data[i];
+      if (scans_left == 0) { learned->data[write++] = lit; continue; }
+      int32_t variable = cf_abs_lit(lit) - 1;
+      int32_t reason = s->info[variable].reason;
+      if (reason >= 0 && !s->clauses[reason].deleted &&
+          cf_literal_redundant(s, variable, abstract_levels, level_stamp, exact_levels, &scans_left)) {
+        if (!CfIntVec_push(&s->minimize_removed, variable)) { result = false; break; }
+        s->stats.learned_literals_removed++;
+      } else {
+        learned->data[write++] = lit;
+      }
+    }
+  } else {
+    /* in-place compaction over the original range: save lits first via
+     * index reads because write <= read always */
+    for (size_t i = 1; i < orig_len; i++) {
+      int32_t lit = learned->data[i];
+      if (scans_left == 0) { learned->data[write++] = lit; continue; }
+      int32_t variable = cf_abs_lit(lit) - 1;
+      int32_t reason = s->info[variable].reason;
+      if (reason >= 0 && !s->clauses[reason].deleted &&
+          cf_literal_redundant(s, variable, abstract_levels, level_stamp, exact_levels, &scans_left)) {
+        if (!CfIntVec_push(&s->minimize_removed, variable)) { result = false; break; }
+        s->stats.learned_literals_removed++;
+      } else {
+        learned->data[write++] = lit;
+      }
+    }
+  }
+  s->stats.dwarf_scans += budget - scans_left;
+  learned->len = write;
+  for (size_t i = 0; i < s->minimize_removed.len; i++)
+    s->minimize_membership.data[s->minimize_removed.data[i]] = 0;
+  for (size_t i = 0; i < learned->len; i++)
+    s->minimize_membership.data[cf_abs_lit(learned->data[i]) - 1] = 0;
+  cf_timer_end(&timing);
+  return result;
+}
+
+static bool cf_strengthen_learned_clause_binary(CfSolver* s, CfIntVec* learned) {
+  if (learned->len <= 1) return true;
+  const CfBinaryStrengtheningLimits* limits = &s->binary_strengthening;
+  if (learned->len > limits->max_size) return true;
+  if (limits->max_lbd != 0xFFFFFFFFu) {
+    cf_level_stamp_next(s);
+    uint32_t glue = 0;
+    for (size_t i = 0; i < learned->len; i++) {
+      int level = s->info[cf_abs_lit(learned->data[i]) - 1].level;
+      if (level <= 0) continue;
+      if (!cf_level_seen_ensure(s, level)) return false;
+      if (s->level_seen.data[level] == s->level_stamp) continue;
+      s->level_seen.data[level] = s->level_stamp;
+      if (++glue > limits->max_lbd) return true;
+    }
+  }
+  uint64_t scans_left = limits->max_scans;
+  uint8_t* marks = s->literal_marks.data + s->variable_count;
+  for (size_t i = 0; i < learned->len; i++) marks[learned->data[i]] = 1;
+  size_t write = 1;
+  for (size_t i = 1; i < learned->len; i++) {
+    int32_t lit = learned->data[i];
+    if (scans_left == 0) { learned->data[write++] = lit; continue; }
+    CfWatchSegment* seg = &s->watch_lists[cf_literal_index_of(lit)].binary;
+    const CfBinaryImplication* begin = s->binary_pool + seg->begin;
+    uint64_t available = seg->size < scans_left ? seg->size : scans_left;
+    const CfBinaryImplication* end = begin + available;
+    const CfBinaryImplication* match = begin;
+    while (match != end && !marks[match->implied]) ++match;
+    scans_left -= match != end ? (uint64_t)(match - begin) + 1 : available;
+    if (match != end) {
+      marks[lit] = 0;
+      s->stats.learned_literals_removed++;
+    } else {
+      learned->data[write++] = lit;
+    }
+  }
+  learned->len = write;
+  for (size_t i = 0; i < learned->len; i++) marks[learned->data[i]] = 0;
+  return true;
+}
+
+/* shrink (all-UIP): levels sorted by (level, index) via merge sort */
+static void cf_shrink_sort_pairs(int32_t* vals, int32_t* idx, int32_t* tv, int32_t* ti,
+                                 size_t lo, size_t hi) {
+  if (hi - lo < 2) return;
+  size_t mid = lo + (hi - lo) / 2;
+  cf_shrink_sort_pairs(vals, idx, tv, ti, lo, mid);
+  cf_shrink_sort_pairs(vals, idx, tv, ti, mid, hi);
+  size_t i = lo, j = mid, k = lo;
+  while (i < mid && j < hi) {
+    if (vals[i] < vals[j] || (vals[i] == vals[j] && idx[i] <= idx[j])) {
+      tv[k] = vals[i]; ti[k] = idx[i]; i++;
+    } else { tv[k] = vals[j]; ti[k] = idx[j]; j++; }
+    k++;
+  }
+  while (i < mid) { tv[k] = vals[i]; ti[k] = idx[i]; i++; k++; }
+  while (j < hi) { tv[k] = vals[j]; ti[k] = idx[j]; j++; k++; }
+  for (size_t t = lo; t < hi; t++) { vals[t] = tv[t]; idx[t] = ti[t]; }
+}
+static bool cf_shrink_learned_clause(CfSolver* s, CfIntVec* learned) {
+  if (learned->len <= 2) return true;
+  const uint8_t kInClause = 1, kOpen = 2;
+  s->shrink_level_vals.len = 0;
+  s->shrink_level_idx.len = 0;
+  s->shrink_variables.len = 0;
+  bool minimized = s->clause_minimization;
+  uint32_t removable = s->minimize_epoch + 1;
+  if (minimized) {
+    for (size_t i = 0; i < s->minimize_removed.len; i++) {
+      int32_t variable = s->minimize_removed.data[i];
+      s->shrink_mark.data[variable] = kInClause;
+      if (!CfIntVec_push(&s->shrink_variables, variable)) return false;
+    }
+  }
+  for (size_t i = 1; i < learned->len; i++) {
+    int32_t variable = cf_abs_lit(learned->data[i]) - 1;
+    s->shrink_mark.data[variable] = kInClause;
+    if (!CfIntVec_push(&s->shrink_variables, variable)) return false;
+    if (!CfIntVec_push(&s->shrink_level_vals, s->info[variable].level)) return false;
+    if (!CfIntVec_push(&s->shrink_level_idx, (int32_t)i)) return false;
+  }
+  size_t nlev = s->shrink_level_vals.len;
+  if (nlev > 1) {
+    int32_t* tv = (int32_t*)cfp_malloc(nlev * sizeof(int32_t));
+    int32_t* ti = (int32_t*)cfp_malloc(nlev * sizeof(int32_t));
+    if (!tv || !ti) { free(tv); free(ti); return false; }
+    cf_shrink_sort_pairs(s->shrink_level_vals.data, s->shrink_level_idx.data, tv, ti, 0, nlev);
+    free(tv); free(ti);
+  }
+  size_t removed = 0;
+  size_t begin = 0;
+  while (begin < nlev) {
+    int32_t level = s->shrink_level_vals.data[begin];
+    size_t end = begin + 1;
+    while (end < nlev && s->shrink_level_vals.data[end] == level) end++;
+    size_t count = end - begin;
+    if (count >= 2 && level > 0 && level < cf_decision_level(s)) {
+      s->shrink_marked.len = 0;
+      for (size_t j = begin; j < end; j++) {
+        int32_t variable = cf_abs_lit(learned->data[s->shrink_level_idx.data[j]]) - 1;
+        s->shrink_mark.data[variable] |= kOpen;
+        if (!CfIntVec_push(&s->shrink_marked, variable)) return false;
+      }
+      size_t open = count;
+      int first = s->trail_limits[level - 1];
+      int32_t uip = 0;
+      bool ok = true;
+      for (int index = s->trail_limits[level] - 1; index >= first; --index) {
+        int32_t lit = s->trail[index];
+        int32_t variable = cf_abs_lit(lit) - 1;
+        if (!(s->shrink_mark.data[variable] & kOpen)) continue;
+        if (open == 1) { uip = lit; break; }
+        int32_t reason = s->info[variable].reason;
+        if (reason < 0 || s->clauses[reason].deleted) { ok = false; break; }
+        const int32_t* rlits = s->arena + s->clauses[reason].offset;
+        uint32_t rsize = s->clauses[reason].size;
+        bool bad = false;
+        for (uint32_t q = 0; q < rsize; q++) {
+          int32_t dependency = cf_abs_lit(rlits[q]) - 1;
+          size_t d = (size_t)dependency;
+          if (dependency == variable || s->info[d].level == 0) continue;
+          if (s->info[d].level == level) {
+            if (!(s->shrink_mark.data[d] & kOpen)) {
+              s->shrink_mark.data[d] |= kOpen;
+              if (!CfIntVec_push(&s->shrink_marked, dependency)) return false;
+              ++open;
+            }
+          } else if (!(s->shrink_mark.data[d] & kInClause) &&
+                     !(minimized && s->minimize_visit.data[d] == removable)) {
+            bad = true; break;
+          }
+        }
+        if (bad) { ok = false; break; }
+        --open;
+      }
+      for (size_t j = 0; j < s->shrink_marked.len; j++)
+        s->shrink_mark.data[s->shrink_marked.data[j]] &= (uint8_t)~kOpen;
+      if (ok && uip != 0) {
+        learned->data[s->shrink_level_idx.data[begin]] = -uip;
+        for (size_t j = begin + 1; j < end; j++)
+          learned->data[s->shrink_level_idx.data[j]] = 0;
+        int32_t uip_var = cf_abs_lit(uip) - 1;
+        if (!(s->shrink_mark.data[uip_var] & kInClause)) {
+          s->shrink_mark.data[uip_var] = kInClause;
+          if (!CfIntVec_push(&s->shrink_variables, uip_var)) return false;
+          cf_bump_variable(s, uip_var);
+        }
+        removed += count - 1;
+      }
+    }
+    begin = end;
+  }
+  for (size_t i = 0; i < s->shrink_variables.len; i++)
+    s->shrink_mark.data[s->shrink_variables.data[i]] = 0;
+  if (removed == 0) return true;
+  size_t w = 1;
+  for (size_t i = 1; i < learned->len; i++)
+    if (learned->data[i] != 0) learned->data[w++] = learned->data[i];
+  learned->len = w;
+  s->stats.learned_literals_shrunk += removed;
+  return true;
+}
+
+static bool cf_recompute_learned_quality(CfSolver* s, CfIntVec* learned,
+                                         int32_t* backtrack_level, int32_t* lbd) {
+  *backtrack_level = 0;
+  size_t best = 1;
+  cf_level_stamp_next(s);
+  *lbd = 0;
+  for (size_t i = 0; i < learned->len; i++) {
+    int level = s->info[cf_abs_lit(learned->data[i]) - 1].level;
+    if (i != 0 && level > *backtrack_level) {
+      *backtrack_level = level;
+      best = i;
+    }
+    if (level > 0) {
+      if (!cf_level_seen_ensure(s, level)) return false;
+      if (s->level_seen.data[level] != s->level_stamp) {
+        s->level_seen.data[level] = s->level_stamp;
+        ++*lbd;
+      }
+    }
+  }
+  if (best != 1) {
+    int32_t tmp = learned->data[1];
+    learned->data[1] = learned->data[best];
+    learned->data[best] = tmp;
+  }
+  return true;
+}
+
+static bool cf_analyze(CfSolver* s, int32_t conflict_clause, CfIntVec* learned,
+                       int32_t* backtrack_level, int32_t* lbd) {
+  learned->len = 0;
+  if (!CfIntVec_push(learned, 0)) return false;
+  int paths = 0;
+  int32_t pivot = 0;
+  int trail_index = (int)s->trail_len - 1;
+  int32_t clause_id = conflict_clause;
+  CfIntVec* touched = &s->analyze_touched;
+  touched->len = 0;
+  int current_level = cf_decision_level(s);
+  bool bump = !s->vmtf;
+  bool mark_used = s->reduce_policy == CF_RED_CADICAL || s->reduce_policy == CF_RED_KISSAT;
+  for (;;) {
+    if (mark_used) cf_bump_reason_clause(s, clause_id);
+    if (s->callback_oom) return false;
+    const int32_t* literals = s->arena + s->clauses[clause_id].offset;
+    uint32_t size = s->clauses[clause_id].size;
+    int32_t pivot_skip = pivot != 0 ? cf_abs_lit(pivot) - 1 : -1;
+    for (uint32_t i = 0; i < size; i++) {
+      int32_t lit = literals[i];
+      int32_t variable = cf_abs_lit(lit) - 1;
+      if (variable == pivot_skip || s->seen.data[variable]) continue;
+      int level = s->info[variable].level;
+      if (level == 0) continue;
+      s->seen.data[variable] = 1;
+      if (!CfIntVec_push(touched, variable)) return false;
+      if (bump) cf_bump_variable(s, variable);
+      if (level == current_level) ++paths;
+      else if (!CfIntVec_push(learned, lit)) return false;
+    }
+    while (trail_index >= 0 && !s->seen.data[cf_abs_lit(s->trail[trail_index]) - 1]) --trail_index;
+    if (trail_index < 0) {
+      for (size_t i = 0; i < touched->len; i++) s->seen.data[touched->data[i]] = 0;
+      s->callback_oom = true; s->terminal_error = true;
+      return false;
+    }
+    pivot = s->trail[trail_index--];
+    int32_t pivot_variable = cf_abs_lit(pivot) - 1;
+    s->seen.data[pivot_variable] = 0;
+    --paths;
+    clause_id = s->info[pivot_variable].reason;
+    if (paths > 0 && clause_id < 0) {
+      for (size_t i = 0; i < touched->len; i++) s->seen.data[touched->data[i]] = 0;
+      s->callback_oom = true; s->terminal_error = true;
+      return false;
+    }
+    if (paths <= 0) break;
+  }
+  learned->data[0] = -pivot;
+  for (size_t i = 0; i < touched->len; i++) s->seen.data[touched->data[i]] = 0;
+  s->stats.learned_literals_before_minimization += learned->len;
+  if (s->clause_minimization && !cf_minimize_learned_clause(s, learned)) return false;
+  if (s->clause_shrinking && !cf_shrink_learned_clause(s, learned)) return false;
+  if (s->clause_minimization && !cf_strengthen_learned_clause_binary(s, learned)) return false;
+  if (!cf_recompute_learned_quality(s, learned, backtrack_level, lbd)) return false;
+  if ((s->vmtf || s->reason_bumping) && !cf_bump_analyzed(s, learned)) return false;
+  return true;
+}
+
+/* ---------- pick branch ---------- */
+static int32_t cf_pick_branch_variable(CfSolver* s) {
+  if (s->vmtf) return cf_vmtf_next_unassigned(s);
+  while (s->heap_len > 0) {
+    int32_t variable = s->heap_storage[0].variable;
+    cf_remove_heap_entry(s, variable);
+    if (cf_variable_value(s, variable) == 0 &&
+        s->variable_active.data[variable] != CF_VAR_INACTIVE)
+      return variable;
+  }
+  for (int32_t v = 0; v < s->variable_count; v++)
+    if (cf_variable_value(s, v) == 0 && s->variable_active.data[v] != CF_VAR_INACTIVE)
+      return v;
+  return -1;
+}
+
+/* ---------- record learned lbd (dynamic restart) ---------- */
+static bool cf_record_learned_lbd(CfSolver* s, int32_t lbd) {
+  if (s->restart_policy != CF_RST_DYNAMIC_LBD) return true;
+  if (s->recent_lbd_window.len == 0) {
+    if (!cf_intvec_resize(&s->recent_lbd_window, 64)) return false;
+  }
+  if (s->global_lbd_samples == 0) s->global_lbd_average = (double)lbd;
+  else {
+    const double kSlow = 16384.0;
+    double alpha = (double)s->global_lbd_samples < kSlow
+                       ? 1.0 / (double)(s->global_lbd_samples + 1)
+                       : 1.0 / kSlow;
+    s->global_lbd_average += alpha * ((double)lbd - s->global_lbd_average);
+  }
+  s->global_lbd_samples++;
+  if (s->recent_lbd_count == s->recent_lbd_window.len)
+    s->recent_lbd_sum -= (uint64_t)s->recent_lbd_window.data[s->recent_lbd_next];
+  else
+    ++s->recent_lbd_count;
+  s->recent_lbd_window.data[s->recent_lbd_next] = lbd;
+  s->recent_lbd_sum += (uint64_t)lbd;
+  s->recent_lbd_next = (s->recent_lbd_next + 1) % s->recent_lbd_window.len;
+  return true;
+}
+
+/* ---------- reduce / GC ---------- */
+static CfStatus cf_garbage_collect(CfSolver* s);
+static CfStatus cf_maybe_garbage_collect(CfSolver* s) {
+  const size_t kClauseBytes = 40;
+  const size_t kHeaderInts = 3;
+  /* Scope metadata counts toward the payload (synsat.cpp:3629-3638):
+   * 40 B per clause while the metadata vector is non-empty. */
+  size_t metadata_per = s->scope_meta_len ? sizeof(CfClauseMeta) : 0;
+  size_t arena_ints = s->arena_len - s->clauses_len * (CF_CLAUSE_HEADER - kHeaderInts);
+  size_t total_bytes = s->clauses_len * kClauseBytes + arena_ints * sizeof(int32_t) +
+                       s->scope_meta_len * sizeof(CfClauseMeta);
+  if (total_bytes == 0) return CF_OK;
+  size_t dead_bytes = s->dead_clause_count * (kClauseBytes + metadata_per) +
+                      s->dead_literal_count * sizeof(int32_t);
+  if (dead_bytes >= (total_bytes + 3) / 4) return cf_garbage_collect(s);
+  return CF_OK;
+}
+
+static int cf_cmp_int_worse(const void* a, const void* b) {
+  int32_t x = *(const int32_t*)a, y = *(const int32_t*)b;
+  const CfClause* cx = &g_sort_ctx->clauses[x];
+  const CfClause* cy = &g_sort_ctx->clauses[y];
+  if (cx->lbd != cy->lbd) return cx->lbd > cy->lbd ? -1 : 1;
+  if (cx->size != cy->size) return cx->size > cy->size ? -1 : 1;
+  return x < y ? -1 : x > y ? 1 : 0;
+}
+static int cf_cmp_candidate_worse(const void* a, const void* b) {
+  const CfReduceCandidate* x = (const CfReduceCandidate*)a;
+  const CfReduceCandidate* y = (const CfReduceCandidate*)b;
+  if (x->tier != y->tier) return x->tier > y->tier ? -1 : 1;
+  if (x->quality != y->quality) return x->quality > y->quality ? -1 : 1;
+  if (x->recent != y->recent) return x->recent < y->recent ? -1 : 1;
+  return x->clause < y->clause ? -1 : x->clause > y->clause ? 1 : 0;
+}
+static int cf_cmp_activity_var(const void* a, const void* b) {
+  int32_t x = *(const int32_t*)a, y = *(const int32_t*)b;
+  double ax = g_sort_ctx->variable_activity.data[x];
+  double ay = g_sort_ctx->variable_activity.data[y];
+  if (ax != ay) return ax > ay ? -1 : 1;
+  return x < y ? -1 : x > y ? 1 : 0;
+}
+
+static CfStatus cf_reduce_database_cadical(CfSolver* s, const uint8_t* locked) {
+  CfIntVec candidates = s->reduce_candidates;
+  candidates.len = 0;
+  CfStatus st = CF_OK;
+  for (size_t i = 0; i < s->live_long_learned.len; i++) {
+    int32_t id = s->live_long_learned.data[i];
+    if (locked[id]) continue;
+    CfClause* clause = &s->clauses[id];
+    uint8_t used = clause->used;
+    if (used) clause->used--;
+    if (clause->lbd <= 2 && used) continue;
+    if (clause->lbd <= 6 && used >= CF_KMAX_USED - 1) continue;
+    if (!CfIntVec_push(&candidates, id)) { st = CF_OOM; break; }
+  }
+  if (st == CF_OK) {
+    bool kissat = s->reduce_policy == CF_RED_KISSAT;
+    double percent = kissat ? 90.0 - 40.0 / log10((double)(s->reduce_round + 1) + 9.0) : 75.0;
+    size_t remove_count =
+        (size_t)((double)candidates.len * percent / 100.0);
+    CfSolver* saved = g_sort_ctx;
+    g_sort_ctx = s;
+    if (candidates.len > 1)
+      qsort(candidates.data, candidates.len, sizeof(int32_t), cf_cmp_int_worse);
+    g_sort_ctx = saved;
+    for (size_t i = 0; i < remove_count; i++) {
+      int32_t id = candidates.data[i];
+      cf_mark_clause_deleted(s, id);
+      s->dead_clause_count++;
+      s->dead_literal_count += s->clauses[id].size;
+      s->active_clause_count--;
+      s->stats.deleted++;
+    }
+    /* erase deleted from live_long_learned (stable) */
+    size_t w = 0;
+    for (size_t i = 0; i < s->live_long_learned.len; i++) {
+      int32_t id = s->live_long_learned.data[i];
+      if (!s->clauses[id].deleted) s->live_long_learned.data[w++] = id;
+    }
+    s->live_long_learned.len = w;
+    if (remove_count != 0) st = cf_maybe_garbage_collect(s);
+  }
+  s->reduce_candidates = candidates;
+  if (st != CF_OK) { s->terminal_error = true; return st; }
+  s->reduce_round++;
+  s->learned_since_reduce = 0;
+  double delta = 25.0 * (sqrt((double)s->stats.conflicts) > 1.0
+                             ? sqrt((double)s->stats.conflicts) : 1.0);
+  double irredundant = (double)s->active_clause_count - (double)s->live_long_learned.len;
+  if (irredundant > 1e5) delta *= log10(irredundant / 1e4);
+  if (s->reduce_policy == CF_RED_KISSAT)
+    delta = 1000.0 * sqrt((double)(s->reduce_round + 1));
+  double d = delta > 1.0 ? delta : 1.0;
+  s->next_reduce_at = (uint64_t)d;
+  return CF_OK;
+}
+
+static CfStatus cf_reduce_database(CfSolver* s) {
+  CfTimer timing = cf_timer_begin(&s->stats.reduce_database_ns, s->phase_timing);
+  CfStatus st = CF_OK;
+  if (!cf_u8vec_resize(&s->reduce_locked, s->clauses_len ? s->clauses_len : 1)) {
+    cf_timer_end(&timing);
+    s->terminal_error = true;
+    return CF_OOM;
+  }
+  memset(s->reduce_locked.data, 0, s->reduce_locked.len);
+  uint8_t* locked = s->reduce_locked.data;
+  for (size_t i = 0; i < s->trail_len; i++) {
+    int32_t reason = s->info[cf_abs_lit(s->trail[i]) - 1].reason;
+    if (reason >= 0 && (size_t)reason < s->clauses_len) locked[reason] = 1;
+  }
+  if (s->reduce_policy == CF_RED_CADICAL || s->reduce_policy == CF_RED_KISSAT) {
+    st = cf_reduce_database_cadical(s, locked);
+    cf_timer_end(&timing);
+    if (st != CF_OK) s->terminal_error = true;
+    return st;
+  }
+  if (s->reduce_policy == CF_RED_SCOPE) {
+    /* synsat.cpp:3327-3333: size metadata to clauses, recompute any entry
+     * whose role_kinds is still 0. Attach/set-policy keep it sized and
+     * computed, so this is a fidelity guard; growth failure is terminal. */
+    if (s->scope_meta_len < s->clauses_len) {
+      void* next_meta = cf_grow_bytes(s->scope_meta, &s->scope_meta_cap,
+                                      s->clauses_len ? s->clauses_len : 1,
+                                      sizeof(CfClauseMeta));
+      if (next_meta == NULL) {
+        cf_timer_end(&timing);
+        s->terminal_error = true;
+        return CF_OOM;
+      }
+      s->scope_meta = (CfClauseMeta*)next_meta;
+      memset(s->scope_meta + s->scope_meta_len, 0,
+             (s->clauses_len - s->scope_meta_len) * sizeof(CfClauseMeta));
+      s->scope_meta_len = s->clauses_len;
+    }
+    for (size_t li = 0; li < s->live_long_learned.len; li++) {
+      int32_t id = s->live_long_learned.data[li];
+      if (s->scope_meta[id].role_kinds == 0) cf_compute_clause_metadata(s, id);
+    }
+  }
+  /* generic path: Lbd / Size / TieredLbd / Scope */
+  CfReduceCandidate* candidates = s->reduce_generic;
+  size_t cand_len = 0, cand_cap = s->reduce_generic_cap;
+  for (size_t li = 0; li < s->live_long_learned.len && st == CF_OK; li++) {
+    int32_t i = s->live_long_learned.data[li];
+    cf_flush_clause_uses(s, i);
+    CfClause* clause = &s->clauses[i];
+    clause->recent_activity *= 0.5;
+    if (locked[i]) continue;
+    if (s->reduce_policy == CF_RED_TIERED_LBD && clause->tier == CF_TIER_CORE) continue;
+    double quality = 0.0;
+    if (s->reduce_policy == CF_RED_SIZE) quality = (double)clause->size;
+    else if (s->reduce_policy == CF_RED_SCOPE) {
+      /* Structural utility (synsat.cpp:3351-3363); larger quality = worse. */
+      const CfClauseMeta* meta = &s->scope_meta[i];
+      const double structural_cost = 1.0 + (double)meta->gate_scope +
+                                     (double)meta->row_scope + (double)meta->role_kinds;
+      const double literal_count = (double)clause->size;
+      double role_concentration = 0.0;
+      for (int r = 0; r < 7; r++) {
+        const double fraction = (double)meta->role_histogram[r] / literal_count;
+        role_concentration += fraction * fraction;
+      }
+      const double utility = (1.0 + clause->recent_activity) /
+                             ((1.0 + (double)clause->lbd) * (1.0 + literal_count) *
+                              structural_cost * (1.0 + role_concentration));
+      quality = -utility;
+    } else {
+      quality = (double)clause->lbd; /* Lbd, TieredLbd */
+    }
+    CfReduceCandidate cand;
+    cand.clause = i;
+    cand.tier = s->reduce_policy == CF_RED_TIERED_LBD ? clause->tier : 0;
+    cand.quality = quality;
+    cand.recent = clause->recent_activity;
+    void* next = cf_grow_bytes(candidates, &cand_cap, cand_len + 1, sizeof(CfReduceCandidate));
+    if (next == NULL) { st = CF_OOM; break; }
+    candidates = (CfReduceCandidate*)next;
+    candidates[cand_len++] = cand;
+  }
+  if (st == CF_OK) {
+    size_t remove_count = cand_len / 2;
+    if (cand_len > 1) qsort(candidates, cand_len, sizeof(CfReduceCandidate), cf_cmp_candidate_worse);
+    for (size_t i = 0; i < remove_count; i++) {
+      int32_t id = candidates[i].clause;
+      cf_mark_clause_deleted(s, id);
+      s->dead_clause_count++;
+      s->dead_literal_count += s->clauses[id].size;
+      s->active_clause_count--;
+      s->stats.deleted++;
+    }
+    size_t w = 0;
+    for (size_t i = 0; i < s->live_long_learned.len; i++) {
+      int32_t id = s->live_long_learned.data[i];
+      if (!s->clauses[id].deleted) s->live_long_learned.data[w++] = id;
+    }
+    s->live_long_learned.len = w;
+    if (remove_count != 0) st = cf_maybe_garbage_collect(s);
+  }
+  s->reduce_generic = candidates;
+  s->reduce_generic_len = cand_len;
+  s->reduce_generic_cap = cand_cap;
+  cf_timer_end(&timing);
+  if (st != CF_OK) { s->terminal_error = true; return st; }
+  s->reduce_round++;
+  s->learned_since_reduce = 0;
+  s->next_reduce_at += s->reduce_increment != 0 ? s->reduce_increment
+                                                : (s->next_reduce_at / 2 > 1 ? s->next_reduce_at / 2 : 1);
+  return CF_OK;
+}
+
+static CfStatus cf_garbage_collect(CfSolver* s) {
+  CfTimer timing = cf_timer_begin(&s->stats.garbage_collect_ns, s->phase_timing);
+  CfStatus st = CF_OK;
+  bool occ_rebuild_failed = false;
+  size_t old_count = s->clauses_len;
+  /* reusable owned scratch (Stage B); synced back at the single exit */
+  int32_t* remap = s->gc_remap;
+  size_t remap_cap = s->gc_remap_cap;
+  {
+    void* next = cf_grow_bytes(remap, &remap_cap, old_count ? old_count : 1, sizeof(int32_t));
+    if (next == NULL) st = CF_OOM; else remap = (int32_t*)next;
+  }
+  CfClause* compact_clauses = s->gc_compact_clauses;
+  size_t compact_clauses_cap = s->gc_compact_clauses_cap;
+  CfClauseMeta* compact_meta = s->gc_compact_meta;
+  size_t compact_meta_cap = s->gc_compact_meta_cap;
+  bool meta_active = s->scope_meta_len > 0;
+  if (meta_active) {
+    void* next = cf_grow_bytes(compact_meta, &compact_meta_cap,
+                               (size_t)s->active_clause_count ? (size_t)s->active_clause_count : 1,
+                               sizeof(CfClauseMeta));
+    if (next == NULL) st = CF_OOM; else compact_meta = (CfClauseMeta*)next;
+  }
+  {
+    void* next = cf_grow_bytes(compact_clauses, &compact_clauses_cap,
+                               (size_t)s->active_clause_count ? (size_t)s->active_clause_count : 1,
+                               sizeof(CfClause));
+    if (next == NULL) st = CF_OOM; else compact_clauses = (CfClause*)next;
+  }
+  CfIntVec compact_literals = s->gc_compact_literals;
+  compact_literals.len = 0;
+  CfIntVec placement = s->gc_placement;
+  placement.len = 0;
+  CfU8Vec placed = s->gc_placed;
+  placed.len = 0;
+  CfIntVec order = s->gc_order;
+  order.len = 0;
+  size_t live_lit_count = 0;
+  if (st == CF_OK) {
+    memset(remap, 0xFF, old_count * sizeof(int32_t));
+    for (size_t i = 0; i < old_count; i++)
+      if (!s->clauses[i].deleted) live_lit_count += CF_CLAUSE_HEADER + s->clauses[i].size;
+    if (!CfIntVec_reserve(&compact_literals, live_lit_count)) st = CF_OOM;
+  }
+  if (st == CF_OK) {
+    /* assign new ids in id order */
+    int32_t next_id = 0;
+    for (size_t old_id = 0; old_id < old_count; old_id++) {
+      if (s->clauses[old_id].deleted) continue;
+      remap[old_id] = next_id;
+      compact_clauses[next_id] = s->clauses[old_id];
+      if (meta_active) compact_meta[next_id] = s->scope_meta[old_id];
+      next_id++;
+    }
+  }
+  if (st == CF_OK) {
+    if (s->arena_watch_order) {
+      if (!cf_u8vec_resize(&placed, old_count)) st = CF_OOM;
+      if (st == CF_OK && s->vmtf) {
+        for (int32_t v = s->vmtf_last; v >= 0; v = s->vmtf_prev.data[v]) {
+          if (!CfIntVec_push(&order, v)) { st = CF_OOM; break; }
+        }
+      }
+      if (st == CF_OK && order.len != (size_t)s->variable_count) {
+        order.len = 0;
+        for (int32_t v = 0; v < s->variable_count; v++)
+          if (!CfIntVec_push(&order, v)) { st = CF_OOM; break; }
+        if (st == CF_OK && order.len > 1) {
+          CfSolver* saved = g_sort_ctx;
+          g_sort_ctx = s;
+          qsort(order.data, order.len, sizeof(int32_t), cf_cmp_activity_var);
+          g_sort_ctx = saved;
+        }
+      }
+      for (int sign = -1; sign <= 1 && st == CF_OK; sign += 2) {
+        for (size_t oi = 0; oi < order.len && st == CF_OK; oi++) {
+          int32_t v = order.data[oi];
+          int32_t likely = s->saved_phase.data[v] >= 0 ? v + 1 : -(v + 1);
+          size_t list_index = (size_t)cf_literal_index_of(-sign * likely);
+          CfClauseList* seg = &s->watch_lists[list_index].clauses;
+          const CfWatcher* list = (seg->capacity & CF_CLAUSE_DIRECT)
+                                      ? seg->u.data
+                                      : s->watcher_pool + seg->u.begin;
+          for (uint32_t wi = 0; wi < seg->size; wi++) {
+            uint32_t ref = list[wi].ref;
+            if (ref < CF_CLAUSE_HEADER || ref >= s->arena_len) continue;
+            int32_t old_id = s->arena[ref - CF_CLAUSE_HEADER];
+            if (old_id < 0 || (size_t)old_id >= old_count) continue;
+            if (placed.data[old_id] || remap[old_id] < 0) continue;
+            placed.data[old_id] = 1;
+            if (!CfIntVec_push(&placement, old_id)) { st = CF_OOM; break; }
+          }
+        }
+      }
+      if (st == CF_OK) {
+        for (size_t old_id = 0; old_id < old_count; old_id++)
+          if (remap[old_id] >= 0 && !placed.data[old_id]) {
+            if (!CfIntVec_push(&placement, (int32_t)old_id)) { st = CF_OOM; break; }
+          }
+      }
+    } else {
+      for (size_t old_id = 0; old_id < old_count; old_id++)
+        if (remap[old_id] >= 0 && !CfIntVec_push(&placement, (int32_t)old_id)) { st = CF_OOM; break; }
+    }
+  }
+  if (st == CF_OK) {
+    for (size_t pi = 0; pi < placement.len; pi++) {
+      int32_t old_id = placement.data[pi];
+      const CfClause* old_clause = &s->clauses[old_id];
+      int32_t new_id = remap[old_id];
+      const int32_t* old_header = s->arena + old_clause->offset - CF_CLAUSE_HEADER;
+      int32_t hdr[4];
+      hdr[0] = new_id; hdr[1] = old_header[1]; hdr[2] = old_header[2]; hdr[3] = old_header[CF_HEADER_USES];
+      /* reserve whole room then store (push per int is fine too) */
+      for (int h = 0; h < 4; h++)
+        if (!CfIntVec_push(&compact_literals, hdr[h])) { st = CF_OOM; break; }
+      if (st != CF_OK) break;
+      compact_clauses[new_id].offset = (uint32_t)compact_literals.len;
+      const int32_t* old_begin = s->arena + old_clause->offset;
+      if (!CfIntVec_reserve(&compact_literals, compact_literals.len + old_clause->size)) { st = CF_OOM; break; }
+      memcpy(compact_literals.data + compact_literals.len, old_begin,
+             old_clause->size * sizeof(int32_t));
+      compact_literals.len += old_clause->size;
+    }
+  }
+  /* validate before mutating */
+  if (st == CF_OK) {
+    for (size_t i = 0; i < s->info_len && st == CF_OK; i++) {
+      int32_t reason = s->info[i].reason;
+      if (reason < 0) continue;
+      if ((size_t)reason >= old_count || remap[reason] < 0) st = CF_CONFIG;
+    }
+    for (size_t i = 0; st == CF_OK && i < s->live_long_learned.len; i++) {
+      int32_t id = s->live_long_learned.data[i];
+      if (id < 0 || (size_t)id >= old_count || remap[id] < 0) st = CF_CONFIG;
+    }
+  }
+  if (st == CF_OK) {
+    /* filter pending root units with deleted clauses */
+    size_t w = 0;
+    for (size_t i = 0; i < s->pending_len; i++) {
+      int32_t old_id = s->pending_root_units[i].clause;
+      if (old_id >= 0 && (size_t)old_id < old_count && remap[old_id] >= 0)
+        s->pending_root_units[w++] = s->pending_root_units[i];
+    }
+    s->pending_len = w;
+    for (size_t i = 0; i < s->info_len; i++)
+      if (s->info[i].reason >= 0) s->info[i].reason = remap[s->info[i].reason];
+    for (size_t i = 0; i < s->live_long_learned.len; i++)
+      s->live_long_learned.data[i] = remap[s->live_long_learned.data[i]];
+    for (size_t i = 0; i < s->pending_len; i++)
+      s->pending_root_units[i].clause = remap[s->pending_root_units[i].clause];
+
+    CfClause* old_clauses = s->clauses;
+    size_t old_clauses_cap = s->clauses_cap;
+    int32_t* old_arena = s->arena;
+    size_t old_arena_len = s->arena_len;
+    (void)old_clauses_cap;
+    s->clauses = compact_clauses;
+    compact_clauses = NULL;
+    compact_clauses_cap = 0;
+    s->clauses_len = (size_t)s->active_clause_count;
+    s->clauses_cap = s->clauses_len ? s->clauses_len : 1;
+    s->arena = compact_literals.data;
+    s->arena_len = compact_literals.len;
+    s->arena_cap = compact_literals.cap;
+    compact_literals.data = NULL;
+    compact_literals.len = 0;
+    compact_literals.cap = 0;
+    s->active_clause_count = (int32_t)s->clauses_len;
+    if (meta_active) {
+      free(s->scope_meta);
+      s->scope_meta = compact_meta;
+      s->scope_meta_len = s->clauses_len;
+      compact_meta = NULL;
+      compact_meta_cap = 0;
+    }
+
+    /* synsat.cpp:3553: clause ids/arena were remapped, so occurrence
+     * lists must be rebuilt from the compacted clauses. Deferred
+     * failure reporting keeps watch compaction below consistent.
+     * Terminal containment (item 8 review): a rebuild failure sets
+     * the sticky callback_oom+terminal_error inside
+     * cf_subocc_rebuild, GC increments are suppressed below, and the
+     * deferred CF_OOM here returns PROP_OOM from every caller
+     * (solve entry rejects terminal_error before any verdict), so no
+     * verdict can be produced from the inconsistent CSR state.
+     * Aborting GC midway instead would leave watch lists pointing at
+     * pre-remap ids, which is strictly worse. */
+    if (s->clause_subsumption && !cf_subocc_rebuild(s)) occ_rebuild_failed = true;
+
+    /* compact watcher lists in place (old arena needed for old ids) */
+    for (size_t list_index = 0; list_index < s->watch_lists_len; list_index++) {
+      CfClauseList* seg = &s->watch_lists[list_index].clauses;
+      if (seg->size == 0) continue;
+      CfWatcher* list = (seg->capacity & CF_CLAUSE_DIRECT) ? seg->u.data
+                                                           : s->watcher_pool + seg->u.begin;
+      int32_t watched_literal = (list_index & 1U)
+          ? (int32_t)(list_index / 2 + 1)
+          : -(int32_t)(list_index / 2 + 1);
+      size_t wr = 0;
+      for (uint32_t rd = 0; rd < seg->size; rd++) {
+        CfWatcher old = list[rd];
+        if (old.ref < CF_CLAUSE_HEADER || old.ref >= old_arena_len) continue;
+        int32_t old_id = old_arena[old.ref - CF_CLAUSE_HEADER];
+        if (old_id < 0 || (size_t)old_id >= old_count) continue;
+        int32_t new_id = remap[old_id];
+        if (new_id < 0) continue;
+        CfClause* clause = &s->clauses[new_id];
+        if (clause->size < 3) continue;
+        const int32_t* literals = s->arena + clause->offset;
+        int32_t other;
+        if (literals[0] == watched_literal) other = literals[1];
+        else if (literals[1] == watched_literal) other = literals[0];
+        else continue;
+        list[wr].ref = clause->offset;
+        list[wr].blocker = other;
+        wr++;
+        s->stats.watcher_clause_remaps++;
+      }
+      seg->size = (uint32_t)wr;
+    }
+    for (size_t list_index = 0; list_index < s->watch_lists_len; list_index++) {
+      CfWatchSegment* seg = &s->watch_lists[list_index].binary;
+      if (seg->size == 0) continue;
+      CfBinaryImplication* list = s->binary_pool + seg->begin;
+      int32_t falsified_literal = (list_index & 1U)
+          ? -(int32_t)(list_index / 2 + 1)
+          : (int32_t)(list_index / 2 + 1);
+      size_t wr = 0;
+      for (uint32_t rd = 0; rd < seg->size; rd++) {
+        CfBinaryImplication old = list[rd];
+        if (old.reason < 0 || (size_t)old.reason >= old_count) continue;
+        int32_t new_id = remap[old.reason];
+        if (new_id < 0) continue;
+        const CfClause* clause = &s->clauses[new_id];
+        if (clause->size != 2) continue;
+        int32_t first = cf_clause_lit(s, new_id, 0);
+        int32_t second = cf_clause_lit(s, new_id, 1);
+        bool forward = -first == falsified_literal && second == old.implied;
+        bool reverse = -second == falsified_literal && first == old.implied;
+        if (!forward && !reverse) continue;
+        list[wr].implied = old.implied;
+        list[wr].reason = new_id;
+        wr++;
+        s->stats.binary_clause_remaps++;
+      }
+      seg->size = (uint32_t)wr;
+    }
+    free(old_clauses);
+    free(old_arena);
+    s->dead_clause_count = 0;
+    s->dead_literal_count = 0;
+    if (occ_rebuild_failed) {
+      st = CF_OOM;
+    } else {
+      s->stats.garbage_collections++;
+      s->stats.clauses_relocated += s->clauses_len;
+    }
+  }
+  s->gc_remap = remap;
+  s->gc_remap_cap = remap_cap;
+  s->gc_compact_clauses = compact_clauses;
+  s->gc_compact_clauses_cap = compact_clauses_cap;
+  s->gc_compact_meta = compact_meta;
+  s->gc_compact_meta_cap = compact_meta_cap;
+  s->gc_compact_literals = compact_literals;
+  s->gc_placement = placement;
+  s->gc_placed = placed;
+  s->gc_order = order;
+  cf_timer_end(&timing);
+  if (st != CF_OK) s->terminal_error = true;
+  return st;
+}
+
+/* ---------- propagate wrapper ---------- */
+int32_t cf_propagate_now(CfSolver* s) {
+  CfTimer timing = cf_timer_begin(&s->stats.propagate_ns, s->phase_timing);
+  int32_t result = cf_propagate(s);
+  cf_timer_end(&timing);
+  return result;
+}
+
+/* ---------- binary implication simplification (synsat.cpp:3685-3759) --- */
+/* CSR binary graph: node = literal_index, edges packed by source node in
+ * clause-id order (same per-node order as the baseline vector-of-vectors
+ * push_back build). BFS excluded-clause/deleted checks read live clause
+ * flags, so clauses simplified earlier in the pass drop out of reach. */
+typedef struct {
+  CfSolver* s;
+  const uint32_t* goff;
+  const int32_t* gtgt;
+  const int32_t* gclause;
+  size_t node_count;
+  size_t edge_total;
+  CfU32Vec* seen;
+  uint32_t stamp;
+  CfIntVec* queue;
+} CfBinGraph;
+static bool cf_reachable_without(CfBinGraph* g, int32_t source, int32_t target,
+                                 int32_t excluded_clause) {
+  CfSolver* s = g->s;
+  if (++g->stamp == 0) {
+    memset(g->seen->data, 0, g->seen->len * sizeof(uint32_t));
+    g->stamp = 1;
+  }
+  g->queue->len = 0;
+  g->seen->data[source] = g->stamp;
+  if (!CfIntVec_push(g->queue, source)) {
+    s->callback_oom = true;
+    s->terminal_error = true;
+    return false;
+  }
+  for (size_t head = 0; head < g->queue->len; head++) {
+    int32_t node = g->queue->data[head];
+    size_t begin = g->goff[node];
+    size_t end = (size_t)node + 1 < g->node_count ? g->goff[node + 1] : g->edge_total;
+    for (size_t e = begin; e < end; e++) {
+      int32_t eclause = g->gclause[e];
+      if (eclause == excluded_clause) continue;
+      if (eclause < 0 || (size_t)eclause >= s->clauses_len ||
+          s->clauses[eclause].deleted)
+        continue;
+      int32_t etarget = g->gtgt[e];
+      if (etarget == target) return true;
+      if (g->seen->data[etarget] != g->stamp) {
+        g->seen->data[etarget] = g->stamp;
+        if (!CfIntVec_push(g->queue, etarget)) {
+          s->callback_oom = true;
+          s->terminal_error = true;
+          return false;
+        }
+      }
+    }
+  }
+  return false;
+}
+static CfStatus cf_simplify_binary_implications(CfSolver* s) {
+  CfU32Vec goff;
+  CfU32Vec gcnt;
+  CfU32Vec seen;
+  CfIntVec gtgt;
+  CfIntVec gclause;
+  CfIntVec queue;
+  CfU8Vec locked;
+  CfStatus st = CF_OK;
+  bool changed = false;
+  size_t node_count = s->watch_lists_len;
+  size_t edge_total = 0;
+  CfBinGraph g;
+  memset(&goff, 0, sizeof(goff));
+  memset(&gcnt, 0, sizeof(gcnt));
+  memset(&seen, 0, sizeof(seen));
+  memset(&gtgt, 0, sizeof(gtgt));
+  memset(&gclause, 0, sizeof(gclause));
+  memset(&queue, 0, sizeof(queue));
+  memset(&locked, 0, sizeof(locked));
+  s->binary_implication_simplification_pending = false;
+  if (!cf_u32vec_resize(&gcnt, node_count ? node_count : 1)) goto oom;
+  for (size_t id = 0; id < s->clauses_len; id++) {
+    const CfClause* clause = &s->clauses[id];
+    if (clause->deleted || clause->size != 2) continue;
+    int32_t first = cf_clause_lit(s, (int32_t)id, 0);
+    int32_t second = cf_clause_lit(s, (int32_t)id, 1);
+    int32_t a = cf_literal_index_of(-first);
+    int32_t b = cf_literal_index_of(-second);
+    /* uint32 overflow guards (item 9; same terminal-error pattern as
+     * the subocc guards): a per-node count or the packed offset
+     * total must never silently truncate above UINT32_MAX. */
+    if (a >= 0 && (size_t)a < node_count) {
+      if (gcnt.data[a] >= UINT32_MAX) goto oom;
+      gcnt.data[a]++;
+    }
+    if (b >= 0 && (size_t)b < node_count) {
+      if (gcnt.data[b] >= UINT32_MAX) goto oom;
+      gcnt.data[b]++;
+    }
+  }
+  if (!cf_u32vec_resize(&goff, node_count ? node_count : 1)) goto oom;
+  for (size_t i = 0; i < node_count; i++) {
+    if (edge_total > (size_t)UINT32_MAX) goto oom;
+    goff.data[i] = (uint32_t)edge_total;
+    edge_total += (size_t)gcnt.data[i];
+  }
+  if (edge_total > (size_t)UINT32_MAX) goto oom;
+  if (!cf_intvec_resize(&gtgt, edge_total ? edge_total : 1)) goto oom;
+  if (!cf_intvec_resize(&gclause, edge_total ? edge_total : 1)) goto oom;
+  if (node_count > 0) memset(gcnt.data, 0, node_count * sizeof(uint32_t));
+  for (size_t id = 0; id < s->clauses_len; id++) {
+    const CfClause* clause = &s->clauses[id];
+    if (clause->deleted || clause->size != 2) continue;
+    int32_t first = cf_clause_lit(s, (int32_t)id, 0);
+    int32_t second = cf_clause_lit(s, (int32_t)id, 1);
+    int32_t a = cf_literal_index_of(-first);
+    int32_t b = cf_literal_index_of(-second);
+    if (a >= 0 && (size_t)a < node_count) {
+      size_t pos = (size_t)goff.data[a] + gcnt.data[a]++;
+      gtgt.data[pos] = cf_literal_index_of(second);
+      gclause.data[pos] = (int32_t)id;
+    }
+    if (b >= 0 && (size_t)b < node_count) {
+      size_t pos = (size_t)goff.data[b] + gcnt.data[b]++;
+      gtgt.data[pos] = cf_literal_index_of(first);
+      gclause.data[pos] = (int32_t)id;
+    }
+  }
+  if (!cf_u32vec_resize(&seen, node_count ? node_count : 1)) goto oom;
+  if (!CfIntVec_reserve(&queue, node_count)) goto oom;
+  if (!cf_u8vec_resize(&locked, s->clauses_len ? s->clauses_len : 1)) goto oom;
+  for (size_t i = 0; i < s->trail_len; i++) {
+    int32_t var = cf_abs_lit(s->trail[i]) - 1;
+    if (var < 0 || (size_t)var >= s->info_len) continue;
+    int32_t reason = s->info[var].reason;
+    if (reason >= 0 && (size_t)reason < s->clauses_len) locked.data[reason] = 1;
+  }
+  g.s = s;
+  g.goff = goff.data;
+  g.gtgt = gtgt.data;
+  g.gclause = gclause.data;
+  g.node_count = node_count;
+  g.edge_total = edge_total;
+  g.seen = &seen;
+  g.stamp = 0;
+  g.queue = &queue;
+  for (size_t id = 0; id < s->clauses_len; id++) {
+    const CfClause* clause = &s->clauses[id];
+    if (clause->deleted || clause->size != 2 || locked.data[id] || clause->native_reason)
+      continue;
+    int32_t first = cf_clause_lit(s, (int32_t)id, 0);
+    int32_t second = cf_clause_lit(s, (int32_t)id, 1);
+    uint32_t csize = clause->size;
+    bool reach = cf_reachable_without(&g, cf_literal_index_of(-first),
+                                      cf_literal_index_of(second), (int32_t)id);
+    if (s->terminal_error) goto oom;
+    if (!reach)
+      reach = cf_reachable_without(&g, cf_literal_index_of(-second),
+                                   cf_literal_index_of(first), (int32_t)id);
+    if (s->terminal_error) goto oom;
+    if (reach) {
+      /* LRUP deletion recording omitted (no proof mode in cfull). */
+      cf_mark_clause_deleted(s, (int32_t)id);
+      s->dead_clause_count++;
+      s->dead_literal_count += csize;
+      s->active_clause_count--;
+      s->stats.binary_clauses_simplified++;
+      changed = true;
+    }
+  }
+  CfU32Vec_free(&goff);
+  CfU32Vec_free(&gcnt);
+  CfU32Vec_free(&seen);
+  CfIntVec_free(&gtgt);
+  CfIntVec_free(&gclause);
+  CfIntVec_free(&queue);
+  CfU8Vec_free(&locked);
+  if (changed) st = cf_garbage_collect(s);
+  return st;
+oom:
+  CfU32Vec_free(&goff);
+  CfU32Vec_free(&gcnt);
+  CfU32Vec_free(&seen);
+  CfIntVec_free(&gtgt);
+  CfIntVec_free(&gclause);
+  CfIntVec_free(&queue);
+  CfU8Vec_free(&locked);
+  s->callback_oom = true;
+  s->terminal_error = true;
+  return CF_OOM;
+}
+
+/* ---------- solve ---------- */
+static int cf_solve_internal(CfSolver* s) {
+  s->model.len = 0;
+  if (s->terminal_error) return CF_PROP_OOM;
+  if (!s->consistent) { s->last_result = CF_RESULT_UNSAT; return CF_RESULT_UNSAT; }
+  cf_cancel_until(s, 0);
+  if (s->binary_implication_simplification &&
+      s->binary_implication_simplification_pending) {
+    CfStatus sst = cf_simplify_binary_implications(s);
+    if (sst == CF_OOM) return CF_PROP_OOM;
+    if (sst != CF_OK) return CF_PROP_CONFIG;
+  }
+  uint64_t start_conflicts = s->stats.conflicts;
+  uint64_t start_propagations = s->stats.propagations;
+  int32_t conflict = cf_propagate_now(s);
+  if (conflict == CF_ABORTED) return CF_RESULT_UNKNOWN;
+  if (conflict == CF_PROP_OOM) return CF_PROP_OOM;
+  if (conflict >= 0) {
+    if (s->terminal_error || s->callback_oom) return CF_PROP_OOM;
+    s->consistent = false;
+    s->last_result = CF_RESULT_UNSAT;
+    return CF_RESULT_UNSAT;
+  }
+  const int assumption_level = cf_decision_level(s);
+  s->conflicts_since_restart = 0;
+  for (;;) {
+    if (cf_solver_is_interrupted(s)) { cf_cancel_until(s, 0); return CF_RESULT_UNKNOWN; }
+    conflict = cf_propagate_now(s);
+    if (conflict == CF_ABORTED) { cf_cancel_until(s, 0); return CF_RESULT_UNKNOWN; }
+    if (conflict == CF_PROP_OOM) return CF_PROP_OOM;
+    if (conflict >= 0) {
+      s->stats.conflicts++;
+      s->conflicts_since_restart++;
+      cf_note_clause_use(s, conflict);
+      if (s->callback_oom || s->terminal_error) return CF_PROP_OOM;
+      if (cf_decision_level(s) <= assumption_level) {
+        bool root_conflict = cf_decision_level(s) == 0;
+        cf_cancel_until(s, 0);
+        s->last_result = CF_RESULT_UNSAT;
+        if (root_conflict) s->consistent = false;
+        return CF_RESULT_UNSAT;
+      }
+      if (s->diag_excursion_pending) s->diag_excursion_conflicts++;
+      int32_t backtrack_level = 0, lbd = 0;
+      s->callback_oom = false;
+      if (!cf_analyze(s, conflict, &s->learned_scratch, &backtrack_level, &lbd))
+        return CF_PROP_OOM;
+      if (s->diag_excursion_pending && s->diag_excursion_conflicts == 1) {
+        s->stats.sc_learned++;
+        s->stats.sc_learned_lbd_sum += (uint64_t)lbd;
+      } else if (s->diag_excursion_pending && s->diag_excursion_conflicts >= 2) {
+        s->stats.mc_learned++;
+        s->stats.mc_learned_lbd_sum += (uint64_t)lbd;
+      }
+      if (s->mode_switching) {
+        cf_update_target_phases(s);
+        if (s->stable) s->stats.stable_conflicts++;
+        if (s->vmtf) s->stats.focused_vmtf_conflicts++;
+      }
+      int bt = backtrack_level > assumption_level ? backtrack_level : assumption_level;
+      cf_cancel_until(s, bt);
+      /* learned scratch may have been invalidated by cancel? No: trail
+       * cancel does not touch learned_scratch. */
+      int32_t learned_id = cf_attach_clause(s, s->learned_scratch.data,
+                                            s->learned_scratch.len, true, lbd, true);
+      if (learned_id < 0) return CF_PROP_OOM;
+      if (!cf_record_learned_lbd(s, lbd)) return CF_PROP_OOM;
+      int32_t asserting = cf_clause_lit(s, learned_id, 0);
+      if (cf_clause_size(s, learned_id) == 1 && cf_decision_level(s) > 0) {
+        CfPendingUnit unit;
+        unit.lit = asserting;
+        unit.clause = learned_id;
+        void* next = cf_grow_bytes(s->pending_root_units, &s->pending_cap,
+                                   s->pending_len + 1, sizeof(CfPendingUnit));
+        if (next == NULL) { s->terminal_error = true; return CF_PROP_OOM; }
+        s->pending_root_units = (CfPendingUnit*)next;
+        s->pending_root_units[s->pending_len++] = unit;
+      }
+      if (!cf_enqueue(s, asserting, learned_id)) {
+        if (s->terminal_error || s->callback_oom) return CF_PROP_OOM;
+        cf_cancel_until(s, 0);
+        s->last_result = CF_RESULT_UNSAT;
+        return CF_RESULT_UNSAT;
+      }
+      if (s->callback_oom || s->terminal_error) return CF_PROP_OOM;
+      cf_decay_activities(s);
+      if (s->learned_since_reduce >= s->next_reduce_at) {
+        CfStatus rst = cf_reduce_database(s);
+        if (rst != CF_OK) return rst == CF_OOM ? CF_PROP_OOM : CF_PROP_CONFIG;
+      }
+      bool stable_restart = s->mode_switching && s->stable &&
+                            s->conflicts_since_restart >= s->stable_restart_interval;
+      bool dynamic_restart = !s->mode_switching && s->restart_policy == CF_RST_DYNAMIC_LBD &&
+          s->conflicts_since_restart >= s->dynamic_restart_min_conflicts &&
+          s->recent_lbd_count == s->recent_lbd_window.len && s->recent_lbd_window.len > 0 &&
+          (double)s->recent_lbd_sum / (double)s->recent_lbd_count >
+              1.25 * s->global_lbd_average;
+      bool scheduled_restart = !s->mode_switching && !s->vmtf &&
+                               s->restart_policy != CF_RST_DYNAMIC_LBD &&
+                               s->conflicts_since_restart >= s->restart_interval;
+      bool focused_restart = false;
+      bool restarted = false;
+      if (s->vmtf || (s->mode_switching && !s->stable)) {
+        s->glue_samples++;
+        double n = (double)s->glue_samples;
+        double fast_alpha = 1.0 / 33.0 > 1.0 / n ? 1.0 / 33.0 : 1.0 / n;
+        double slow_alpha = 1e-5 > 1.0 / n ? 1e-5 : 1.0 / n;
+        s->glue_fast += fast_alpha * ((double)lbd - s->glue_fast);
+        s->glue_slow += slow_alpha * ((double)lbd - s->glue_slow);
+        focused_restart = s->conflicts_since_restart >= 2 && s->glue_fast > 1.10 * s->glue_slow;
+      }
+      if (focused_restart) {
+        restarted = true;
+        cf_cancel_until(s, cf_reuse_trail_level(s, assumption_level));
+        s->stats.restarts++;
+        s->conflicts_since_restart = 0;
+      } else if (stable_restart) {
+        restarted = true;
+        cf_cancel_until(s, cf_reuse_trail_level(s, assumption_level));
+        s->stats.restarts++;
+        s->conflicts_since_restart = 0;
+        s->stable_luby_index++;
+        uint64_t factor = cf_luby_value(s->stable_luby_index);
+        s->stable_restart_interval = 1024 * (factor < 1024 ? factor : 1024);
+      } else if (!s->vmtf && (dynamic_restart || scheduled_restart)) {
+        restarted = true;
+        cf_cancel_until(s, cf_reuse_trail_level(s, assumption_level));
+        s->stats.restarts++;
+        s->conflicts_since_restart = 0;
+        if (s->restart_policy == CF_RST_LUBY) {
+          s->restart_index++;
+          uint64_t factor = cf_luby_value(s->restart_index);
+          s->restart_interval = factor > UINT64_MAX / 100 ? UINT64_MAX : 100 * factor;
+        } else {
+          uint64_t half = s->restart_interval / 2;
+          s->restart_interval += half > 100 ? half : 100;
+        }
+      }
+      if (restarted && s->mode_switching) cf_maybe_switch_mode_or_rephase(s, assumption_level);
+      /* synsat.cpp:4235-4242 seeded cold restart at this post-conflict
+       * point (after mode-switch, before limits); inert unless seeded. */
+      if (s->seed != 0 && s->cold_restart_interval > 0 &&
+          s->stats.conflicts >= s->next_cold_restart_at) {
+        cf_cold_restart_forget_order(s);
+        s->next_cold_restart_at =
+            s->stats.conflicts > UINT64_MAX - s->cold_restart_interval
+                ? UINT64_MAX
+                : s->stats.conflicts + s->cold_restart_interval;
+      }
+      if ((s->conflict_limit && s->stats.conflicts - start_conflicts >= s->conflict_limit) ||
+          (s->propagation_limit && s->stats.propagations - start_propagations >= s->propagation_limit)) {
+        cf_cancel_until(s, 0);
+        return CF_RESULT_UNKNOWN;
+      }
+      continue;
+    }
+    if ((s->conflict_limit && s->stats.conflicts - start_conflicts >= s->conflict_limit) ||
+        (s->propagation_limit && s->stats.propagations - start_propagations >= s->propagation_limit)) {
+      cf_cancel_until(s, 0);
+      return CF_RESULT_UNKNOWN;
+    }
+    int32_t variable = cf_pick_branch_variable(s);
+    if (variable < 0) {
+      if (s->terminal_error || s->callback_oom) return CF_PROP_OOM;
+      if (!cf_intvec_resize(&s->model, (size_t)s->variable_count)) return CF_PROP_OOM;
+      for (int32_t v = 0; v < s->variable_count; v++)
+        s->model.data[v] = cf_variable_value(s, v) > 0 ? v + 1 : -(v + 1);
+      cf_cancel_until(s, 0);
+      s->last_result = CF_RESULT_SAT;
+      return CF_RESULT_SAT;
+    }
+    cf_diag_finalize_excursion(s);
+    s->diag_excursion_pending = true;
+    s->diag_excursion_conflicts = 0;
+    s->stats.decisions++;
+    if (!cf_new_decision_level_bool(s)) return CF_PROP_OOM;
+    int8_t target = s->stable ? s->target_phase.data[variable] : 0;
+    int8_t phase = target ? target : s->saved_phase.data[variable];
+    int32_t decision = phase >= 0 ? variable + 1 : -(variable + 1);
+    if (!cf_enqueue(s, decision, -1)) return CF_PROP_OOM;
+  }
+}
+
+int cf_solve(CfSolver* s) {
+  if (s->terminal_error) return CF_PROP_OOM;
+  if (!s->diag_timing_active) {
+    s->diag_timing_active = true;
+    s->diag_segment_start_ns = cf_now_ns();
+    s->diag_segment_conflicts = s->stats.conflicts;
+    s->diag_segment_propagations = s->stats.propagations;
+  }
+  int result = cf_solve_internal(s);
+  cf_diag_flush(s);
+  s->diag_timing_active = false;
+  cf_diag_finalize_excursion(s);
+  return result;
+}
+
+/* ---------- test hooks ---------- */
+int32_t cf_attach_clause_pub(CfSolver* s, const int32_t* lits, size_t n) {
+  return cf_attach_clause(s, lits, n, false, 0, true);
+}
+uint64_t cf_luby_value_pub(uint64_t index) { return cf_luby_value(index); }
+int cf_normalize_pub(const int32_t* input, size_t n, CfIntVec* out) {
+  return cf_normalize_input(input, n, out);
+}
+int32_t cf_pick_branch_pub(CfSolver* s) { return cf_pick_branch_variable(s); }
+void cf_bump_variable_pub(CfSolver* s, int32_t variable) { cf_bump_variable(s, variable); }
+
+/* ---------- configure / lifecycle ---------- */
+static CfStatus cf_set_reduce_policy(CfSolver* s, CfReducePolicy policy) {
+  cf_flush_all_clause_uses(s);
+  s->reduce_policy = policy;
+  if (policy == CF_RED_CADICAL) s->next_reduce_at = 300;
+  if (policy == CF_RED_KISSAT) s->next_reduce_at = 1000;
+  if (policy == CF_RED_SCOPE) {
+    /* synsat.cpp:1128-1131: size metadata to clauses and compute each. */
+    void* next = cf_grow_bytes(s->scope_meta, &s->scope_meta_cap,
+                               s->clauses_len ? s->clauses_len : 1,
+                               sizeof(CfClauseMeta));
+    if (next == NULL) {
+      s->callback_oom = true;
+      s->terminal_error = true;
+      return CF_OOM;
+    }
+    s->scope_meta = (CfClauseMeta*)next;
+    s->scope_meta_len = s->clauses_len;
+    for (size_t id = 0; id < s->clauses_len; id++)
+      cf_compute_clause_metadata(s, (int32_t)id);
+  } else {
+    s->scope_meta_len = 0;
+  }
+  return CF_OK;
+}
+static void cf_set_restart_policy(CfSolver* s, CfRestartPolicy policy) {
+  s->restart_policy = policy;
+  s->restart_index = 1;
+  s->restart_interval = 100;
+  s->recent_lbd_window.len = 0;
+  s->recent_lbd_next = 0;
+  s->recent_lbd_count = 0;
+  s->recent_lbd_sum = 0;
+  s->global_lbd_average = 0.0;
+  s->global_lbd_samples = 0;
+}
+/* synsat.cpp:1158-1182 set_seed / set_cold_restart_interval (saturating
+ * re-arm from current conflicts; seed 0 / interval 0 disarms). */
+static void cf_set_seed(CfSolver* s, uint64_t seed) {
+  s->seed = seed;
+  cf_mt64_seed(&s->rng, seed);
+  if (seed != 0 && s->cold_restart_interval > 0) {
+    s->next_cold_restart_at =
+        s->stats.conflicts > UINT64_MAX - s->cold_restart_interval
+            ? UINT64_MAX
+            : s->stats.conflicts + s->cold_restart_interval;
+  } else if (seed == 0) {
+    s->next_cold_restart_at = 0;
+  }
+}
+static void cf_set_cold_restart_interval(CfSolver* s, uint64_t conflicts) {
+  s->cold_restart_interval = conflicts;
+  if (conflicts > 0 && s->seed != 0) {
+    s->next_cold_restart_at =
+        s->stats.conflicts > UINT64_MAX - conflicts
+            ? UINT64_MAX
+            : s->stats.conflicts + conflicts;
+  } else if (conflicts == 0) {
+    s->next_cold_restart_at = 0;
+  }
+}
+static void cf_set_decision_heuristic(CfSolver* s, bool vmtf) {
+  s->vmtf = vmtf;
+  s->vmtf_search = s->vmtf_last;
+}
+static void cf_set_mode_switching(CfSolver* s, bool enabled) {
+  s->mode_switching = enabled;
+  s->stable = false;
+  if (enabled) {
+    s->stable = s->mode_stable_only;
+    s->vmtf = !s->stable && s->mode_focused_vmtf;
+    s->vmtf_search = s->vmtf_last;
+    s->mode_start_conflicts = s->stats.conflicts;
+    s->mode_start_propagations = s->stats.propagations;
+    s->next_rephase_at = s->stats.conflicts + 1000;
+  }
+}
+
+CfStatus cf_configure(CfSolver* s, const CfOptions* o) {
+  /* Status contract: any sub-call allocation failure surfaces as CF_OOM
+   * (never CF_OK with the sticky terminal_error set). The only allocating
+   * setters on this path are cf_set_reduce_policy (SCOPE metadata grow)
+   * and cf_set_clause_subsumption (subocc rebuild); the remaining setters
+   * (restart/decision/mode/seed/cold-restart/binary-implication) perform
+   * no allocation and cannot set terminal_error. */
+  if (cf_set_reduce_policy(s, o->reduce_policy) != CF_OK) return CF_OOM;
+  if (s->terminal_error) return CF_OOM;
+  if (o->reduce_interval) {
+    if (o->reduce_policy != CF_RED_CADICAL && o->reduce_policy != CF_RED_KISSAT)
+      s->next_reduce_at = o->reduce_interval > 1 ? o->reduce_interval : 1;
+  }
+  if (o->reduce_increment) s->reduce_increment = o->reduce_increment;
+  s->arena_watch_order = o->arena_watch_order != 0;
+  s->trail_reuse = o->trail_reuse != 0;
+  cf_set_restart_policy(s, o->restart_policy);
+  s->initial_polarity_positive = o->initial_polarity_positive != 0;
+  {
+    int8_t phase = s->initial_polarity_positive ? 1 : -1;
+    for (size_t i = 0; i < s->saved_phase.len; i++) s->saved_phase.data[i] = phase;
+  }
+  if (o->vmtf) cf_set_decision_heuristic(s, true);
+  s->reason_bumping = o->reason_bumping != 0;
+  s->clause_minimization = o->clause_minimization != 0;
+  /* Baseline configure order (main.cpp:3120-3124): synthesis ->
+   * subsumption -> binsimp -> blocking -> shrinking (item 10; the
+   * setters are independent, so this is audit cleanliness with zero
+   * observable change on success. clause_minimization above has no
+   * baseline configure counterpart. On subsumption rebuild failure
+   * the sticky terminal error is set inside the rebuild, so the
+   * not-yet-assigned blocking/shrinking fields are never observable
+   * through a verdict.) */
+  if (!cf_set_clause_subsumption(s, o->clause_subsumption != 0)) return CF_OOM;
+  cf_set_binary_implication_simplification(s, o->binary_implication_simplification != 0);
+  s->blocking_literals = o->blocking_literals != 0;
+  s->clause_shrinking = o->clause_shrinking != 0;
+  s->binary_strengthening = o->binary_strengthening;
+  s->rephase_kissat = o->rephase_kissat != 0;
+  if (o->mode_switching) {
+    s->mode_focused_vmtf = o->mode_focused_vmtf != 0;
+    s->mode_stable_only = o->mode_stable_only != 0;
+    cf_set_mode_switching(s, true);
+    if (!o->mode_focused_vmtf && o->first_mode_phase_conflicts)
+      s->mode_conflicts = o->first_mode_phase_conflicts > 1 ? o->first_mode_phase_conflicts : 1;
+  }
+  if (o->vmtf) cf_set_decision_heuristic(s, true);
+  /* main.cpp:3143-3144: seed then cold-restart interval, only if nonzero */
+  if (o->seed) cf_set_seed(s, o->seed);
+  if (o->cold_restart_interval)
+    cf_set_cold_restart_interval(s, o->cold_restart_interval);
+  if (o->conflict_limit || o->propagation_limit) {
+    s->conflict_limit = o->conflict_limit;
+    s->propagation_limit = o->propagation_limit;
+  }
+  s->phase_timing = o->phase_timing != 0;
+  if (s->phase_timing) s->stats.phase_timing_enabled = 1;
+  /* Final guard: no setter group above may leave a sticky terminal error
+   * behind a CF_OK return. */
+  if (s->terminal_error) return CF_OOM;
+  return CF_OK;
+}
+
+/* synsat.cpp:1969 set_initial_phases: validate entries, store pending,
+ * apply nonzero entries to the existing saved_phase prefix. */
+CfStatus cf_set_initial_phases(CfSolver* s, const int8_t* phases, size_t n) {
+  size_t i, count;
+  if (s == NULL) return CF_INVALID;
+  if (n > 0 && phases == NULL) return CF_INVALID;
+  for (i = 0; i < n; i++)
+    if (phases[i] < -1 || phases[i] > 1) return CF_INVALID;
+  if (!CfI8Vec_reserve(&s->initial_phases, n)) {
+    s->terminal_error = true;
+    return CF_OOM;
+  }
+  if (n > 0) memcpy(s->initial_phases.data, phases, n);
+  s->initial_phases.len = n;
+  count = n < s->saved_phase.len ? n : s->saved_phase.len;
+  for (i = 0; i < count; i++)
+    if (phases[i] != 0) s->saved_phase.data[i] = phases[i];
+  return CF_OK;
+}
+
+CfSolver* cf_new(void) {
+  CfSolver* s = (CfSolver*)cfp_calloc(1, sizeof(CfSolver));
+  if (s == NULL) return NULL;
+#if !defined(_WIN32)
+  atomic_init(&s->interrupted, 0);
+#endif
+  s->consistent = true;
+  s->reduce_policy = CF_RED_LBD;
+  s->restart_policy = CF_RST_GEOMETRIC;
+  s->blocking_literals = true;
+  s->clause_minimization = true;
+  s->binary_strengthening.max_size = 0xFFFFFFFFu;
+  s->binary_strengthening.max_lbd = 0xFFFFFFFFu;
+  s->binary_strengthening.max_scans = 0xFFFFFFFFFFFFFFFFull;
+  s->initial_polarity_positive = true;
+  s->arena_watch_order = true;
+  s->variable_increment = 1.0;
+  s->next_reduce_at = 2000;
+  s->restart_interval = 100;
+  s->restart_index = 1;
+  s->dynamic_restart_min_conflicts = 50;
+  s->mode_focused_vmtf = true;
+  s->mode_conflicts = 1000;
+  s->stable_luby_index = 1;
+  s->stable_restart_interval = 1024;
+  s->next_rephase_at = 1000;
+  s->vmtf_first = -1;
+  s->vmtf_last = -1;
+  s->vmtf_search = -1;
+  s->vivify_ignore_ref = UINT32_MAX;
+  s->literal_marks.len = 0;
+  return s;
+}
+
+void cf_free(CfSolver* s) {
+  if (s == NULL) return;
+  if (s->watch_lists != NULL) {
+    for (size_t i = 0; i < s->watch_lists_len; i++)
+      if ((s->watch_lists[i].clauses.capacity & CF_CLAUSE_DIRECT) != 0)
+        free(s->watch_lists[i].clauses.u.data);
+  }
+  free(s->watch_lists);
+  free(s->clauses);
+  free(s->arena);
+  CfIntVec_free(&s->live_long_learned);
+  CfIntVec_free(&s->minimize_membership);
+  CfU8Vec_free(&s->literal_marks);
+  CfU32Vec_free(&s->minimize_visit);
+  CfIntVec_free(&s->analyze_touched);
+  CfIntVec_free(&s->learned_scratch);
+  CfIntVec_free(&s->minimize_stack);
+  CfIntVec_free(&s->minimize_visited);
+  CfIntVec_free(&s->minimize_removed);
+  CfIntVec_free(&s->minimize_order);
+  CfU8Vec_free(&s->shrink_mark);
+  CfIntVec_free(&s->shrink_marked);
+  CfIntVec_free(&s->shrink_level_vals);
+  CfIntVec_free(&s->shrink_level_idx);
+  CfIntVec_free(&s->shrink_variables);
+  CfIntVec_free(&s->add_clause_scratch);
+  free(s->pending_root_units);
+  free(s->binary_pool);
+  free(s->watcher_pool);
+  free(s->value_storage);
+  free(s->info);
+  free(s->trail);
+  free(s->trail_limits);
+  CfU8Vec_free(&s->seen);
+  CfU32Vec_free(&s->level_seen);
+  CfDoubleVec_free(&s->variable_activity);
+  CfIntVec_free(&s->heap_position);
+  CfI8Vec_free(&s->saved_phase);
+  CfI8Vec_free(&s->target_phase);
+  CfI8Vec_free(&s->best_phase);
+  CfI8Vec_free(&s->initial_phases);
+  CfU8Vec_free(&s->variable_active);
+  CfIntVec_free(&s->assumption_by_level);
+  CfIntVec_free(&s->model);
+  CfIntVec_free(&s->vmtf_prev);
+  CfIntVec_free(&s->vmtf_next);
+  CfU64Vec_free(&s->vmtf_stamp);
+  free(s->heap_storage);
+  CfIntVec_free(&s->recent_lbd_window);
+  CfU8Vec_free(&s->reduce_locked);
+  CfIntVec_free(&s->reduce_candidates);
+  free(s->reduce_generic);
+  free(s->scope_meta);
+  free(s->gc_compact_meta);
+  free(s->gc_remap);
+  free(s->gc_compact_clauses);
+  CfIntVec_free(&s->gc_compact_literals);
+  CfIntVec_free(&s->gc_placement);
+  CfIntVec_free(&s->gc_order);
+  CfU8Vec_free(&s->gc_placed);
+  free(s->subocc_offsets);
+  free(s->subocc_counts);
+  free(s->subocc_caps);
+  free(s->subocc_entries);
+  free(s);
+}
+
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif

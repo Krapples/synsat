@@ -30,10 +30,33 @@
 .PARAMETER SkipTests
   Configure and build only; do not run CTest.
 
+.PARAMETER NoCfull
+  Opt out of the cfull C solver: forwards -DSYNSAT_CFULL=OFF. By default
+  (omitted) the CMake default SYNSAT_CFULL=ON applies and both synsat
+  and synsat_cfull are built; existing invocations are unchanged apart
+  from the additional cfull targets.
+
 .PARAMETER WithXz
   Enable native .xz input: forwards -DSYNSAT_WITH_XZ=ON (off by default;
   SYNSAT_WITH_XZ stays default OFF in CMake). Requires liblzma at
   configure time, typically via -XzToolchainFile (e.g. vcpkg).
+
+.PARAMETER ClangCl
+  Optional path to clang-cl.exe. When given, CMake configures with
+  clang-cl for both C and C++ (propagate.c is C17 on MSVC cl and on
+  clang-cl alike); MSVC cl stays the default when omitted.
+
+.PARAMETER ClangPgoProfile
+  Optional path to a clang PGO profile (.profdata) for an opt-in
+  clang-cl -O2 + PGO build (arm C6; requires -ClangCl). The profile is
+  copied into the build directory as default.profdata after configure
+  and the Release flags become -O2 -fprofile-use -fprofile-correction
+  (linker -fprofile-use), matching the measured recipe. Train the
+  profile with an instrumented (-fprofile-generate) build of the same
+  tree: run representative CNFs twice under
+  LLVM_PROFILE_FILE=<dir>/synsat-%p.profraw, then
+  llvm-profdata merge -output=<profile> <dir>/*.profraw. The default
+  MSVC build is unchanged when this parameter is omitted.
 
 .PARAMETER XzToolchainFile
   Optional CMake toolchain file, forwarded as
@@ -57,8 +80,11 @@ param(
   [string]$Config = 'Release',
   [int]$Jobs = 0,
   [switch]$SkipTests,
+  [switch]$NoCfull,
   [switch]$WithXz,
-  [string]$XzToolchainFile = ''
+  [string]$XzToolchainFile = '',
+  [string]$ClangCl = '',
+  [string]$ClangPgoProfile = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -70,6 +96,23 @@ if ([string]::IsNullOrWhiteSpace($Config)) {
 }
 if ($Jobs -lt 0) {
   throw 'build.ps1: -Jobs must be greater than or equal to 0.'
+}
+
+if (-not [string]::IsNullOrWhiteSpace($ClangCl)) {
+  if (-not (Test-Path -LiteralPath $ClangCl -PathType Leaf)) {
+    throw "build.ps1: -ClangCl not found: $ClangCl (pass the path to clang-cl.exe)."
+  }
+  $ClangCl = [System.IO.Path]::GetFullPath($ClangCl)
+}
+
+if (-not [string]::IsNullOrWhiteSpace($ClangPgoProfile)) {
+  if ([string]::IsNullOrWhiteSpace($ClangCl)) {
+    throw "build.ps1: -ClangPgoProfile requires -ClangCl (pass the path to clang-cl.exe)."
+  }
+  if (-not (Test-Path -LiteralPath $ClangPgoProfile -PathType Leaf)) {
+    throw "build.ps1: -ClangPgoProfile not found: $ClangPgoProfile (pass the path to a merged .profdata file)."
+  }
+  $ClangPgoProfile = [System.IO.Path]::GetFullPath($ClangPgoProfile)
 }
 
 $xzToolchainFileFull = $null
@@ -212,12 +255,27 @@ Write-Host "build.ps1: Config      : $Config"
 if ($WithXz) {
   Write-Host 'build.ps1: SYNSAT_WITH_XZ: ON'
 }
+if ($NoCfull) {
+  Write-Host 'build.ps1: SYNSAT_CFULL: OFF (-NoCfull)'
+}
 if ($xzToolchainFileFull) {
   Write-Host "build.ps1: Toolchain   : $xzToolchainFileFull"
 }
 
 $configureArgs = @('-S', $repoRoot, '-B', $buildDirFull, '-G', 'Ninja', "-DCMAKE_BUILD_TYPE=$Config")
+if ($ClangCl) {
+  $configureArgs += "-DCMAKE_C_COMPILER=$ClangCl"
+  $configureArgs += "-DCMAKE_CXX_COMPILER=$ClangCl"
+  Write-Host "build.ps1: clang-cl    : $ClangCl"
+}
+if ($ClangPgoProfile) {
+  $configureArgs += '-DCMAKE_CXX_FLAGS_RELEASE=-O2 -DNDEBUG -fprofile-use -fprofile-correction'
+  $configureArgs += '-DCMAKE_C_FLAGS_RELEASE=-O2 -DNDEBUG -fprofile-use -fprofile-correction'
+  $configureArgs += '-DCMAKE_EXE_LINKER_FLAGS_RELEASE=-fprofile-use'
+  Write-Host "build.ps1: clang PGO   : $ClangPgoProfile"
+}
 if ($WithXz) { $configureArgs += '-DSYNSAT_WITH_XZ=ON' }
+if ($NoCfull) { $configureArgs += '-DSYNSAT_CFULL=OFF' }
 if ($xzToolchainFileFull) { $configureArgs += "-DCMAKE_TOOLCHAIN_FILE=$xzToolchainFileFull" }
 # vcpkg.cmake takes the triplet from the cache variable, not the
 # environment; forward VCPKG_TARGET_TRIPLET when the caller set it.
@@ -228,6 +286,9 @@ if (-not [string]::IsNullOrWhiteSpace($env:VCPKG_TARGET_TRIPLET)) {
 & $cmakeExe @configureArgs
 if ($LASTEXITCODE -ne 0) {
   throw "build.ps1: CMake configure failed with exit code $LASTEXITCODE."
+}
+if ($ClangPgoProfile) {
+  Copy-Item -LiteralPath $ClangPgoProfile -Destination (Join-Path $buildDirFull 'default.profdata') -Force
 }
 
 $buildArgs = @('--build', $buildDirFull)
