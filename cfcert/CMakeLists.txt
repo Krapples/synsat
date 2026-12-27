@@ -32,6 +32,8 @@ add_library(cfcert_lib STATIC
   cf_util.c
   cf_lrup.c
   cf_lrup_binary.c
+  cf_lrup_log.c
+  cf_cube.c
   cf_drup.c
   cf_math.c
   ../cfull/cf_dimacs.c
@@ -73,6 +75,15 @@ add_executable(lrup_binary_cf cf_lrup_binary_main.c)
 target_link_libraries(lrup_binary_cf PRIVATE cfcert_lib)
 set_target_properties(lrup_binary_cf PROPERTIES
   OUTPUT_NAME lrup_binary_cf
+  INTERPROCEDURAL_OPTIMIZATION OFF
+)
+
+# Transition output name: cube_certificate_cf, so the C++ cube_certificate
+# target keeps its name until the C++ checkers go.
+add_executable(cube_certificate_cf cf_cube_check_main.c)
+target_link_libraries(cube_certificate_cf PRIVATE cfcert_lib)
+set_target_properties(cube_certificate_cf PROPERTIES
+  OUTPUT_NAME cube_certificate_cf
   INTERPROCEDURAL_OPTIMIZATION OFF
 )
 
@@ -175,6 +186,20 @@ if(BUILD_TESTING)
   )
   add_test(NAME test_cfcert_math_store COMMAND test_cfcert_math_store)
   set_tests_properties(test_cfcert_math_store PROPERTIES TIMEOUT 600)
+
+  # Cube package checker/flattener (cf_cube.c): ASCII 1/2/3 + binary
+  # B1/B2/B3 roundtrips, coverage/import tamper cases, chunked log.
+  add_executable(test_cfcert_cube tests/test_cfcert_cube.c)
+  target_link_libraries(test_cfcert_cube PRIVATE cfcert_lib)
+  set_target_properties(test_cfcert_cube PROPERTIES
+    INTERPROCEDURAL_OPTIMIZATION OFF
+  )
+  add_test(NAME test_cfcert_cube COMMAND test_cfcert_cube ${_cfcert_golden_dir})
+  add_test(NAME test_cfcert_cube_certificate_valid
+    COMMAND cube_certificate_cf ${_cfcert_golden_dir}/cubes-valid.cube-lrup)
+  add_test(NAME test_cfcert_cube_certificate_invalid_hint
+    COMMAND cube_certificate_cf ${_cfcert_golden_dir}/cubes-invalid-hint.cube-lrup)
+  set_tests_properties(test_cfcert_cube_certificate_invalid_hint PROPERTIES WILL_FAIL TRUE)
 
   # CLI parity for math_certificate_cf (exact JSON + exit codes).
   add_test(NAME test_cfcert_math_cli

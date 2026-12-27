@@ -134,6 +134,20 @@ CfLrupResult cf_check_lrup_steps(const CfCnf* cnf, const CfLrupStep* steps,
                                  size_t n_required, const uint64_t* assumed,
                                  size_t n_assumed, CfDeadline deadline);
 
+/* Iterator-fed form of cf_check_lrup_steps (the C++ LrupLog overload):
+ * next() fills *out with a step whose arrays stay valid until the next
+ * call and returns false at the end. This is what lets a chunked
+ * CfLrupLog be checked without materialising a step vector. */
+typedef struct {
+  void* ctx;
+  bool (*next)(void* ctx, CfLrupStep* out);
+} CfLrupStepSource;
+
+CfLrupResult cf_check_lrup_steps_source(const CfCnf* cnf, CfLrupStepSource source,
+                                        const CfClauseRef* required, size_t n_required,
+                                        const uint64_t* assumed, size_t n_assumed,
+                                        CfDeadline deadline);
+
 /* Absolute clause ID for a relative reference (input_clauses is the
  * input clause count): ref >= 0 stays ref, ref < 0 counts additions. */
 uint64_t cf_lrup_clause_id(uint64_t input_clauses, int64_t reference);

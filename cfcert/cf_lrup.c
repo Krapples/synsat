@@ -1552,10 +1552,38 @@ CfLrupResult cf_check_lrup_binary(const CfCnf* cnf, FILE* proof,
 
 /* ---------------- steps checker ---------------- */
 
+typedef struct {
+  const CfLrupStep* steps;
+  size_t n_steps;
+  size_t at;
+} CfArrayStepSource;
+
+static bool cf_array_step_next(void* ctx, CfLrupStep* out) {
+  CfArrayStepSource* source = (CfArrayStepSource*)ctx;
+  if (source->at >= source->n_steps) return false;
+  *out = source->steps[source->at++];
+  return true;
+}
+
 CfLrupResult cf_check_lrup_steps(const CfCnf* cnf, const CfLrupStep* steps, size_t n_steps,
                                  const CfClauseRef* required, size_t n_required,
                                  const uint64_t* assumed, size_t n_assumed,
                                  CfDeadline deadline) {
+  CfArrayStepSource array_source;
+  array_source.steps = steps;
+  array_source.n_steps = n_steps;
+  array_source.at = 0;
+  CfLrupStepSource source;
+  source.ctx = &array_source;
+  source.next = cf_array_step_next;
+  return cf_check_lrup_steps_source(cnf, source, required, n_required, assumed, n_assumed,
+                                    deadline);
+}
+
+CfLrupResult cf_check_lrup_steps_source(const CfCnf* cnf, CfLrupStepSource source,
+                                        const CfClauseRef* required, size_t n_required,
+                                        const uint64_t* assumed, size_t n_assumed,
+                                        CfDeadline deadline) {
   CfReplay replay;
   CfLrupResult out;
   uint64_t* hints = NULL;
@@ -1592,8 +1620,9 @@ CfLrupResult cf_check_lrup_steps(const CfCnf* cnf, const CfLrupStep* steps, size
   uint64_t additions = 0;
   size_t next_assumed = 0;
   bool failed = false;
-  for (size_t si = 0; si < n_steps && !failed; si++) {
-    const CfLrupStep* step = &steps[si];
+  CfLrupStep step_storage;
+  const CfLrupStep* step = &step_storage;
+  while (!failed && source.next != NULL && source.next(source.ctx, &step_storage)) {
     replay.line++;
     if ((replay.line & 1023u) == 0) {
       int kind = cf_deadline_poll(&replay.deadline);
