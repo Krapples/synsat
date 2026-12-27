@@ -748,6 +748,7 @@ endif()  # SYNSAT_BUILD_CLI
 
 if(SYNSAT_CFULL)
   add_subdirectory(cfull)
+  add_subdirectory(cfcert)
 endif()
 
 include(CTest)
