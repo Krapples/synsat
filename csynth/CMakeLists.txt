@@ -29,10 +29,12 @@ endif()
 # cfcert's direct compilation of cfull sources; cf_math.c is
 # self-contained). SYN-3 removed the old root-mode link to cfcert_lib:
 # co-linking cfull_lib + cfcert_lib objects is unsupported (duplicate
-# cfp_* / cf_lrup_clause_id definitions - see the SYN-3 note below), and
-# MSVC's multi-pass archive scan pulls cfcert_lib members even when
-# synth_c_lib already defines the symbols, so the checker TUs this
-# library needs are compiled in directly in both modes instead.
+# cf_lrup_clause_id definitions and direct-source TU duplications -
+# see the SYN-3 note below; the cfp_* allocator collision is gone
+# since allocator unification, cf_allocator.c), and MSVC's multi-pass
+# archive scan pulls cfcert_lib members even when synth_c_lib
+# already defines the symbols, so the checker TUs this library
+# needs are compiled in directly in both modes instead.
 #
 # Single-thread synthesis search (cs_synthesis.c, Phase 7; SYN-3 adds
 # the single-solver proof wiring) needs the cfull solver. The root
@@ -47,8 +49,9 @@ endif()
 #
 # SYN-3 proof checking (--check-proofs) uses the cfcert DRUP/LRUP
 # checkers in-process. Combining cfull_lib + cfcert_lib objects in one
-# binary is unsupported in general (cf_cnf.c and cf_solver.c both
-# define the cfp_* allocator globals), so - like cfcert's and cfull's
+# binary is unsupported in general (direct-source TU duplications;
+# the cfp_* allocator globals are unified in cf_allocator.c), so -
+# like cfcert's and cfull's
 # direct-source precedent - this build compiles the checker TUs it
 # needs (cf_lrup.c, cf_drup.c, cf_lrup_binary.c) directly into
 # synth_c_lib in BOTH modes and never pulls cf_cnf.o (the CLI builds
@@ -79,7 +82,12 @@ set_source_files_properties(../cfcert/cf_lrup.c PROPERTIES
 if(NOT TARGET cfull_lib)
   # cf_solver.c's LRUP writer hooks reference the cfcert chunked log;
   # compile that TU directly too (same direct-source pattern).
+  # ../cfull/cf_allocator.c carries the single cfp_* definition the
+  # direct-compiled solver/checker TUs reference (root mode: the
+  # cfull_lib link below provides it).
   list(APPEND _synth_c_sources
+    ../cfull/cf_allocator.c
+    ../cfull/cf_thread.c
     ../cfull/cf_solver.c
     ../cfull/cf_inprocess.c
     ../cfull/cf_propagate.c
@@ -104,6 +112,15 @@ target_include_directories(synth_c_lib PUBLIC
 if(TARGET cfull_lib)
   target_link_libraries(synth_c_lib PUBLIC cfull_lib)
 endif()
+# Phase 11 cube split: cs_synthesis.c spawns cf_thread workers. Root
+# mode gets Threads::Threads transitively from cfull_lib (PUBLIC);
+# link it here too so standalone builds (and any embedder that does
+# not inherit it) resolve pthread where needed, mirroring
+# cfull/CMakeLists.txt's guard.
+if(NOT TARGET Threads::Threads)
+  find_package(Threads REQUIRED)
+endif()
+target_link_libraries(synth_c_lib PUBLIC Threads::Threads)
 target_compile_features(synth_c_lib PUBLIC c_std_17)
 set_target_properties(synth_c_lib PROPERTIES
   INTERPROCEDURAL_OPTIMIZATION OFF

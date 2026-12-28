@@ -32,14 +32,19 @@
  *     comparators are total orders with unique-id tie-breaks, and
  *     the libc qsort is unchanged, so single-threaded results are
  *     bit-identical (see the Phase 11 report for the full audit).
- *   - cf_vec.h:30-32 cfp_malloc/cfp_calloc/cfp_realloc: process-global
- *     allocator function pointers (defined cf_solver.c:38-40).
+ *   - cf_allocator.h cfp_malloc/cfp_calloc/cfp_realloc/cfp_free:
+ *     process-global allocator function pointers (defined once in
+ *     cf_allocator.c; cfcert_lib/csynth reach the same definition by
+ *     link or direct-source compile - see cf_allocator.h).
  *     Freeze-after-init contract: install any replacement allocator
  *     before the first concurrent use and never repoint while a
  *     solve/create is in flight on any thread. The production
  *     defaults are never repointed; the OOM-injection tests repoint
  *     single-threaded only (grandfathered, not a supported pattern
- *     under concurrency).
+ *     under concurrency). Memory from the cfp family, cf_grow_bytes
+ *     and cfcert_grow is released through cfp_free (Name##_free in
+ *     cf_vec.h included);
+ *     plain-malloc/strdup/OS memory keeps plain free().
  *   - cf_solver.c cf_dwarf_toggles (env caches, now packed bits
  *     behind an atomic published flag) and cf_now_ns QPF cache
  *     (Windows, CAS-published): thread-safe lazy init, plus
@@ -52,18 +57,16 @@
  *   - cf_main.c:110 "dense-cap noted" flag and the tracked-temp
  *     paths at cf_main.c:264-266: CLI-exe-only statics, unreachable
  *     from library embeds; the CLI drives one solver per process.
- *   - RESIDUAL (cfcert lane, not fixed in Phase 11 because cfcert/
- *     was out of lane): cfcert/cf_farkas.c, compiled into cfull_lib
- *     for the --diagnose Farkas scout, keeps process-global sort
- *     contexts cf_sort_ctx_lits:348 and cf_weighted_sort_adj:2295
- *     (plus dead cf_group_front_ctx:4296). Concurrent Farkas
- *     detector/diagnose calls are therefore NOT yet supported;
- *     plain concurrent solves never reach them. cfcert/cf_util.c
- *     QPF lazy caches (cfcert_now_ns:187, cfcert_now_ms:208) have the
- *     old benign-value Windows lazy-init pattern (POSIX stateless):
- *     concurrent first checker-clock calls on Windows race on the
- *     cache writes until the cfcert lane applies the same
- *     CAS/pre-init fix.
+ *   - cfcert/cf_farkas.c sort contexts cf_sort_ctx_lits and
+ *     cf_weighted_sort_adj are thread-local (allocator-unification
+ *     slice; the dead cf_group_front_ctx was removed), and
+ *     cfcert/cf_util.c QPF lazy caches (cfcert_now_ns/cfcert_now_ms)
+ *     are CAS-published like cf_now_ns above: concurrent Farkas
+ *     detector/diagnose calls are supported (one owning thread per
+ *     CfCnf/detection at a time; see test_cfcert_thread). cf_farkas.c
+ *     comparator cf_cmp_clause_desc still has no id tie-break -
+ *     duplicate clauses compare equal and rely on same-libc qsort
+ *     determinism, unchanged (parity).
  * Immutable: cf_decompress.c:46 cf_crc32_table and every other
  * static const table in cfull_lib TUs (cf_mt64, cf_sha256,
  * cf_lp_guide epsilons, cf_registry in the exe) are compile-time

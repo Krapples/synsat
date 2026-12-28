@@ -23,13 +23,14 @@ enum { CF_NO_CONFLICT = -1, CF_ABORTED = -2, CF_PROP_OOM = -3, CF_PROP_CONFIG = 
 
 typedef enum { CF_OK = 0, CF_INVALID = 1, CF_OOM = 2, CF_CONFIG = 3 } CfStatus;
 
+#include "cf_allocator.h" /* cfp_malloc/calloc/realloc/free (defined cf_allocator.c) */
+
 /* Allocator indirection (cfullharden Stage A): defaults are the stdlib
- * functions (defined in cf_solver.c); the OOM-injection test repoints
- * these at a countdown wrapper. Only cold growth paths call through
- * them; the hot propagate loop never allocates through here. */
-extern void* (*cfp_malloc)(size_t);
-extern void* (*cfp_calloc)(size_t, size_t);
-extern void* (*cfp_realloc)(void*, size_t);
+ * functions; the OOM-injection test repoints them at a countdown
+ * wrapper. Only cold growth paths call through them; the hot
+ * propagate loop never allocates through here. Vec storage is grown
+ * through cfp_realloc, so Name##_free releases through cfp_free -
+ * the pairing a future allocator swap (mimalloc) relies on. */
 
 /* Grow *cap (elements) to at least need, doubling from 16. Returns data
  * (possibly moved) or NULL on failure/overflow with *cap unchanged. */
@@ -62,7 +63,7 @@ static inline void* cf_grow_bytes(void* data, size_t* cap, size_t need, size_t e
     v->data[v->len++] = value;                                                        \
     return true;                                                                      \
   }                                                                                   \
-  static inline void Name##_free(Name* v) { free(v->data); v->data = NULL; v->len = 0; v->cap = 0; }
+  static inline void Name##_free(Name* v) { cfp_free(v->data); v->data = NULL; v->len = 0; v->cap = 0; }
 
 CF_VEC_TYPE(CfIntVec, int32_t)
 CF_VEC_TYPE(CfU32Vec, uint32_t)

@@ -9,6 +9,8 @@
 #endif
 #include "cf_util.h"
 
+#include "cf_allocator.h" /* cfp_realloc/cfp_free: defined once in cfull/cf_allocator.c */
+
 #include <limits.h>
 #include <math.h>
 #include <stdlib.h>
@@ -54,7 +56,7 @@ bool cfcert_grow(void** data, size_t* cap, size_t need, size_t elem) {
     grown *= 2;
   }
   if (elem != 0 && grown > SIZE_MAX / elem) return false;
-  void* next = realloc(*data, grown * elem);
+  void* next = cfp_realloc(*data, grown * elem); /* cfp-paired: release via cfp_free */
   if (next == NULL) return false;
   *data = next;
   *cap = grown;
@@ -71,7 +73,7 @@ bool cfcert_reserve_bytes(void** data, size_t* cap, size_t need_bytes) {
     }
     grown *= 2;
   }
-  void* next = realloc(*data, grown);
+  void* next = cfp_realloc(*data, grown); /* cfp-paired: release via cfp_free */
   if (next == NULL) return false;
   *data = next;
   *cap = grown;
@@ -184,16 +186,26 @@ bool cfcert_parse_int(const char* tok, size_t len, int32_t* out) {
 
 uint64_t cfcert_now_ns(void) {
 #if defined(_WIN32)
-  static LARGE_INTEGER freq;
-  static bool have_freq = false;
-  if (!have_freq) {
-    have_freq = QueryPerformanceFrequency(&freq) != 0 && freq.QuadPart > 0;
+  /* Thread-safe lazy QPF cache, CAS-published exactly like cf_now_ns
+   * in cfull/cf_solver.c (Phase 11 pattern): racing first callers
+   * each query and publish identical values; a failed query publishes
+   * nothing (stays 0) so the clock() fallback below is preserved and
+   * a later call retries, as before. */
+  static volatile LONG64 freq_cache = 0;
+  LONG64 freq = InterlockedCompareExchange64(&freq_cache, 0, 0);
+  if (freq == 0) {
+    LARGE_INTEGER f;
+    LONG64 prev;
+    if (QueryPerformanceFrequency(&f) != 0 && f.QuadPart > 0) {
+      prev = InterlockedCompareExchange64(&freq_cache, f.QuadPart, 0);
+      freq = prev != 0 ? prev : f.QuadPart;
+    }
   }
-  if (have_freq) {
+  if (freq > 0) {
     LARGE_INTEGER ticks;
     QueryPerformanceCounter(&ticks);
     return (uint64_t)((long double)ticks.QuadPart * 1000000000.0L /
-                      (long double)freq.QuadPart);
+                      (long double)freq);
   }
   return (uint64_t)clock() * 1000000000u / (uint64_t)CLOCKS_PER_SEC;
 #else
@@ -205,15 +217,21 @@ uint64_t cfcert_now_ns(void) {
 
 uint64_t cfcert_now_ms(void) {
 #if defined(_WIN32)
-  static LARGE_INTEGER freq;
-  static bool have_freq = false;
-  if (!have_freq) {
-    have_freq = QueryPerformanceFrequency(&freq) != 0 && freq.QuadPart > 0;
+  /* CAS-published QPF cache; see cfcert_now_ns above. */
+  static volatile LONG64 freq_cache = 0;
+  LONG64 freq = InterlockedCompareExchange64(&freq_cache, 0, 0);
+  if (freq == 0) {
+    LARGE_INTEGER f;
+    LONG64 prev;
+    if (QueryPerformanceFrequency(&f) != 0 && f.QuadPart > 0) {
+      prev = InterlockedCompareExchange64(&freq_cache, f.QuadPart, 0);
+      freq = prev != 0 ? prev : f.QuadPart;
+    }
   }
-  if (have_freq) {
+  if (freq > 0) {
     LARGE_INTEGER ticks;
     QueryPerformanceCounter(&ticks);
-    return (uint64_t)((long double)ticks.QuadPart * 1000.0L / (long double)freq.QuadPart);
+    return (uint64_t)((long double)ticks.QuadPart * 1000.0L / (long double)freq);
   }
   return (uint64_t)clock() * 1000u / (uint64_t)CLOCKS_PER_SEC;
 #else
@@ -253,7 +271,7 @@ void cfcert_line_reader_init(CfcertLineReader* r, FILE* input) {
 }
 
 void cfcert_line_reader_free(CfcertLineReader* r) {
-  free(r->line);
+  cfp_free(r->line); /* cfcert_reserve_bytes buffer: cfp_realloc-grown */
   r->line = NULL;
   r->line_cap = 0;
 }

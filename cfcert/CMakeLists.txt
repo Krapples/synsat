@@ -24,8 +24,14 @@ else()
 endif()
 
 # cfcert_lib compiles ../cfull/cf_dimacs.c and ../cfull/cf_sha256.c
-# directly (no edits under cfull/); cf_cnf.c provides the cfp_* allocator
-# definitions cf_dimacs.c references via cf_vec.h. IPO stays OFF, as for
+# directly (no edits under cfull/). The cfp_* allocator pointers are
+# defined once in ../cfull/cf_allocator.c: in the root build (cfull is
+# added before cfcert, and cfull_lib does not depend on cfcert_lib, so
+# cfcert_lib -> cfull_lib is acyclic) cfcert_lib links cfull_lib
+# PUBLIC below; a standalone cfcert build compiles cf_allocator.c
+# directly instead (the cf_dimacs direct-source precedent), so it
+# never requires a full cfull_lib build. Either way exactly one
+# cfp_* definition reaches each final binary. IPO stays OFF, as for
 # synsat_certificates, so these objects are never thinLTO bitcode.
 add_library(cfcert_lib STATIC
   cf_cnf.c
@@ -45,6 +51,14 @@ add_library(cfcert_lib STATIC
 target_include_directories(cfcert_lib PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}
   ${CMAKE_CURRENT_SOURCE_DIR}/../cfull)
+# Allocator unification (see the note at the top): single cfp_*
+# definition from cfull_lib in the root build, direct-source compile
+# of ../cfull/cf_allocator.c standalone (no cfull_lib target).
+if(TARGET cfull_lib)
+  target_link_libraries(cfcert_lib PUBLIC cfull_lib)
+else()
+  target_sources(cfcert_lib PRIVATE ../cfull/cf_allocator.c)
+endif()
 target_compile_features(cfcert_lib PUBLIC c_std_17)
 set_target_properties(cfcert_lib PROPERTIES
   INTERPROCEDURAL_OPTIMIZATION OFF
@@ -296,6 +310,26 @@ if(BUILD_TESTING)
             -DDATA_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/data
             -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/farkas_cli.cmake)
   set_tests_properties(test_cfcert_farkas_cli PROPERTIES TIMEOUT 120)
+
+  # Concurrent Farkas detector/checker calls vs sequential oracles
+  # (F4 TLS sort contexts + cf_util CAS clocks; cfcert_grow now via
+  # cfp_realloc). Threading comes from the cf_thread shim: in the
+  # root build cfcert_lib's PUBLIC link to cfull_lib provides it;
+  # standalone cfcert compiles ../cfull/cf_thread.c directly.
+  add_executable(test_cfcert_thread tests/test_cfcert_thread.c)
+  if(NOT TARGET cfull_lib)
+    target_sources(test_cfcert_thread PRIVATE ../cfull/cf_thread.c)
+    if(NOT MSVC)
+      find_package(Threads REQUIRED)
+      target_link_libraries(test_cfcert_thread PRIVATE Threads::Threads)
+    endif()
+  endif()
+  target_link_libraries(test_cfcert_thread PRIVATE cfcert_lib)
+  set_target_properties(test_cfcert_thread PROPERTIES
+    INTERPROCEDURAL_OPTIMIZATION OFF
+  )
+  add_test(NAME test_cfcert_thread COMMAND test_cfcert_thread)
+  set_tests_properties(test_cfcert_thread PROPERTIES TIMEOUT 300)
 
   # GF(2) dependency checker (cf_gf2dep.c): port of
   # tests/test_gf2_dep_check.cpp intent plus caps, CLI parity against

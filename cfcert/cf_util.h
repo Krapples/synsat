@@ -16,6 +16,9 @@
 FILE* cfcert_fopen(const char* path, const char* mode);
 FILE* cfcert_tmpfile(void); /* tmpfile_s on Windows, tmpfile elsewhere */
 
+/* Checked growth through cfp_realloc (cf_allocator.h): buffers grown
+ * here are released via cfp_free. Failure leaves data and cap unchanged
+ * (realloc contract), exactly as the former plain-realloc version. */
 bool cfcert_grow(void** data, size_t* cap, size_t need, size_t elem);
 bool cfcert_reserve_bytes(void** data, size_t* cap, size_t need_bytes);
 
@@ -35,7 +38,9 @@ bool cfcert_parse_int(const char* tok, size_t len, int32_t* out);
 
 uint64_t cfcert_now_ms(void);
 /* Finer monotonic clock for CLI elapsed-seconds reporting (the deadline
- * contract itself is millisecond-grained). */
+ * contract itself is millisecond-grained). Windows QPF caches in both
+ * clocks are CAS-published (cf_util.c, cf_now_ns pattern): safe for
+ * concurrent first calls. */
 uint64_t cfcert_now_ns(void);
 
 /* Token cursor over one line; delimiters are exactly " \t\r", mirroring

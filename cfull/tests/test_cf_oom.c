@@ -2,7 +2,9 @@
  * strengthened by cfull-contract item C, 2026-12-27).
  *
  * Repoints the cfull allocator indirection (cfp_malloc/calloc/realloc,
- * cf_vec.h) at a failing wrapper and sweeps injection modes:
+ * cf_vec.h; defined once in cf_allocator.c) at a failing wrapper and
+ * sweeps injection modes: (cfp_free is repointed at a passthrough that
+ * never counts/fails, so sweep counts are unchanged by unification.)
  *   - POINT: fail the Nth allocation only, N=1..bound per formula;
  *   - FAILALL_AFTER_N: every allocation after the Nth fails;
  *   - EVERYKTH: every k-th allocation fails.
@@ -89,6 +91,10 @@ static int inject_now(void) {
 static void* t_malloc(size_t n) { return inject_now() ? NULL : malloc(n); }
 static void* t_calloc(size_t a, size_t b) { return inject_now() ? NULL : calloc(a, b); }
 static void* t_realloc(void* p, size_t n) { return inject_now() ? NULL : realloc(p, n); }
+/* cfp_free passthrough (allocator unification): frees never consume
+ * injection budget and never fail, so sweep counts are unchanged;
+ * installing it proves cfp-family frees route through the pointer. */
+static void t_free(void* p) { free(p); }
 
 typedef struct { int32_t lits[16]; int len; } CfTestClause;
 typedef struct {
@@ -361,7 +367,9 @@ static void check_run(const CfTestFormula* f, int variant, int mode, uint64_t n,
 
 int main(void) {
   build_formulas();
+  void (*saved_free)(void*) = cfp_free;
   cfp_malloc = t_malloc; cfp_calloc = t_calloc; cfp_realloc = t_realloc;
+  cfp_free = t_free;
   for (size_t fi = 0; fi < nformulas; fi++) {
     const CfTestFormula* f = &formulas[fi];
     int variants = (f->kind == 0) ? 3 : 1; /* tiny: base/subs/binsimp */
@@ -417,5 +425,6 @@ int main(void) {
     }
   }
   printf("oom-sweep failures=%d\n", g_fails);
+  cfp_free = saved_free;
   return g_fails == 0 ? 0 : 1;
 }

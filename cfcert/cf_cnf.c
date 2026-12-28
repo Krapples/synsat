@@ -6,6 +6,7 @@
 #endif
 #include "cf_cnf.h"
 
+#include "cf_allocator.h" /* cfp_* pointers: defined once in cfull/cf_allocator.c (linked or direct-compiled per cfcert/CMakeLists.txt) */
 #include "cf_dimacs.h"
 #include "cf_util.h"
 #include "cf_vec.h"
@@ -13,18 +14,12 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* Allocator indirection shared with cfull (cf_vec.h): cfull_lib defines
- * these in cf_solver.c; cfcert_lib compiles ../cfull/cf_dimacs.c itself
- * (per the slice brief) and therefore provides the defaults here. They
- * are the plain stdlib functions, exactly cfull's cf_def_* defaults, so
- * OOM-injection repointing in a cfull-linked binary would need the same
- * treatment as any other duplicate-symbol resolution at that time. */
-static void* cfcert_def_malloc(size_t n) { return malloc(n); }
-static void* cfcert_def_calloc(size_t n, size_t size) { return calloc(n, size); }
-static void* cfcert_def_realloc(void* p, size_t n) { return realloc(p, n); }
-void* (*cfp_malloc)(size_t) = cfcert_def_malloc;
-void* (*cfp_calloc)(size_t, size_t) = cfcert_def_calloc;
-void* (*cfp_realloc)(void*, size_t) = cfcert_def_realloc;
+/* Allocator indirection shared with cfull (cf_allocator.h): defined
+ * once in cfull/cf_allocator.c. This TU previously defined its own
+ * copies here; cfcert_lib now reaches the single definition by
+ * linking cfull_lib (root build) or direct-compiling
+ * ../cfull/cf_allocator.c (standalone cfcert) - see
+ * cfcert/CMakeLists.txt. */
 
 void cf_cnf_init(CfCnf* cnf) {
   memset(cnf, 0, sizeof(*cnf));
@@ -32,8 +27,8 @@ void cf_cnf_init(CfCnf* cnf) {
 }
 
 void cf_cnf_free(CfCnf* cnf) {
-  free(cnf->lits);
-  free(cnf->offsets);
+  cfp_free(cnf->lits); /* cfcert_grow buffers: cfp_realloc-grown, cfp_free-paired */
+  cfp_free(cnf->offsets);
   cf_cnf_init(cnf);
 }
 

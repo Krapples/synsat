@@ -30,14 +30,9 @@
 #include <time.h>
 #endif
 
-/* Allocator indirection defaults (see cf_vec.h); OOM test repoints.
- * Wrapper functions (not dllimport addresses) keep MSVC /W4 clean. */
-static void* cf_def_malloc(size_t n) { return malloc(n); }
-static void* cf_def_calloc(size_t a, size_t b) { return calloc(a, b); }
-static void* cf_def_realloc(void* p, size_t n) { return realloc(p, n); }
-void* (*cfp_malloc)(size_t) = cf_def_malloc;
-void* (*cfp_calloc)(size_t, size_t) = cf_def_calloc;
-void* (*cfp_realloc)(void*, size_t) = cf_def_realloc;
+/* Allocator indirection (cfp_malloc/calloc/realloc/free) is defined
+ * once in cf_allocator.c and declared in cf_allocator.h (pulled in
+ * via cf_vec.h); the OOM test repoints the pointers there. */
 
 enum { CF_KMAX_VARIABLE = 1073741824 };
 enum { CF_KMAX_DENSE = 1 << 24 };
@@ -111,10 +106,12 @@ static void cf_timer_end(CfTimer* t) {
 /* cf_lrup_log.c (compiled into cfull_lib, cfull/CMakeLists.txt)
  * references cf_lrup_clause_id, whose definition lives in the checker
  * TU cfcert/cf_lrup.c alongside the CfCnf DB -- which cfull binaries
- * must not also pull in (cf_cnf.c defines the cfp_* allocator globals
- * cf_solver.c already defines; see the cfull/CMakeLists.txt linkage
- * note). Mirrors cfcert/cf_lrup.c:76-81 exactly; the cfcert_lib copy
- * stays canonical for checker executables. */
+ * must not also pull in (see the cfull/CMakeLists.txt linkage note;
+ * the cfp_* allocator globals are no longer a blocker - they are
+ * defined once in cf_allocator.c - but the cf_lrup.c checker copy in
+ * cfull_lib is the macro-renamed cf_xgchk_* one, D1). Mirrors
+ * cfcert/cf_lrup.c exactly; the cfcert_lib copy stays canonical for
+ * checker executables. */
 uint64_t cf_lrup_clause_id(uint64_t input_clauses, int64_t reference) {
   if (reference >= 0) return (uint64_t)reference;
   return input_clauses + (uint64_t)(-(reference + 1)) + 1u;
@@ -411,7 +408,7 @@ static bool cf_grow_values(CfSolver* s, int32_t variable_count) {
     memcpy(storage + (capacity - s->value_capacity), s->value_storage,
            (size_t)(2 * (int64_t)s->value_capacity + 1));
   }
-  free(s->value_storage);
+  cfp_free(s->value_storage);
   s->value_storage = storage;
   s->values = storage + capacity;
   s->value_capacity = capacity;
@@ -533,7 +530,7 @@ static bool cf_subocc_rebuild(CfSolver* s) {
     if (next == NULL) { s->callback_oom = true; s->terminal_error = true; return false; }
     fresh = (int32_t*)next;
   }
-  free(s->subocc_entries);
+  cfp_free(s->subocc_entries);
   s->subocc_entries = fresh;
   s->subocc_entries_cap = entries_cap;
   s->subocc_entries_len = total;
@@ -2180,22 +2177,22 @@ static void cf_walking_rephase(CfSolver* s, uint64_t interval) {
     }
   }
 walk_done:
-  free(uni_lits);
-  free(uni_off);
-  free(uni_cnt);
-  free(lit_seen);
-  free(var_sign);
-  free(touched);
-  free(norm);
-  free(occ_off);
-  free(occ_cur);
-  free(occ_entries);
-  free(sat_count);
-  free(unsat_list);
-  free(unsat_pos);
-  free(assign);
-  free(cand_seen);
-  free(candidates);
+  cfp_free(uni_lits);
+  cfp_free(uni_off);
+  cfp_free(uni_cnt);
+  cfp_free(lit_seen);
+  cfp_free(var_sign);
+  cfp_free(touched);
+  cfp_free(norm);
+  cfp_free(occ_off);
+  cfp_free(occ_cur);
+  cfp_free(occ_entries);
+  cfp_free(sat_count);
+  cfp_free(unsat_list);
+  cfp_free(unsat_pos);
+  cfp_free(assign);
+  cfp_free(cand_seen);
+  cfp_free(candidates);
 }
 
 static void cf_maybe_switch_mode_or_rephase(CfSolver* s, int assumption_level) {
@@ -2453,7 +2450,7 @@ static void cf_dwarf_compute(bool* exact_out, bool* cheap_out) {
       *outs[k] = strcmp(buf, "1") == 0 || strcmp(buf, "on") == 0 || strcmp(buf, "true") == 0;
     }
 #if defined(_WIN32)
-    free(raw);
+    free(raw); /* _dupenv_s buffer: plain free(), not cfp_free (non-cfp memory) */
 #endif
   }
 }
@@ -2761,14 +2758,14 @@ static bool cf_shrink_learned_clause(CfSolver* s, CfIntVec* learned) {
     int32_t* tv = (int32_t*)cfp_malloc(nlev * sizeof(int32_t));
     int32_t* ti = (int32_t*)cfp_malloc(nlev * sizeof(int32_t));
     if (!tv || !ti) {
-      free(tv);
-      free(ti);
+      cfp_free(tv);
+      cfp_free(ti);
       s->callback_oom = true;
       s->terminal_error = true;
       goto shrink_done;
     }
     cf_shrink_sort_pairs(s->shrink_level_vals.data, s->shrink_level_idx.data, tv, ti, 0, nlev);
-    free(tv); free(ti);
+    cfp_free(tv); cfp_free(ti);
   }
   size_t removed = 0;
   size_t begin = 0;
@@ -3454,7 +3451,7 @@ static CfStatus cf_garbage_collect(CfSolver* s) {
     compact_literals.cap = 0;
     s->active_clause_count = (int32_t)s->clauses_len;
     if (meta_active) {
-      free(s->scope_meta);
+      cfp_free(s->scope_meta);
       s->scope_meta = compact_meta;
       /* compact_meta_cap is the compact buffer's true capacity (tracked
        * through cf_grow_bytes above); the pre-GC scope_meta_cap belongs
@@ -3466,7 +3463,7 @@ static CfStatus cf_garbage_collect(CfSolver* s) {
       compact_meta_cap = 0;
     }
     if (refs_active) {
-      free(s->lrup_refs.data);
+      cfp_free(s->lrup_refs.data);
       s->lrup_refs = compact_refs;
       compact_refs.data = NULL;
       compact_refs.len = 0;
@@ -3545,8 +3542,8 @@ static CfStatus cf_garbage_collect(CfSolver* s) {
       }
       seg->size = (uint32_t)wr;
     }
-    free(old_clauses);
-    free(old_arena);
+    cfp_free(old_clauses);
+    cfp_free(old_arena);
     s->dead_clause_count = 0;
     s->dead_literal_count = 0;
     if (occ_rebuild_failed) {
@@ -4456,7 +4453,7 @@ bool cf_take_drup_steps(CfSolver* s, CfDrupStep** out_steps, size_t* out_len) {
 void cf_free_drup_steps(CfDrupStep* steps, size_t n_steps) {
   if (steps == NULL) return;
   for (size_t i = 0; i < n_steps; i++) CfIntVec_free(&steps[i].literals);
-  free(steps);
+  cfp_free(steps);
 }
 static void cf_proof_set_err(char* err, size_t err_cap, const char* message) {
   if (err == NULL || err_cap == 0) return;
@@ -4627,7 +4624,7 @@ bool cf_take_lrup_steps(CfSolver* s, void* out_log) {
   }
   CfLrupLog* log = (CfLrupLog*)s->lrup_log;
   *out = *log; /* chunk ownership transfers to the caller */
-  free(log);
+  cfp_free(log);
   s->lrup_log = NULL;
   return true;
 }
@@ -5060,11 +5057,11 @@ void cf_free(CfSolver* s) {
   if (s->watch_lists != NULL) {
     for (size_t i = 0; i < s->watch_lists_len; i++)
       if ((s->watch_lists[i].clauses.capacity & CF_CLAUSE_DIRECT) != 0)
-        free(s->watch_lists[i].clauses.u.data);
+        cfp_free(s->watch_lists[i].clauses.u.data);
   }
-  free(s->watch_lists);
-  free(s->clauses);
-  free(s->arena);
+  cfp_free(s->watch_lists);
+  cfp_free(s->clauses);
+  cfp_free(s->arena);
   CfIntVec_free(&s->live_long_learned);
   CfIntVec_free(&s->minimize_membership);
   CfU8Vec_free(&s->literal_marks);
@@ -5081,13 +5078,13 @@ void cf_free(CfSolver* s) {
   CfIntVec_free(&s->shrink_level_idx);
   CfIntVec_free(&s->shrink_variables);
   CfIntVec_free(&s->add_clause_scratch);
-  free(s->pending_root_units);
-  free(s->binary_pool);
-  free(s->watcher_pool);
-  free(s->value_storage);
-  free(s->info);
-  free(s->trail);
-  free(s->trail_limits);
+  cfp_free(s->pending_root_units);
+  cfp_free(s->binary_pool);
+  cfp_free(s->watcher_pool);
+  cfp_free(s->value_storage);
+  cfp_free(s->info);
+  cfp_free(s->trail);
+  cfp_free(s->trail_limits);
   CfU8Vec_free(&s->seen);
   CfU32Vec_free(&s->level_seen);
   CfDoubleVec_free(&s->variable_activity);
@@ -5097,7 +5094,7 @@ void cf_free(CfSolver* s) {
   CfI8Vec_free(&s->best_phase);
   CfI8Vec_free(&s->initial_phases);
   CfU8Vec_free(&s->variable_active);
-  free(s->variable_scope);
+  cfp_free(s->variable_scope);
   CfIntVec_free(&s->assumption_by_level);
   CfIntVec_free(&s->assumption_core);
   CfU32Vec_free(&s->core_seen);
@@ -5107,33 +5104,33 @@ void cf_free(CfSolver* s) {
   CfIntVec_free(&s->vmtf_prev);
   CfIntVec_free(&s->vmtf_next);
   CfU64Vec_free(&s->vmtf_stamp);
-  free(s->heap_storage);
+  cfp_free(s->heap_storage);
   CfIntVec_free(&s->recent_lbd_window);
   CfU8Vec_free(&s->reduce_locked);
   CfIntVec_free(&s->reduce_candidates);
-  free(s->reduce_generic);
-  free(s->scope_meta);
+  cfp_free(s->reduce_generic);
+  cfp_free(s->scope_meta);
   CfIntVec_free(&s->metadata_gates);
   CfIntVec_free(&s->metadata_rows);
-  free(s->gc_compact_meta);
-  free(s->gc_remap);
-  free(s->gc_compact_clauses);
+  cfp_free(s->gc_compact_meta);
+  cfp_free(s->gc_remap);
+  cfp_free(s->gc_compact_clauses);
   CfIntVec_free(&s->gc_compact_literals);
   CfIntVec_free(&s->gc_placement);
   CfIntVec_free(&s->gc_order);
   CfU8Vec_free(&s->gc_placed);
-  free(s->subocc_offsets);
-  free(s->subocc_counts);
-  free(s->subocc_caps);
-  free(s->subocc_entries);
+  cfp_free(s->subocc_offsets);
+  cfp_free(s->subocc_counts);
+  cfp_free(s->subocc_caps);
+  cfp_free(s->subocc_entries);
   /* Proof recording state (Phase 5). Reserved-but-unfilled DRUP slots
    * (attach failures) hold literal buffers past proof_steps_len. */
   for (size_t i = 0; i < s->proof_steps_cap; i++)
     CfIntVec_free(&s->proof_steps[i].literals);
-  free(s->proof_steps);
+  cfp_free(s->proof_steps);
   if (s->lrup_log != NULL) {
     cf_lrup_log_free((CfLrupLog*)s->lrup_log);
-    free(s->lrup_log);
+    cfp_free(s->lrup_log);
   }
   CfI64Vec_free(&s->lrup_refs);
   CfU32Vec_free(&s->lrup_seen);
@@ -5161,7 +5158,7 @@ void cf_free(CfSolver* s) {
   CfU32Vec_free(&s->occ_counts);
   CfU32Vec_free(&s->occ_caps);
   CfIntVec_free(&s->occ_entries);
-  free(s);
+  cfp_free(s);
 }
 
 #if defined(__clang__)

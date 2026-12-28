@@ -10,8 +10,20 @@
 #endif
 #include "cf_farkas.h"
 
+#include "cf_allocator.h" /* cfp_free for cfcert_grow-grown buffers (see pairing note below) */
 #include "cf_util.h"
 #include "cf_sha256.h"
+
+/* Allocator pairing in this TU (audit for the cfp_free routing):
+ * buffers grown by cfcert_grow - now via cfp_realloc - are released
+ * through cfp_free (cf_litvec/cf_grouplist/cf_clause_index/cf_binset/
+ * cf_cited_set arena+descs/cf_coeffmap entries, the local scratch
+ * buffers, and cf_succ_map lists). Buffers from plain malloc/calloc
+ * in this TU (hash tables, certificate record arrays, detector
+ * locals such as x_sorted/parent/ptrs) keep plain free() - they are
+ * not cfp-family memory and must stay paired until/unless their
+ * allocation sites migrate. Under the current defaults cfp_free IS
+ * free(), so both classes are behavior-identical today. */
 
 #include <limits.h>
 #include <stdio.h>
@@ -255,8 +267,8 @@ typedef struct {
 } CfCoeffMap;
 
 static void cf_coeffmap_clear(CfCoeffMap* map) {
-  free(map->entries);
-  free(map->table);
+  cfp_free(map->entries); /* cfcert_grow-grown */
+  free(map->table);       /* calloc-grown (cf_coeffmap_rehash): plain free */
   memset(map, 0, sizeof(*map));
 }
 
@@ -329,6 +341,16 @@ static bool cf_coeffmap_erase_zeros(CfCoeffMap* map) {
   return true;
 }
 
+/* Thread-local qsort contexts (Phase 11 TLS pattern, cf_solver.c
+ * g_sort_ctx): concurrent detector/checker calls on different
+ * threads must not swap context pointers mid-sort (TSan race F4).
+ * __declspec(thread) on Windows, _Thread_local elsewhere. */
+#if defined(_WIN32)
+#define CF_FARKAS_THREAD_LOCAL __declspec(thread)
+#else
+#define CF_FARKAS_THREAD_LOCAL _Thread_local
+#endif
+
 /* ================= CNF clause index + binary pair set ================= */
 
 typedef struct {
@@ -345,8 +367,11 @@ typedef struct {
   size_t descs_cap;
 } CfClauseIndex;
 
-static const int32_t* cf_sort_ctx_lits = NULL;
+static CF_FARKAS_THREAD_LOCAL const int32_t* cf_sort_ctx_lits = NULL;
 
+/* No id tie-break (duplicate clauses compare equal): behavior is
+ * deliberately unchanged - same-libc qsort determinism carries it,
+ * exactly as before the TLS change. */
 static int cf_cmp_clause_desc(const void* a, const void* b) {
   const CfClauseDesc* da = (const CfClauseDesc*)a;
   const CfClauseDesc* db = (const CfClauseDesc*)b;
@@ -356,8 +381,8 @@ static int cf_cmp_clause_desc(const void* a, const void* b) {
 }
 
 static void cf_clause_index_clear(CfClauseIndex* idx) {
-  free(idx->lits);
-  free(idx->descs);
+  cfp_free(idx->lits); /* both cfcert_grow-grown */
+  cfp_free(idx->descs);
   memset(idx, 0, sizeof(*idx));
 }
 
@@ -371,7 +396,7 @@ static bool cf_clause_index_build(const CfCnf* cnf, CfClauseIndex* idx) {
     const int32_t* clause = cf_cnf_clause(cnf, i, &clen);
     if (clen != 0) {
       if (!cfcert_grow((void**)&scratch, &scratch_cap, clen, sizeof(int32_t))) {
-        free(scratch);
+        cfp_free(scratch); /* cfcert_grow-grown (see pairing note at top) */
         cf_clause_index_clear(idx);
         return false;
       }
@@ -379,7 +404,7 @@ static bool cf_clause_index_build(const CfCnf* cnf, CfClauseIndex* idx) {
       qsort(scratch, clen, sizeof(int32_t), cfcert_cmp_i32);
       if (!cfcert_grow((void**)&idx->lits, &idx->lits_cap, idx->nlits + clen,
                        sizeof(int32_t))) {
-        free(scratch);
+        cfp_free(scratch); /* cfcert_grow-grown (see pairing note at top) */
         cf_clause_index_clear(idx);
         return false;
       }
@@ -387,7 +412,7 @@ static bool cf_clause_index_build(const CfCnf* cnf, CfClauseIndex* idx) {
     }
     if (!cfcert_grow((void**)&idx->descs, &idx->descs_cap, idx->n + 1,
                      sizeof(CfClauseDesc))) {
-      free(scratch);
+      cfp_free(scratch); /* cfcert_grow-grown (see pairing note at top) */
       cf_clause_index_clear(idx);
       return false;
     }
@@ -396,7 +421,7 @@ static bool cf_clause_index_build(const CfCnf* cnf, CfClauseIndex* idx) {
     ++idx->n;
     idx->nlits += clen;
   }
-  free(scratch);
+  cfp_free(scratch); /* cfcert_grow-grown (see pairing note at top) */
   cf_sort_ctx_lits = idx->lits;
   if (idx->n > 1) qsort(idx->descs, idx->n, sizeof(CfClauseDesc), cf_cmp_clause_desc);
   cf_sort_ctx_lits = NULL;
@@ -437,7 +462,7 @@ typedef struct {
 } CfBinSet;
 
 static void cf_binset_clear(CfBinSet* set) {
-  free(set->keys);
+  cfp_free(set->keys); /* cfcert_grow-grown */
   memset(set, 0, sizeof(*set));
 }
 
@@ -458,7 +483,7 @@ static bool cf_binset_build(const CfCnf* cnf, CfBinSet* set) {
       const int32_t* clause = cf_cnf_clause(cnf, i, &clen);
       if (clen == 2) {
         if (!cfcert_grow((void**)&keys, &cap, n + 1, sizeof(uint64_t))) {
-          free(keys);
+          cfp_free(keys);
           return false;
         }
         keys[n++] = cf_pair_key_i64((int64_t)clause[0], (int64_t)clause[1]);
@@ -518,9 +543,9 @@ typedef struct {
 } CfCitedSet;
 
 static void cf_cited_set_clear(CfCitedSet* set) {
-  free(set->arena);
-  free(set->descs);
-  free(set->table);
+  cfp_free(set->arena); /* cfcert_grow-grown */
+  cfp_free(set->descs); /* cfcert_grow-grown */
+  free(set->table);     /* calloc-grown (cf_cited_set_rehash): plain free */
   memset(set, 0, sizeof(*set));
 }
 
@@ -1208,7 +1233,7 @@ CfFarkasCheckResult cf_check_farkas(const CfCnf* cnf, const CfFarkasCertificate*
   result.refuted = true;
   cf_farkas_result_set_message(&result, "partition Farkas refutation verified");
 farkas_done:
-  free(scratch);
+  cfp_free(scratch); /* cfcert_grow-grown (see pairing note at top) */
   cf_coeffmap_clear(&coeff);
   cf_clause_index_clear(&clause_index);
   cf_binset_clear(&binset);
@@ -1263,7 +1288,7 @@ typedef struct {
 } CfLitVec;
 
 static void cf_litvec_clear(CfLitVec* v) {
-  free(v->lits);
+  cfp_free(v->lits); /* cfcert_grow-grown */
   memset(v, 0, sizeof(*v));
 }
 
@@ -1290,7 +1315,7 @@ typedef struct {
 static void cf_grouplist_clear(CfGroupList* list) {
   size_t i;
   for (i = 0; i < list->n; ++i) cf_litvec_clear(&list->groups[i]);
-  free(list->groups);
+  cfp_free(list->groups); /* cfcert_grow-grown */
   memset(list, 0, sizeof(*list));
 }
 
@@ -2292,7 +2317,7 @@ typedef struct {
   const CfGroupList* aligned;
 } CfWeightedOutcome;
 
-static const CfAdjList* cf_weighted_sort_adj = NULL;
+static CF_FARKAS_THREAD_LOCAL const CfAdjList* cf_weighted_sort_adj = NULL;
 
 static int cf_cmp_weighted_order(const void* a, const void* b) {
   int x = *(const int32_t*)a;
@@ -4208,7 +4233,7 @@ CfFarkasStagedCheckResult cf_check_farkas_staged(const CfCnf* cnf,
   result.refuted = true;
   cf_staged_result_set_message(&result, "staged Farkas refutation verified");
 staged_done:
-  free(scratch);
+  cfp_free(scratch); /* cfcert_grow-grown (see pairing note at top) */
   if (procs != NULL) {
     size_t pi;
     for (pi = 0; pi < cert->n_records; ++pi) cf_staged_lin_clear(&procs[pi].lin);
@@ -4293,13 +4318,10 @@ static bool cf_sorted_contains_i32(const int32_t* sorted, size_t n, int64_t var)
   return false;
 }
 
-static const CfLitVec* cf_group_front_ctx = NULL;
-
 static int cf_cmp_group_front(const void* a, const void* b) {
   const CfLitVec* ga = (const CfLitVec*)a;
   const CfLitVec* gb = (const CfLitVec*)b;
   int32_t fa, fb;
-  (void)cf_group_front_ctx;
   fa = ga->n != 0 ? ga->lits[0] : 0;
   fb = gb->n != 0 ? gb->lits[0] : 0;
   return fa < fb ? -1 : (fa > fb ? 1 : 0);
@@ -4330,7 +4352,7 @@ static void cf_succ_map_clear(CfSuccMap* map) {
   size_t i;
   cf_i64map_clear(&map->index);
   for (i = 0; i < map->n_lists; ++i) cf_litvec_clear(&map->lists[i]);
-  free(map->lists);
+  cfp_free(map->lists); /* cfcert_grow-grown */
   memset(map, 0, sizeof(*map));
 }
 
@@ -5090,7 +5112,7 @@ staged_det_done:
   cf_succ_map_clear(&succ);
   free(parent);
   cf_cited_set_clear(&cited);
-  free(scratch);
+  cfp_free(scratch); /* cfcert_grow-grown (see pairing note at top) */
   return det;
 }
 

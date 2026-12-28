@@ -49,6 +49,11 @@ if(NOT MSVC AND CMAKE_C_COMPILER_ID MATCHES "Clang")
 endif()
 
 add_library(cfull_lib STATIC
+  # Single cfp_* allocator definition TU (allocator unification):
+  # cfcert_lib links cfull_lib here in the root build, or compiles
+  # ../cfull/cf_allocator.c directly standalone; synth_c_lib mirrors
+  # that. Exactly one definition per final binary.
+  cf_allocator.c
   cf_propagate.c
   cf_solver.c
   cf_inprocess.c
@@ -75,16 +80,19 @@ add_library(cfull_lib STATIC
   # each library stays self-contained, and cf_solver.c provides the
   # one cf_lrup_clause_id definition cf_lrup_log.c references (the
   # checker copy lives in cfcert/cf_lrup.c). Combining cfull_lib and
-  # cfcert_lib objects in one binary remains unsupported for the
-  # pre-existing reason cf_cnf.c defines the cfp_* allocator globals
-  # cf_solver.c also defines (checker exes link cfcert_lib alone);
-  # see the Phase 5 report.
+  # cfcert_lib objects in one binary remains unsupported, now for the
+  # remaining direct-source duplications (cf_util/cf_dimacs/
+  # cf_lrup_log objects compiled into both archives, the cf_xgchk_*
+  # renamed cf_lrup.c copy, cf_lrup_clause_id mirrors): the cfp_*
+  # allocator collision is gone (single definition in
+  # cf_allocator.c, linked by cfcert_lib in the root build), but
+  # those TU duplications still bar a general co-link; see the
+  # Phase 5 report and cfcert/CMakeLists.txt.
   ../cfcert/cf_lrup_log.c
   ../cfcert/cf_util.c
   # Phase 9 xor-gauss producer self-checks (same direct-source
   # precedent): cf_gf2dep.c under its own names (cf_xor_gauss.c
-  # provides the cf_cnf_* link symbols it needs; cf_cnf.c itself
-  # cannot join cfull_lib - duplicate cfp_* globals) and cf_lrup.c
+  # provides the cf_cnf_* link symbols it needs) and cf_lrup.c
   # with every exported symbol renamed (cf_xgchk_*) so this copy
   # can never collide with csynth's directly-compiled cf_lrup.c in
   # the root synsat_synth_c binary, which links cfull_lib.
@@ -92,8 +100,7 @@ add_library(cfull_lib STATIC
   ../cfcert/cf_gf2dep.c
   # Phase 9 diagnose Farkas scout (same direct-source precedent):
   # cf_detect_partition_farkas under its own names; cf_xor_gauss.c
-  # provides the cf_cnf_* link symbols it needs (cf_cnf.c itself
-  # cannot join cfull_lib - duplicate cfp_* globals). No binary
+  # provides the cf_cnf_* link symbols it needs. No binary
   # co-links cfull_lib + cfcert_lib (see the csynth SYN-3 note).
   ../cfcert/cf_farkas.c
 )
@@ -158,9 +165,9 @@ endif()
 # Phase 12 --check-proof dispatch: the exe compiles the cfcert
 # dispatch helper + DRUP checker TUs directly, instead of linking
 # cfcert_lib. Co-linking cfull_lib + cfcert_lib in one binary is
-# unsupported (Phase 5 divergence 2: cf_cnf.c defines the cfp_*
-# allocator globals cf_solver.c also defines; cf_util/cf_dimacs
-# objects exist in both archives), and cfcert_lib does not exist
+# unsupported (Phase 5 divergence 2, narrowed by allocator
+# unification: cf_util/cf_dimacs objects still exist in both
+# archives), and cfcert_lib does not exist
 # yet when this directory is processed (root order cfull ->
 # cfcert), so a forward reference cannot work either. The LRUP
 # checker calls resolve to the cfull_lib copy of cf_lrup.c (the

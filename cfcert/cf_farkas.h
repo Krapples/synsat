@@ -41,7 +41,16 @@
  * Zeff <= 10^8.
  *
  * Deadline/cancel: the C++ Farkas checkers expose neither; none is
- * invented here (caps are the fail-closed bound, as upstream). */
+ * invented here (caps are the fail-closed bound, as upstream).
+ *
+ * Thread safety: the checkers and all three detectors (partition,
+ * weighted, staged) may be called concurrently from different
+ * threads - one owning thread per CfCnf/certificate/detection at a
+ * time. The qsort context pointers in cf_farkas.c are thread-local
+ * (the Phase 11 pattern; test_cfcert_thread covers concurrent
+ * detector+checker calls against sequential oracles). The cfp_*
+ * allocator pointers keep the freeze-after-init contract in
+ * cf_solver.h/cf_allocator.h. */
 #ifndef CFCERT_CF_FARKAS_H
 #define CFCERT_CF_FARKAS_H
 
