@@ -35,15 +35,18 @@
  *     would emit a cube-LRUP package instead of a single-solver
  *     CNF+LRUP pair - the SYN-2 divergence, documented);
  *   - multi-output (--multi-output and friends): Phase 8;
- *   - encoder zoo flags beyond the baseline and batches 1/2a
+ *   - encoder zoo flags beyond the baseline and batches 1/2a/2b:
+ *     none remain refused in that set. Batch 1 (reader
+ *     caps/residual frontier, recursive elimination, single-reader,
+ *     essential-input, signed-paths, plus
+ *     --elimination-max-slack/--reader-subsets), batch 2a
+ *     (canalization pruning, full/signed-reconvergence noreapply -
+ *     minimum-search only, prefix-colex, factored-mux) and batch 2b
  *     (non-original clause order, dynamic simulation variables,
- *     CEGAR replay, reuse-cegar-rows, light/adaptive profiles):
- *     Phase 8. Batch 1 (reader caps/residual frontier,
- *     recursive elimination, single-reader, essential-input,
- *     signed-paths, plus --elimination-max-slack/--reader-subsets)
- *     and batch 2a (canalization pruning, full/signed-reconvergence
- *     noreapply - minimum-search only, prefix-colex, factored-mux)
- *     are implemented in the encoder below;
+ *     CEGAR replay rows, reuse-cegar-rows across budgets,
+ *     light/adaptive search profiles with --light-conflicts, and the
+ *     --monotone full (AND/OR) basis) are implemented in the encoder
+ *     below;
  *   - --cardinality native: cfull has no native at-most-one constraint
  *     yet, so this is refused rather than silently falling back to
  *     pairwise (which would change encoding identity and JSON fields);
@@ -105,11 +108,14 @@ enum {
 };
 enum {
   CS_SEARCH_PROFILE_STANDARD = 0,
-  CS_SEARCH_PROFILE_LIGHT = 1,    /* refused in this slice (Phase 8) */
-  CS_SEARCH_PROFILE_ADAPTIVE = 2 /* refused in this slice (Phase 8) */
+  CS_SEARCH_PROFILE_LIGHT = 1,
+  CS_SEARCH_PROFILE_ADAPTIVE = 2
 };
 enum {
-  CS_CLAUSE_ORDER_ORIGINAL = 0 /* the only order implemented here */
+  CS_CLAUSE_ORDER_ORIGINAL = 0,
+  CS_CLAUSE_ORDER_SHORT_FIRST = 1,
+  CS_CLAUSE_ORDER_LONG_FIRST = 2,
+  CS_CLAUSE_ORDER_LEXICOGRAPHIC = 3
 };
 enum {
   CS_INITIAL_ORDER_CREATION = 0,
@@ -130,6 +136,12 @@ typedef struct {
   int cegar_row_policy;
   int cegar_refinement;
   int cegar_batch_size;
+  /* Batch-2b CEGAR row controls (AigOptions cegar_replay_rows /
+   * reuse_cegar_rows_across_budgets). Replay rows are borrowed for the
+   * duration of a call (may be NULL when the count is 0). */
+  const int *cegar_replay_rows;
+  size_t cegar_replay_count;
+  int reuse_cegar_rows_across_budgets;
   int exactly_one;
   int pairwise_threshold;
   int all_steps_used;
@@ -157,6 +169,7 @@ typedef struct {
   uint64_t conflict_budget;
   int first_gate_bounds;
   int search_profile;
+  uint64_t light_conflicts; /* AigOptions light_conflicts (default 10000) */
   int portfolio_workers;
   int cube_workers;
   /* Proof modes (AigOptions produce_proof/lrup_proof/lrup_binary_proof/
@@ -171,8 +184,7 @@ typedef struct {
   int lrup_retain_steps;
   int proof_timing;
   /* Phase 8 batch-2a zoo switches (factored_mux, prefix_colex),
-   * consumed by the encoder; clause_insertion_order still refuses
-   * non-original orders in validate_search_options. */
+   * consumed by the encoder. */
   int factored_mux;
   int prefix_colex;
   int clause_insertion_order;
@@ -213,6 +225,12 @@ typedef struct {
   int output_node;
   int output_inverted;
   char method[64];
+  /* Adaptive-profile attempt fields (AigBudgetResult light_*): set only
+   * when search_profile == Adaptive ran through solve_profile. */
+  int light_attempted;
+  int light_fallback;
+  double light_seconds;
+  uint64_t light_conflicts;
   int native_cardinality_used; /* always 0 here (native is refused) */
   CsStoredClause *cnf;
   size_t cnf_count;

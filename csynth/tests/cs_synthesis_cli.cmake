@@ -541,6 +541,146 @@ expect_fail2("zoo2 signed proof scope refused"
   --signed-reconvergence-noreapply --symgroup --proof-prefix "${work}/signed_proof")
 message(STATUS "zoo2 variants/refusals: ok")
 
+# --- Phase 8 batch-2b encoder zoo (CLI) ---
+# Clause-order variants: identical counts (315/4078), encoding order
+# only; the proved scope stays true (inside-scope pin).
+foreach(_order IN ITEMS short-first long-first lexicographic)
+  expect_ok("zoo2b clause-order ${_order}" _co_out
+    --n 3 --tt 96 --start 6 --max 6 --no-cegar --cubes 0 --seed 0
+    --clause-order ${_order})
+  line_with("${_co_out}" "\"k\":6,\"status\":\"SAT\"" _co_budget)
+  if(NOT _co_budget MATCHES "\"variables\":315,\"clauses\":4078"
+     OR NOT _co_budget MATCHES "\"symmetry_options_proved_compatible\":true")
+    message(FATAL_ERROR "clause-order ${_order} pin wrong\n${_co_budget}")
+  endif()
+  message(STATUS "zoo2b clause-order ${_order}: ok")
+endforeach()
+expect_fail2("zoo2b clause-order bogus"
+  "synsat_synth_c: unknown clause order: bogus\n"
+  --n 3 --tt 96 --start 6 --max 6 --no-cegar --cubes 0 --clause-order bogus)
+
+# Dynamic simulation variables (oracle pins; totals match the
+# preallocated encoding when every row is activated).
+expect_ok("zoo2b dynamic xor3 k6" _dyn_out
+  --n 3 --tt 96 --start 6 --max 6 --no-cegar --cubes 0 --seed 0
+  --dynamic-simulation-vars)
+line_with("${_dyn_out}" "\"k\":6,\"status\":\"SAT\"" _dyn_budget)
+if(NOT _dyn_budget MATCHES "\"variables\":315,\"clauses\":4078")
+  message(FATAL_ERROR "dynamic xor3 k6 pin wrong\n${_dyn_budget}")
+endif()
+expect_ok("zoo2b dynamic factored lex xor3 k5" _dynf_out
+  --n 3 --tt 96 --start 5 --max 5 --no-cegar --cubes 0 --seed 0
+  --dynamic-simulation-vars --factored-mux --clause-order lexicographic)
+line_with("${_dynf_out}" "\"k\":5,\"status\":\"UNSAT\"" _dynf_budget)
+if(NOT _dynf_budget MATCHES "\"variables\":301,\"clauses\":2456")
+  message(FATAL_ERROR "dynamic factored lex pin wrong\n${_dynf_budget}")
+endif()
+message(STATUS "zoo2b dynamic: ok")
+
+# CEGAR replay: deterministic first-order run pins the row order;
+# duplicate/uncared/no-CEGAR refusals carry the C++ messages.
+expect_ok("zoo2b replay xor3" _rp_out
+  --n 3 --tt 96 --start 1 --max 6 --cubes 0 --seed 0
+  --cegar-order first --initial-rows 2 --cegar-replay 5,3,7)
+line_with("${_rp_out}" "\"k\":6,\"status\":\"SAT\"" _rp_budget)
+if(NOT _rp_budget MATCHES "\"cegar_rows\":\\[5,3,7,1,2,4,6\\]")
+  message(FATAL_ERROR "replay row order pin wrong\n${_rp_budget}")
+endif()
+line_with("${_rp_out}" "\"final\":\"SAT\",\"steps\":6" _rp_final)
+expect_fail2("zoo2b replay duplicate"
+  "synsat_synth_c: CEGAR replay sequence contains a duplicate row\n"
+  --n 3 --tt 96 --start 1 --max 6 --cubes 0 --cegar-replay 5,5)
+expect_fail2("zoo2b replay uncared"
+  "synsat_synth_c: CEGAR replay rows must be cared, nonredundant assignments\n"
+  --n 2 --tt 6 --care 7 --start 1 --max 3 --cubes 0 --cegar-replay 3)
+expect_fail2("zoo2b replay without cegar"
+  "synsat_synth_c: CEGAR row replay requires CEGAR to be enabled\n"
+  --n 3 --tt 96 --start 6 --max 6 --no-cegar --cubes 0 --cegar-replay 5)
+if(WIN32)
+  expect_fail2("zoo2b replay junk list"
+    "synsat_synth_c: invalid stoi argument\n"
+    --n 3 --tt 96 --start 1 --max 6 --cubes 0 --cegar-replay 1,x)
+else()
+  expect_fail2("zoo2b replay junk list"
+    "synsat_synth_c: stoi\n"
+    --n 3 --tt 96 --start 1 --max 6 --cubes 0 --cegar-replay 1,x)
+endif()
+message(STATUS "zoo2b replay: ok")
+
+# Reuse CEGAR rows across budgets (rows_reused pin, first-order run).
+expect_ok("zoo2b reuse xor3" _ru_out
+  --n 3 --tt 96 --start 1 --max 6 --cubes 0 --seed 0
+  --cegar-order first --initial-rows 2 --reuse-cegar-rows)
+line_with("${_ru_out}" "\"k\":3,\"status\":\"UNSAT\"" _ru_budget)
+if(NOT _ru_budget MATCHES "\"rows_reused\":6")
+  message(FATAL_ERROR "reuse rows_reused pin wrong\n${_ru_budget}")
+endif()
+line_with("${_ru_out}" "\"final\":\"SAT\",\"steps\":6" _ru_final)
+message(STATUS "zoo2b reuse: ok")
+
+# Light/adaptive profiles: method + light_* JSON fields, stripped
+# encoding under light, fallback under a tiny conflict cap.
+expect_ok("zoo2b light xor3" _li_out
+  --n 3 --tt 96 --start 6 --max 6 --no-cegar --cubes 0 --seed 0
+  --search-profile light --cofactor-reader-caps)
+line_with("${_li_out}" "\"k\":6,\"status\":\"SAT\"" _li_budget)
+if(NOT _li_budget MATCHES "\"variables\":315,\"clauses\":4078"
+   OR NOT _li_budget MATCHES "\"method\":\"light-sat\""
+   OR _li_budget MATCHES "\"light_attempted\"")
+  message(FATAL_ERROR "light pin wrong\n${_li_budget}")
+endif()
+expect_ok("zoo2b adaptive xor3" _ad_out
+  --n 3 --tt 96 --start 6 --max 6 --no-cegar --cubes 0 --seed 0
+  --search-profile adaptive)
+line_with("${_ad_out}" "\"k\":6,\"status\":\"SAT\"" _ad_budget)
+if(NOT _ad_budget MATCHES "\"method\":\"light-sat\""
+   OR NOT _ad_budget MATCHES "\"light_attempted\":true,\"light_fallback\":false,\"light_seconds\":"
+   OR NOT _ad_budget MATCHES "\"light_conflicts\":[0-9]+")
+  message(FATAL_ERROR "adaptive pin wrong\n${_ad_budget}")
+endif()
+expect_ok("zoo2b adaptive fallback" _adf_out
+  --n 3 --tt 96 --start 6 --max 6 --no-cegar --cubes 0 --seed 0
+  --search-profile adaptive --light-conflicts 1)
+line_with("${_adf_out}" "\"k\":6,\"status\":\"SAT\"" _adf_budget)
+if(NOT _adf_budget MATCHES "\"method\":\"strong-fallback\""
+   OR NOT _adf_budget MATCHES "\"light_attempted\":true,\"light_fallback\":true"
+   OR NOT _adf_budget MATCHES "\"light_conflicts\":1[^0-9]")
+  message(FATAL_ERROR "adaptive fallback pin wrong\n${_adf_budget}")
+endif()
+execute_process(COMMAND "${EXE}" --n 3 --tt 96 --start 6 --max 6
+                        --no-cegar --cubes 0 --seed 0
+                        --search-profile adaptive --conflict-budget 10
+                RESULT_VARIABLE _rc OUTPUT_VARIABLE _out ERROR_VARIABLE _err)
+if(NOT _rc EQUAL 1 OR NOT _out MATCHES "\"final\":\"UNKNOWN\""
+   OR NOT _out MATCHES "\"method\":\"light-sat\""
+   OR NOT _out MATCHES "\"light_fallback\":false"
+   OR NOT _out MATCHES "\"light_conflicts\":10[^0-9]")
+  message(FATAL_ERROR "adaptive exhaustion pin wrong (exit ${_rc})\n${_out}${_err}")
+endif()
+expect_fail2("zoo2b light-conflicts zero"
+  "synsat_synth_c: light conflicts must be positive\n"
+  --n 3 --tt 96 --start 6 --max 6 --no-cegar --cubes 0
+  --search-profile adaptive --light-conflicts 0)
+expect_fail2("zoo2b search-profile bogus"
+  "synsat_synth_c: unknown search profile: bogus\n"
+  --n 3 --tt 96 --start 6 --max 6 --no-cegar --cubes 0 --search-profile bogus)
+message(STATUS "zoo2b profiles: ok")
+
+# Monotone with batch-2b encodings (scope reports off; gates are
+# AND/OR-only per the unit pin), and the truth-table-ops scope refusal.
+expect_ok("zoo2b monotone dyn lex and4" _md_out
+  --n 4 --tt 8000 --start 3 --max 3 --no-cegar --cubes 0 --seed 0
+  --monotone --dynamic-simulation-vars --clause-order lexicographic)
+line_with("${_md_out}" "\"final\":\"SAT\",\"steps\":3" _md_final)
+if(NOT _md_final MATCHES "\"symmetry_options_proved_compatible\":false")
+  message(FATAL_ERROR "zoo2b monotone final scope wrong\n${_md_final}")
+endif()
+expect_fail2("zoo2b monotone truth-table ops refused"
+  "synsat_synth_c: --monotone combines only with the default breaks: no constructive witnesses, witness cache, truth-table operators, symmetry orders or opt-in pruning rules\n"
+  --n 2 --tt 8 --start 1 --max 1 --no-cegar --cubes 0 --seed 0
+  --monotone --truth-table-ops)
+message(STATUS "zoo2b monotone: ok")
+
 # --- trace-cnf smoke ---
 set(trace_prefix "${work}/trace_and2")
 expect_ok("trace and2" trace_out --n 2 --tt 8 --start 1 --max 1 --no-cegar --cubes 0 --seed 0 --trace-cnf "${trace_prefix}")
@@ -583,12 +723,6 @@ expect_fail2("fence refused"
 expect_fail2("inprocess refused"
   "synsat_synth_c: --inprocess is not implemented in this build (inprocessing is Phase 9)\n"
   --n 2 --tt 8 --start 1 --max 1 --inprocess)
-expect_fail2("clause-order refused"
-  "synsat_synth_c: --clause-order is not implemented in this build (encoder zoo is Phase 8)\n"
-  --n 2 --tt 8 --start 1 --max 1 --clause-order short-first)
-expect_fail2("dynamic sim vars refused"
-  "synsat_synth_c: --dynamic-simulation-vars is not implemented in this build (encoder zoo is Phase 8)\n"
-  --n 2 --tt 8 --start 1 --max 1 --dynamic-simulation-vars)
 expect_fail2("unknown option"
   "synsat_synth_c: unknown option: --frobnicate\n"
   --frobnicate)

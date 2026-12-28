@@ -74,6 +74,48 @@ static int abort_callback(const CsBudgetResult *budget, double seconds,
   return 1;
 }
 
+/* Per-budget capture for the batch-2b reuse/profile pins. */
+typedef struct {
+  int count;
+  int budgets[16];
+  int rows_reused[16];
+  int light_attempted[16];
+  int light_fallback[16];
+  uint64_t light_conflicts[16];
+  char methods[16][64];
+} BudgetCapture;
+
+static int capture_callback(const CsBudgetResult *budget, double seconds,
+                            void *ctx_value) {
+  BudgetCapture *capture = (BudgetCapture *)ctx_value;
+  (void)seconds;
+  if (capture->count < 16) {
+    const int i = capture->count;
+    capture->budgets[i] = budget->budget;
+    capture->rows_reused[i] = budget->rows_reused;
+    capture->light_attempted[i] = budget->light_attempted;
+    capture->light_fallback[i] = budget->light_fallback;
+    capture->light_conflicts[i] = budget->light_conflicts;
+    snprintf(capture->methods[i], sizeof(capture->methods[i]), "%s",
+             budget->method);
+  }
+  capture->count += 1;
+  return 0;
+}
+
+/* Lexicographic clause comparison (std::vector<int> ordering). */
+static int stored_clause_lex_cmp(const CsStoredClause *a,
+                                 const CsStoredClause *b) {
+  size_t common = a->count < b->count ? a->count : b->count;
+  size_t i;
+  for (i = 0; i < common; ++i) {
+    if (a->lits[i] != b->lits[i])
+      return a->lits[i] < b->lits[i] ? -1 : 1;
+  }
+  if (a->count != b->count) return a->count < b->count ? -1 : 1;
+  return 0;
+}
+
 /* Phase 8 batch-1 zoo switches by index: 0 cofactor-reader-caps,
  * 1 residual-frontier, 2 recursive-gate-elimination (the CLI also
  * sets complexity_bounds for this flag, synthesis_cli.cpp:405-407),
@@ -1206,6 +1248,404 @@ int main(void) {
                                      &budget, err, sizeof(err));
     CHECK(rc == 0 && budget.variables == 399 && budget.clauses == 3462,
           "zoo2 first-gate+prefix+factored XOR3 k6 pin");
+    cs_budget_result_clear(&budget);
+  }
+
+  /* --- Phase 8 batch-2b encoder zoo ----------------------------------
+   * Ports: test_synthesis_options.cpp inside-scope pins for clause
+   * insertion order (lines 501-504) and the CEGAR/profile knobs
+   * (lines 529-536); the dynamic-simulation-variables scenario of
+   * test_solver_options.cpp lines 728-738 in its single-thread form
+   * (the cube/portfolio machinery around it stays refused, Phase 11).
+   * Per-flag verdict/witness pins and exact trace-CNF counts were
+   * derived from the C++ oracle battery (zoo2b_oracle.py, 90
+   * --no-cegar/first-order cases byte-identical traces + JSON). */
+  {
+    /* Clause-insertion orders: same encoding counts, reordered within
+     * each construction batch (base segment checked here). */
+    static const int clause_orders[3] = {CS_CLAUSE_ORDER_SHORT_FIRST,
+                                         CS_CLAUSE_ORDER_LONG_FIRST,
+                                         CS_CLAUSE_ORDER_LEXICOGRAPHIC};
+    static const char *const clause_names[3] = {"short-first", "long-first",
+                                                "lexicographic"};
+    int oi;
+    for (oi = 0; oi < 3; ++oi) {
+      char msg[160];
+      int sorted_ok = 1;
+      size_t ci;
+      make_tables(3, 0x96, 0, truth, care);
+      base_options(&opts);
+      opts.clause_insertion_order = clause_orders[oi];
+      opts.trace_cegar_cnf = 1;
+      snprintf(msg, sizeof(msg), "zoo2b clause-order %s XOR3 k6 pin",
+               clause_names[oi]);
+      rc = cs_solve_aig_minimum_budget(3, truth, care, 8, 6, &opts, NULL, 0,
+                                       &budget, err, sizeof(err));
+      CHECK(rc == 0 && budget.status == CS_AIG_SAT, msg);
+      if (rc == 0) {
+        CHECK(budget.variables == 315 && budget.clauses == 4078, msg);
+        CHECK(budget.cnf_count == (size_t)budget.clauses, msg);
+        CHECK(budget.symmetry_options_proved_compatible &&
+                  budget.symmetric_input_order_applied &&
+                  budget.signed_symmetry_order_applied,
+              msg);
+        CHECK(cs_satisfies_aig(3, truth, care, 8, budget.gates,
+                               budget.gate_count, budget.output_node,
+                               budget.output_inverted, 0, 0) == 1,
+              msg);
+        for (ci = 1; ci < (size_t)budget.cegar_base_clause_count; ++ci) {
+          const CsStoredClause *prev = &budget.cnf[ci - 1];
+          const CsStoredClause *cur = &budget.cnf[ci];
+          if (oi == 0 && prev->count > cur->count) sorted_ok = 0;
+          if (oi == 1 && prev->count < cur->count) sorted_ok = 0;
+          if (oi == 2 && stored_clause_lex_cmp(prev, cur) > 0) sorted_ok = 0;
+        }
+        CHECK(sorted_ok, msg);
+      }
+      cs_budget_result_clear(&budget);
+    }
+    /* Inside-scope predicate pins (test_synthesis_options): clause
+     * order, dynamic vars, replay/reuse and search profile do not
+     * change the proved-compatible predicate. */
+    base_options(&opts);
+    opts.clause_insertion_order = CS_CLAUSE_ORDER_SHORT_FIRST;
+    CHECK(cs_symmetry_options_proved_compatible(&opts.base),
+          "zoo2b clause-order inside proved scope");
+    base_options(&opts);
+    opts.preallocate_simulation_variables = 0;
+    opts.search_profile = CS_SEARCH_PROFILE_LIGHT;
+    opts.reuse_cegar_rows_across_budgets = 1;
+    {
+      static const int one_row[1] = {1};
+      opts.cegar_replay_rows = one_row;
+      opts.cegar_replay_count = 1;
+    }
+    CHECK(cs_symmetry_options_proved_compatible(&opts.base),
+          "zoo2b dynamic/profile/reuse/replay inside proved scope");
+    CHECK(opts.light_conflicts == 10000, "zoo2b light conflicts default");
+
+    /* Dynamic simulation variables: --no-cegar activates every row,
+     * so totals match the preallocated encoding; ids differ (oracle
+     * traces byte-identical to C++ dynamic mode). */
+    make_tables(3, 0x96, 0, truth, care);
+    base_options(&opts);
+    opts.preallocate_simulation_variables = 0;
+    opts.trace_cegar_cnf = 1;
+    rc = cs_solve_aig_minimum_budget(3, truth, care, 8, 6, &opts, NULL, 0,
+                                     &budget, err, sizeof(err));
+    CHECK(rc == 0 && budget.status == CS_AIG_SAT && budget.variables == 315 &&
+              budget.clauses == 4078,
+          "zoo2b dynamic XOR3 k6 pin");
+    if (rc == 0)
+      CHECK(cs_satisfies_aig(3, truth, care, 8, budget.gates,
+                             budget.gate_count, budget.output_node,
+                             budget.output_inverted, 0, 0) == 1,
+            "zoo2b dynamic XOR3 witness");
+    cs_budget_result_clear(&budget);
+    base_options(&opts);
+    opts.preallocate_simulation_variables = 0;
+    opts.trace_cegar_cnf = 1;
+    rc = cs_solve_aig_minimum_budget(3, truth, care, 8, 2, &opts, NULL, 0,
+                                     &budget, err, sizeof(err));
+    CHECK(rc == 0 && budget.status == CS_AIG_UNSAT &&
+              budget.variables == 55 && budget.clauses == 311,
+          "zoo2b dynamic XOR3 k2 pin");
+    cs_budget_result_clear(&budget);
+    /* Dynamic + factored-mux + lexicographic (test_solver_options
+     * dynamic scenario, single-thread form): XOR3 k5 UNSAT. */
+    base_options(&opts);
+    opts.preallocate_simulation_variables = 0;
+    opts.factored_mux = 1;
+    opts.clause_insertion_order = CS_CLAUSE_ORDER_LEXICOGRAPHIC;
+    opts.trace_cegar_cnf = 1;
+    rc = cs_solve_aig_minimum_budget(3, truth, care, 8, 5, &opts, NULL, 0,
+                                     &budget, err, sizeof(err));
+    CHECK(rc == 0 && budget.status == CS_AIG_UNSAT &&
+              budget.variables == 301 && budget.clauses == 2456,
+          "zoo2b dynamic factored lex XOR3 k5 pin");
+    cs_budget_result_clear(&budget);
+    make_tables(4, 0x8000, 0, truth, care);
+    base_options(&opts);
+    opts.preallocate_simulation_variables = 0;
+    opts.trace_cegar_cnf = 1;
+    rc = cs_solve_aig_minimum_budget(4, truth, care, 16, 3, &opts, NULL, 0,
+                                     &budget, err, sizeof(err));
+    CHECK(rc == 0 && budget.status == CS_AIG_SAT && budget.variables == 153 &&
+              budget.clauses == 1872,
+          "zoo2b dynamic AND4 k3 pin");
+    cs_budget_result_clear(&budget);
+
+    /* CEGAR replay: listed rows go first in order, refinement keeps
+     * replay priority; verdict/witness preserved. */
+    {
+      static const int replay_rows[3] = {5, 3, 7};
+      static const int expect_rows[7] = {5, 3, 7, 1, 2, 4, 6};
+      int ri, rows_ok;
+      make_tables(3, 0x96, 0, truth, care);
+      base_options(&opts);
+      opts.cegar = 1;
+      opts.cegar_row_policy = CS_CEGAR_ROW_FIRST;
+      opts.initial_rows = 2;
+      opts.cegar_replay_rows = replay_rows;
+      opts.cegar_replay_count = 3;
+      rc = cs_solve_aig_minimum_budget(3, truth, care, 8, 6, &opts, NULL, 0,
+                                       &budget, err, sizeof(err));
+      CHECK(rc == 0 && budget.status == CS_AIG_SAT, "zoo2b replay XOR3 SAT");
+      if (rc == 0) {
+        rows_ok = budget.cegar_row_count == 7;
+        for (ri = 0; rows_ok && ri < 7; ++ri)
+          rows_ok = budget.cegar_rows[ri] == expect_rows[ri];
+        CHECK(rows_ok, "zoo2b replay row order pin");
+        CHECK(cs_satisfies_aig(3, truth, care, 8, budget.gates,
+                               budget.gate_count, budget.output_node,
+                               budget.output_inverted, 0, 0) == 1,
+              "zoo2b replay witness");
+      }
+      cs_budget_result_clear(&budget);
+      /* Minimum search with the same replay list. */
+      rc = cs_minimum_aig(3, truth, care, 8, 1, 6, &opts, NULL, NULL, &result,
+                          err, sizeof(err));
+      CHECK(rc == 0 && result.status == CS_AIG_SAT && result.steps == 6,
+            "zoo2b replay minimum SAT");
+      if (rc == 0) CHECK(satisfies_result(3, truth, care, &result),
+                         "zoo2b replay minimum witness");
+      cs_minimum_result_clear(&result);
+    }
+    /* Replay refusals: duplicate, uncared/out-of-range, and the
+     * replay-requires-CEGAR encoder gate (zero-gate shortcut bypasses
+     * it, as in C++ minimum_aig). */
+    {
+      static const int dup_rows[2] = {5, 5};
+      static const int far_row[1] = {9};
+      make_tables(3, 0x96, 0, truth, care);
+      base_options(&opts);
+      opts.cegar = 1;
+      opts.cegar_replay_rows = dup_rows;
+      opts.cegar_replay_count = 2;
+      rc = cs_solve_aig_minimum_budget(3, truth, care, 8, 6, &opts, NULL, 0,
+                                       &budget, err, sizeof(err));
+      CHECK(rc == -1 && strstr(err, "duplicate row") != NULL,
+            "zoo2b replay duplicate refused");
+      cs_budget_result_clear(&budget);
+      base_options(&opts);
+      opts.cegar = 1;
+      opts.cegar_replay_rows = far_row;
+      opts.cegar_replay_count = 1;
+      rc = cs_solve_aig_minimum_budget(3, truth, care, 8, 6, &opts, NULL, 0,
+                                       &budget, err, sizeof(err));
+      CHECK(rc == -1 && strstr(err, "cared, nonredundant") != NULL,
+            "zoo2b replay out-of-range refused");
+      cs_budget_result_clear(&budget);
+      make_tables(2, 0x6, 0x7, truth, care); /* row 3 don't-care */
+      base_options(&opts);
+      opts.cegar = 1;
+      {
+        static const int dc_row[1] = {3};
+        opts.cegar_replay_rows = dc_row;
+        opts.cegar_replay_count = 1;
+      }
+      rc = cs_solve_aig_minimum_budget(2, truth, care, 4, 3, &opts, NULL, 0,
+                                       &budget, err, sizeof(err));
+      CHECK(rc == -1 && strstr(err, "cared, nonredundant") != NULL,
+            "zoo2b replay uncared refused");
+      cs_budget_result_clear(&budget);
+      make_tables(3, 0x96, 0, truth, care);
+      base_options(&opts); /* cegar off */
+      {
+        static const int one_row[1] = {5};
+        opts.cegar_replay_rows = one_row;
+        opts.cegar_replay_count = 1;
+      }
+      rc = cs_minimum_aig(3, truth, care, 8, 1, 6, &opts, NULL, NULL, &result,
+                          err, sizeof(err));
+      CHECK(rc == -1 && strstr(err, "requires CEGAR") != NULL,
+            "zoo2b replay without CEGAR refused");
+      cs_minimum_result_clear(&result);
+      make_tables(2, 0x0, 0, truth, care); /* constant zero-gate */
+      base_options(&opts);
+      opts.cegar_replay_rows = dup_rows;
+      opts.cegar_replay_count = 2;
+      rc = cs_minimum_aig(2, truth, care, 4, 0, 1, &opts, NULL, NULL, &result,
+                          err, sizeof(err));
+      CHECK(rc == 0 && result.status == CS_AIG_SAT && result.steps == 0,
+            "zoo2b replay zero-gate bypass");
+      cs_minimum_result_clear(&result);
+    }
+
+    /* Reuse CEGAR rows across budgets: counterexample rows from k2
+     * seed every later budget (rows_reused pin from the oracle run). */
+    {
+      BudgetCapture capture;
+      memset(&capture, 0, sizeof(capture));
+      make_tables(3, 0x96, 0, truth, care);
+      base_options(&opts);
+      opts.cegar = 1;
+      opts.cegar_row_policy = CS_CEGAR_ROW_FIRST;
+      opts.initial_rows = 2;
+      opts.reuse_cegar_rows_across_budgets = 1;
+      rc = cs_minimum_aig(3, truth, care, 8, 1, 6, &opts, capture_callback,
+                          &capture, &result, err, sizeof(err));
+      CHECK(rc == 0 && result.status == CS_AIG_SAT && result.steps == 6,
+            "zoo2b reuse XOR3 minimum SAT");
+      if (rc == 0) CHECK(satisfies_result(3, truth, care, &result),
+                         "zoo2b reuse witness");
+      CHECK(capture.count == 5 && capture.budgets[0] == 2 &&
+                capture.rows_reused[0] == 0 && capture.rows_reused[1] == 6 &&
+                capture.rows_reused[4] == 6,
+            "zoo2b reuse rows_reused pin");
+      cs_minimum_result_clear(&result);
+    }
+
+    /* Search profiles (minimum-search only, mirroring solve_profile):
+     * light strips the six pruning switches and stands with
+     * method light-sat; adaptive caps the light attempt and falls
+     * back with merged stats; the single-budget entry ignores the
+     * profile entirely (solve_budget_internal, as in C++). */
+    {
+      BudgetCapture capture;
+      make_tables(3, 0x96, 0, truth, care);
+      base_options(&opts);
+      opts.search_profile = CS_SEARCH_PROFILE_LIGHT;
+      memset(&capture, 0, sizeof(capture));
+      rc = cs_minimum_aig(3, truth, care, 8, 6, 6, &opts, capture_callback,
+                          &capture, &result, err, sizeof(err));
+      CHECK(rc == 0 && result.status == CS_AIG_SAT, "zoo2b light XOR3 SAT");
+      CHECK(capture.count == 1 &&
+                strcmp(capture.methods[0], "light-sat") == 0 &&
+                capture.light_attempted[0] == 0,
+            "zoo2b light method pin");
+      cs_minimum_result_clear(&result);
+      /* Light with a stripped flag on: the encoding is the default
+       * one (315/4078), unlike the standard cofactor encoding. */
+      base_options(&opts);
+      opts.search_profile = CS_SEARCH_PROFILE_LIGHT;
+      opts.base.cofactor_reader_caps = 1;
+      rc = cs_minimum_aig(3, truth, care, 8, 6, 6, &opts, NULL, NULL, &result,
+                          err, sizeof(err));
+      CHECK(rc == 0 && result.status == CS_AIG_SAT &&
+                result.budget_count == 1 &&
+                result.budgets[0].variables == 315 &&
+                result.budgets[0].clauses == 4078,
+            "zoo2b light strips cofactor pin");
+      cs_minimum_result_clear(&result);
+      base_options(&opts);
+      opts.base.cofactor_reader_caps = 1;
+      rc = cs_minimum_aig(3, truth, care, 8, 6, 6, &opts, NULL, NULL, &result,
+                          err, sizeof(err));
+      CHECK(rc == 0 && result.budget_count == 1 &&
+                result.budgets[0].variables == 238 &&
+                result.budgets[0].clauses == 3581,
+            "zoo2b standard cofactor contrast pin");
+      cs_minimum_result_clear(&result);
+      /* Single-budget entry ignores the profile (C++ parity). */
+      base_options(&opts);
+      opts.search_profile = CS_SEARCH_PROFILE_LIGHT;
+      opts.base.cofactor_reader_caps = 1;
+      rc = cs_solve_aig_minimum_budget(3, truth, care, 8, 6, &opts, NULL, 0,
+                                       &budget, err, sizeof(err));
+      CHECK(rc == 0 && budget.variables == 238 && budget.clauses == 3581 &&
+                strcmp(budget.method, "sat") == 0 &&
+                budget.light_attempted == 0,
+            "zoo2b single-budget profile ignored pin");
+      cs_budget_result_clear(&budget);
+      /* Adaptive: light decides under the default cap. */
+      base_options(&opts);
+      opts.search_profile = CS_SEARCH_PROFILE_ADAPTIVE;
+      memset(&capture, 0, sizeof(capture));
+      rc = cs_minimum_aig(3, truth, care, 8, 6, 6, &opts, capture_callback,
+                          &capture, &result, err, sizeof(err));
+      CHECK(rc == 0 && result.status == CS_AIG_SAT &&
+                capture.count == 1 &&
+                strcmp(capture.methods[0], "light-sat") == 0 &&
+                capture.light_attempted[0] == 1 &&
+                capture.light_fallback[0] == 0 &&
+                capture.light_conflicts[0] > 0,
+            "zoo2b adaptive light-decides pin");
+      cs_minimum_result_clear(&result);
+      /* Adaptive: a 1-conflict light cap forces the strong fallback. */
+      base_options(&opts);
+      opts.search_profile = CS_SEARCH_PROFILE_ADAPTIVE;
+      opts.light_conflicts = 1;
+      memset(&capture, 0, sizeof(capture));
+      rc = cs_minimum_aig(3, truth, care, 8, 6, 6, &opts, capture_callback,
+                          &capture, &result, err, sizeof(err));
+      CHECK(rc == 0 && result.status == CS_AIG_SAT &&
+                capture.count == 1 &&
+                strcmp(capture.methods[0], "strong-fallback") == 0 &&
+                capture.light_attempted[0] == 1 &&
+                capture.light_fallback[0] == 1 &&
+                capture.light_conflicts[0] == 1,
+            "zoo2b adaptive fallback pin");
+      if (rc == 0) CHECK(satisfies_result(3, truth, care, &result),
+                         "zoo2b adaptive fallback witness");
+      cs_minimum_result_clear(&result);
+      /* Adaptive: overall budget exhausted by the light attempt. */
+      base_options(&opts);
+      opts.search_profile = CS_SEARCH_PROFILE_ADAPTIVE;
+      opts.conflict_budget = 10;
+      memset(&capture, 0, sizeof(capture));
+      rc = cs_minimum_aig(3, truth, care, 8, 6, 6, &opts, capture_callback,
+                          &capture, &result, err, sizeof(err));
+      CHECK(rc == 0 && result.status == CS_AIG_UNKNOWN &&
+                capture.count == 1 &&
+                strcmp(capture.methods[0], "light-sat") == 0 &&
+                capture.light_attempted[0] == 1 &&
+                capture.light_fallback[0] == 0 &&
+                capture.light_conflicts[0] == 10,
+            "zoo2b adaptive exhaustion pin");
+      cs_minimum_result_clear(&result);
+      /* Adaptive with a zero light budget refuses at the first budget
+       * (the CLI rejects 0 earlier); the zero-gate shortcut bypasses. */
+      base_options(&opts);
+      opts.search_profile = CS_SEARCH_PROFILE_ADAPTIVE;
+      opts.light_conflicts = 0;
+      rc = cs_minimum_aig(3, truth, care, 8, 1, 6, &opts, NULL, NULL, &result,
+                          err, sizeof(err));
+      CHECK(rc == -1 &&
+                strstr(err, "adaptive light conflict budget must be "
+                            "positive") != NULL,
+            "zoo2b adaptive zero light budget refused");
+      cs_minimum_result_clear(&result);
+      make_tables(2, 0x0, 0, truth, care);
+      rc = cs_minimum_aig(2, truth, care, 4, 0, 1, &opts, NULL, NULL, &result,
+                          err, sizeof(err));
+      CHECK(rc == 0 && result.status == CS_AIG_SAT && result.steps == 0,
+            "zoo2b adaptive zero-gate bypass");
+      cs_minimum_result_clear(&result);
+    }
+
+    /* Monotone full basis with the batch-2b encodings: dynamic +
+     * lexicographic AND4 stays AND/OR-only; explicit truth-table ops
+     * refuse by the monotone scope (test_solver_options lines
+     * 268-279 extended). */
+    make_tables(4, 0x8000, 0, truth, care);
+    base_options(&opts);
+    opts.base.monotone = 1;
+    opts.preallocate_simulation_variables = 0;
+    opts.clause_insertion_order = CS_CLAUSE_ORDER_LEXICOGRAPHIC;
+    rc = cs_minimum_aig(4, truth, care, 16, 3, 3, &opts, NULL, NULL, &result,
+                        err, sizeof(err));
+    CHECK(rc == 0 && result.status == CS_AIG_SAT, "zoo2b monotone dyn lex SAT");
+    if (rc == 0) {
+      size_t gi;
+      int and_or_only = 1;
+      CHECK(satisfies_result(4, truth, care, &result),
+            "zoo2b monotone dyn lex witness");
+      for (gi = 0; gi < result.gate_count; ++gi)
+        if (result.gates[gi].truth_table != 8 &&
+            result.gates[gi].truth_table != 14)
+          and_or_only = 0;
+      CHECK(and_or_only, "zoo2b monotone dyn lex AND/OR only");
+    }
+    cs_minimum_result_clear(&result);
+    make_tables(2, 0x8, 0, truth, care);
+    base_options(&opts);
+    opts.base.monotone = 1;
+    opts.truth_table_operators = 1;
+    rc = cs_solve_aig_minimum_budget(2, truth, care, 4, 1, &opts, NULL, 0,
+                                     &budget, err, sizeof(err));
+    CHECK(rc == -1 && strstr(err, "monotone combines") != NULL,
+          "zoo2b monotone truth-table ops refused");
     cs_budget_result_clear(&budget);
   }
 

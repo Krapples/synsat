@@ -12,7 +12,7 @@
  *   - SD0/GE JSON blocks are omitted (counters are zero; enabling the
  *     census/SOB env knobs is refused, Phase 12 D6);
  *   - topology fences, portfolios, cubes and the remaining encoder
- *     zoo (Phase 8 batches 1 and 2a are implemented) are refused at the
+ *     zoo (Phase 8 batches 1, 2a and 2b are implemented) are refused at the
  *     CLI/library boundary (Phases 8/11). Single-solver
  *     proof modes (DRUP/LRUP text/binary, retained LRUP steps,
  *     --proof-timing) are implemented (SYN-3); cube proof packages are
@@ -158,6 +158,9 @@ void cs_search_options_init(CsSearchOptions *options) {
   options->cegar_row_policy = CS_CEGAR_ROW_RANDOM;
   options->cegar_refinement = CS_CEGAR_REFINE_ALL;
   options->cegar_batch_size = 4;
+  options->cegar_replay_rows = NULL;
+  options->cegar_replay_count = 0;
+  options->reuse_cegar_rows_across_budgets = 0;
   options->exactly_one = CS_EXACTLY_ONE_SEQUENTIAL;
   options->pairwise_threshold = 8;
   options->all_steps_used = 1;
@@ -185,6 +188,7 @@ void cs_search_options_init(CsSearchOptions *options) {
   options->conflict_budget = 0;
   options->first_gate_bounds = 0;
   options->search_profile = CS_SEARCH_PROFILE_STANDARD;
+  options->light_conflicts = 10000;
   options->portfolio_workers = 1;
   options->cube_workers = -1;
   options->produce_proof = 0;
@@ -538,18 +542,12 @@ static int validate_search_options(const CsSearchOptions *options, int n,
                    "rather than silently falling back to pairwise)");
   if (options->exactly_one < 0 || options->exactly_one > 3)
     return set_err(err, err_cap, "unknown cardinality encoding");
-  if (options->clause_insertion_order != CS_CLAUSE_ORDER_ORIGINAL)
-    return set_err(err, err_cap,
-                   "--clause-order is not implemented in this build "
-                   "(encoder zoo is Phase 8)");
-  if (!options->preallocate_simulation_variables)
-    return set_err(err, err_cap,
-                   "--dynamic-simulation-vars is not implemented in this "
-                   "build (encoder zoo is Phase 8)");
-  if (options->search_profile != CS_SEARCH_PROFILE_STANDARD)
-    return set_err(err, err_cap,
-                   "--search-profile light/adaptive is not implemented in "
-                   "this build (Phase 8)");
+  if (options->clause_insertion_order < 0 ||
+      options->clause_insertion_order > CS_CLAUSE_ORDER_LEXICOGRAPHIC)
+    return set_err(err, err_cap, "unknown clause order");
+  if (options->search_profile < 0 ||
+      options->search_profile > CS_SEARCH_PROFILE_ADAPTIVE)
+    return set_err(err, err_cap, "unknown search profile");
   if (options->portfolio_workers < 1)
     return set_err(err, err_cap, "--portfolio needs N >= 1");
   if (options->portfolio_workers > 1)
@@ -565,8 +563,11 @@ static int validate_search_options(const CsSearchOptions *options, int n,
    * essential_input_coverage, signed_path_constraints) and batch-2a
    * flags (prune_output_canalization, full_no_reapplication,
    * signed_reconvergence_no_reapplication, prefix_colex,
-   * factored_mux) are implemented in the encoder; the remaining zoo
-   * refusals above stay. elimination_max_slack < 0 is refused at the
+   * factored_mux) and batch-2b flags (clause_insertion_order,
+   * dynamic simulation variables, cegar_replay_rows /
+   * reuse_cegar_rows_across_budgets, light/adaptive profiles) are
+   * implemented in the encoder; the remaining refusals above stay.
+   * elimination_max_slack < 0 is refused at the
    * CLI parse (C++ "negative elimination slack"); the encoder only
    * reads values the CLI/library caller supplied. The full/signed
    * rules are minimum-search-only: cs_solve_aig_minimum_budget
@@ -959,6 +960,14 @@ static int pairvec_push(PairVec *v, PairSelector pair) {
   return 0;
 }
 
+/* One buffered clause for non-original clause-insertion orders
+ * (synthesis.cpp pending_clauses_): flushed (stably reordered) at the
+ * end of construction and after every added row (finish_row). */
+typedef struct {
+  int32_t *lits;
+  size_t count;
+} PendingClause;
+
 typedef struct {
   int n;
   int budget;
@@ -986,6 +995,12 @@ typedef struct {
   CsStoredClause *cnf;
   size_t cnf_count;
   size_t cnf_cap;
+  PendingClause *pending;
+  size_t pending_count;
+  size_t pending_cap;
+  IntVec replay_rows;
+  size_t replay_position;
+  uint8_t *replay_selected;
   size_t clause_count;
   int keep_clauses;
   int base_clause_count;
@@ -1023,8 +1038,121 @@ static int enc_new_variable(Enc *e, int role, int gate, int row) {
   return variable;
 }
 
+/* Pending-clause order comparison (synthesis.cpp:1043-1065): short/long
+ * first compare only clause length; lexicographic compares the literal
+ * vectors elementwise (shorter shared prefix first). Ties keep the
+ * original (stable) order via the merge sort below. */
+static int enc_pending_cmp(const PendingClause *a, const PendingClause *b,
+                           int order) {
+  size_t i, common;
+  if (order == CS_CLAUSE_ORDER_SHORT_FIRST) {
+    if (a->count != b->count) return a->count < b->count ? -1 : 1;
+    return 0;
+  }
+  if (order == CS_CLAUSE_ORDER_LONG_FIRST) {
+    if (a->count != b->count) return a->count > b->count ? -1 : 1;
+    return 0;
+  }
+  common = a->count < b->count ? a->count : b->count;
+  for (i = 0; i < common; ++i) {
+    if (a->lits[i] != b->lits[i])
+      return a->lits[i] < b->lits[i] ? -1 : 1;
+  }
+  if (a->count != b->count) return a->count < b->count ? -1 : 1;
+  return 0;
+}
+
+static int enc_pending_store(Enc *e, const int *lits, size_t count) {
+  int32_t *copy;
+  if (e->pending_count == e->pending_cap) {
+    size_t cap = e->pending_cap ? e->pending_cap * 2 : 4096;
+    PendingClause *next =
+        (PendingClause *)realloc(e->pending, cap * sizeof(PendingClause));
+    if (!next) return enc_fail(e, -2, "out of memory");
+    e->pending = next;
+    e->pending_cap = cap;
+  }
+  copy = (int32_t *)malloc(sizeof(int32_t) * (count ? count : 1));
+  if (!copy) return enc_fail(e, -2, "out of memory");
+  if (count) memcpy(copy, lits, count * sizeof(int));
+  e->pending[e->pending_count].lits = copy;
+  e->pending[e->pending_count].count = count;
+  e->pending_count += 1;
+  return 0;
+}
+
+/* flush_clauses transliteration: stably reorder the pending batch,
+ * then hand each clause to the solver (and the retained CNF, in the
+ * same order) exactly as the original-order path would. */
+static int enc_flush_clauses(Enc *e) {
+  const int order = e->opts->clause_insertion_order;
+  size_t i, width;
+  PendingClause *tmp;
+  if (order == CS_CLAUSE_ORDER_ORIGINAL || e->pending_count == 0) return 0;
+  tmp = (PendingClause *)malloc(sizeof(PendingClause) * e->pending_count);
+  if (!tmp) return enc_fail(e, -2, "out of memory");
+  for (width = 1; width < e->pending_count; width *= 2) {
+    size_t lo;
+    for (lo = 0; lo < e->pending_count; lo += 2 * width) {
+      size_t mid = lo + width < e->pending_count ? lo + width
+                                                  : e->pending_count;
+      size_t hi = lo + 2 * width < e->pending_count ? lo + 2 * width
+                                                     : e->pending_count;
+      size_t a = lo, b = mid, k = lo;
+      while (a < mid && b < hi) {
+        if (enc_pending_cmp(&e->pending[a], &e->pending[b], order) <= 0)
+          tmp[k++] = e->pending[a++];
+        else
+          tmp[k++] = e->pending[b++];
+      }
+      while (a < mid) tmp[k++] = e->pending[a++];
+      while (b < hi) tmp[k++] = e->pending[b++];
+    }
+    memcpy(e->pending, tmp, sizeof(PendingClause) * e->pending_count);
+    if (width > (size_t)-1 / 2) break;
+  }
+  free(tmp);
+  for (i = 0; i < e->pending_count; ++i) {
+    int32_t *lits = e->pending[i].lits;
+    const size_t count = e->pending[i].count;
+    const int ret = cf_add_clause(e->solver, lits, (int)count);
+    e->pending[i].lits = NULL;
+    if (ret == -2) {
+      free(lits);
+      return enc_fail(e, -2, "out of memory");
+    }
+    if (ret == -1) {
+      free(lits);
+      return enc_fail(e, -1, "invalid literal in generated clause");
+    }
+    e->clause_count += 1;
+    if (e->keep_clauses) {
+      if (e->cnf_count == e->cnf_cap) {
+        size_t cap = e->cnf_cap ? e->cnf_cap * 2 : 4096;
+        CsStoredClause *next = (CsStoredClause *)realloc(
+            e->cnf, cap * sizeof(CsStoredClause));
+        if (!next) {
+          free(lits);
+          return enc_fail(e, -2, "out of memory");
+        }
+        e->cnf = next;
+        e->cnf_cap = cap;
+      }
+      e->cnf[e->cnf_count].lits = lits;
+      e->cnf[e->cnf_count].count = count;
+      e->cnf_count += 1;
+    } else {
+      free(lits);
+    }
+  }
+  e->pending_count = 0;
+  return 0;
+}
+
 static int enc_clause(Enc *e, const int *lits, size_t count) {
   int ret;
+  if (e->opts->clause_insertion_order != CS_CLAUSE_ORDER_ORIGINAL)
+    return enc_pending_store(e, lits, count);
   if (e->keep_clauses) {
     if (e->cnf_count == e->cnf_cap) {
       size_t cap = e->cnf_cap ? e->cnf_cap * 2 : 4096;
@@ -1365,6 +1493,17 @@ static int enc_exclude_first_gate_choices(Enc *e) {
 }
 
 static int enc_preallocate_simulation_variables(Enc *e) {
+  /* Dynamic simulation variables (synthesis.cpp:1067-1068): with
+   * preallocation off nothing is reserved up front; enc_add_row creates
+   * the row's variables on activation instead. */
+  if (!e->opts->preallocate_simulation_variables) {
+    size_t r;
+    e->row_first_variable =
+        (int *)malloc(sizeof(int) * (e->rows ? e->rows : 1));
+    if (!e->row_first_variable) return enc_fail(e, -2, "out of memory");
+    for (r = 0; r < e->rows; ++r) e->row_first_variable[r] = -1;
+    return 0;
+  }
   /* Factored mux (synthesis.cpp:1067-1088): each row reserves its
    * budget truth values plus, per gate, two gate-argument variables
    * (3x variables per row), created after that row's truth values. */
@@ -2831,26 +2970,49 @@ static int enc_add_row(Enc *e, int row) {
   e->row_active[row] = 1;
   rc = intvec_push(&e->row_order, row);
   if (rc != 0) return enc_fail(e, rc, "out of memory");
-  next = e->row_first_variable[row];
-  for (gate = 0; gate < e->budget; ++gate) {
-    e->row_values[gate] = next++;
-    if (cf_set_variable_active(e->solver, e->row_values[gate], true) != CF_OK)
-      return enc_fail(e, -2, "out of memory");
+  /* Row simulation variables (synthesis.cpp:2124-2147): preallocated
+   * rows activate their reserved consecutive ids; dynamic rows create
+   * fresh variables now (truth values first, then factored arguments
+   * gate by gate, side by side). */
+  if (e->opts->preallocate_simulation_variables) {
+    next = e->row_first_variable[row];
+    for (gate = 0; gate < e->budget; ++gate) {
+      e->row_values[gate] = next++;
+      if (cf_set_variable_active(e->solver, e->row_values[gate], true) !=
+          CF_OK)
+        return enc_fail(e, -2, "out of memory");
+    }
+    if (e->opts->factored_mux) {
+      int side;
+      for (gate = 0; gate < e->budget; ++gate)
+        for (side = 0; side < 2; ++side) {
+          e->row_arguments[gate * 2 + side] = next++;
+          if (cf_set_variable_active(e->solver,
+                                     e->row_arguments[gate * 2 + side],
+                                     true) != CF_OK)
+            return enc_fail(e, -2, "out of memory");
+        }
+    }
+  } else {
+    for (gate = 0; gate < e->budget; ++gate) {
+      e->row_values[gate] =
+          enc_new_variable(e, CF_ROLE_TRUTH_VALUE, gate, row);
+      if (e->row_values[gate] < 0) return -1;
+    }
+    if (e->opts->factored_mux) {
+      int side;
+      for (gate = 0; gate < e->budget; ++gate)
+        for (side = 0; side < 2; ++side) {
+          e->row_arguments[gate * 2 + side] =
+              enc_new_variable(e, CF_ROLE_GATE_ARGUMENT, gate, row);
+          if (e->row_arguments[gate * 2 + side] < 0) return -1;
+        }
+    }
   }
-  /* Factored mux (synthesis.cpp:2123-2152): the row's argument
-   * variables follow its truth values in the preallocation, gate by
-   * gate, side by side; the factored clauses replace the per-pair
-   * direct encoding below (the output tail is shared). */
+  /* Factored mux (synthesis.cpp:2148-2152): the factored clauses
+   * replace the per-pair direct encoding below (the shared output
+   * tail and finish_row live after it). */
   if (e->opts->factored_mux) {
-    int side;
-    for (gate = 0; gate < e->budget; ++gate)
-      for (side = 0; side < 2; ++side) {
-        e->row_arguments[gate * 2 + side] = next++;
-        if (cf_set_variable_active(e->solver,
-                                   e->row_arguments[gate * 2 + side],
-                                   true) != CF_OK)
-          return enc_fail(e, -2, "out of memory");
-      }
     rc = enc_add_factored_row_clauses(e, row);
     if (rc != 0) return rc;
   } else
@@ -2932,6 +3094,10 @@ static int enc_add_row(Enc *e, int row) {
       if (rc != 0) return rc;
     }
   }
+  /* finish_row (synthesis.cpp:2226-2230): flush the pending batch
+   * before recording this row's clause offset / variable count. */
+  rc = enc_flush_clauses(e);
+  if (rc != 0) return rc;
   rc = intvec_push(&e->clause_offsets, (int)e->clause_count);
   if (rc != 0) return enc_fail(e, rc, "out of memory");
   rc = intvec_push(&e->round_variables, e->solver->variable_count);
@@ -3195,6 +3361,10 @@ static void enc_free(Enc *e) {
   intvec_free(&e->round_variables);
   for (i = 0; i < e->cnf_count; ++i) free(e->cnf[i].lits);
   free(e->cnf);
+  for (i = 0; i < e->pending_count; ++i) free(e->pending[i].lits);
+  free(e->pending);
+  intvec_free(&e->replay_rows);
+  free(e->replay_selected);
   free(e->nearest);
   free(e->row_features);
   free(e->row_values);
@@ -3282,13 +3452,18 @@ static int enc_init(Enc *e, int n, int budget, const uint8_t *truth,
   if (!e->solver) return enc_fail(e, -2, "out of memory");
   rc = enc_configure_solver(e);
   if (rc != 0) return rc;
+  /* Constructor replay gate (synthesis.cpp:482-483), at the C++
+   * insertion point so zero-gate minimum shortcuts never reach it. */
+  if (!opts->cegar && opts->cegar_replay_count > 0)
+    return enc_fail(e, -1, "CEGAR row replay requires CEGAR to be enabled");
   e->pairs = (PairVec *)calloc((size_t)budget, sizeof(PairVec));
   e->ops = (int *)calloc((size_t)budget * 4, sizeof(int));
   e->row_active = (uint8_t *)calloc(rows ? rows : 1, 1);
+  e->replay_selected = (uint8_t *)calloc(rows ? rows : 1, 1);
   e->row_values = (int *)malloc(sizeof(int) * (size_t)budget);
   e->row_arguments = (int *)malloc(sizeof(int) * (size_t)budget * 2u);
-  if (!e->pairs || !e->ops || !e->row_active || !e->row_values ||
-      !e->row_arguments)
+  if (!e->pairs || !e->ops || !e->row_active || !e->replay_selected ||
+      !e->row_values || !e->row_arguments)
     return enc_fail(e, -2, "out of memory");
   if (!care[0]) {
     e->inverter = enc_new_variable(e, CF_ROLE_AUXILIARY, -1, -1);
@@ -3315,6 +3490,9 @@ static int enc_init(Enc *e, int n, int budget, const uint8_t *truth,
   rc = enc_preallocate_simulation_variables(e);
   if (rc != 0) return rc;
   rc = enc_add_minimum_search_constraints(e);
+  if (rc != 0) return rc;
+  /* flush_clauses before the base counts freeze (synthesis.cpp:510). */
+  rc = enc_flush_clauses(e);
   if (rc != 0) return rc;
   e->base_clause_count = (int)e->clause_count;
   e->base_variable_count = e->solver->variable_count;
@@ -3422,7 +3600,75 @@ static int enc_run(Enc *e, const int *seed_rows, size_t seed_count,
       if (rc != 0) { rc = enc_fail(e, rc, "out of memory"); goto done; }
     }
   }
-  if (e->opts->cegar &&
+  /* CEGAR replay (synthesis.cpp:677-696): validate the explicit rows,
+   * put the still-inactive ones first in listed order, then the rest
+   * of the cared rows; replay_rows_ drives refinement priority below.
+   * The shuffle/diverse/information-gain initial orderings all stand
+   * aside while a replay list is present. */
+  e->replay_rows.len = 0;
+  e->replay_position = 0;
+  if (e->opts->cegar_replay_count > 0) {
+    IntVec ordered;
+    uint8_t *seen;
+    size_t ri;
+    memset(&ordered, 0, sizeof(ordered));
+    if (!e->opts->cegar_replay_rows) {
+      rc = enc_fail(e, -1,
+                    "CEGAR replay rows must be cared, nonredundant "
+                    "assignments");
+      goto done;
+    }
+    seen = (uint8_t *)calloc(e->rows ? e->rows : 1, 1);
+    if (!seen) {
+      rc = enc_fail(e, -2, "out of memory");
+      goto done;
+    }
+    for (ri = 0; ri < e->opts->cegar_replay_count; ++ri) {
+      const int row = e->opts->cegar_replay_rows[ri];
+      if (row < 0 || (size_t)row >= e->rows || !e->care[row] ||
+          (row == 0 && e->inverter == 0)) {
+        free(seen);
+        intvec_free(&ordered);
+        rc = enc_fail(e, -1,
+                      "CEGAR replay rows must be cared, nonredundant "
+                      "assignments");
+        goto done;
+      }
+      if (seen[row]) {
+        free(seen);
+        intvec_free(&ordered);
+        rc = enc_fail(e, -1,
+                      "CEGAR replay sequence contains a duplicate row");
+        goto done;
+      }
+      seen[row] = 1;
+      if (!e->row_active[row]) {
+        rc = intvec_push(&e->replay_rows, row);
+        if (rc == 0) rc = intvec_push(&ordered, row);
+        if (rc != 0) {
+          free(seen);
+          intvec_free(&ordered);
+          rc = enc_fail(e, rc, "out of memory");
+          goto done;
+        }
+      }
+    }
+    for (i = 0; i < cared.len; ++i) {
+      if (!seen[cared.data[i]]) {
+        rc = intvec_push(&ordered, cared.data[i]);
+        if (rc != 0) {
+          free(seen);
+          intvec_free(&ordered);
+          rc = enc_fail(e, rc, "out of memory");
+          goto done;
+        }
+      }
+    }
+    free(seen);
+    free(cared.data);
+    cared = ordered;
+  }
+  if (e->opts->cegar && e->opts->cegar_replay_count == 0 &&
       e->opts->cegar_row_policy == CS_CEGAR_ROW_RANDOM) {
     enc_shuffle(e, cared.data, cared.len);
   }
@@ -3441,13 +3687,13 @@ static int enc_run(Enc *e, const int *seed_rows, size_t seed_count,
     } else {
       initial_count = (int)cared.len;
     }
-    if (e->opts->cegar &&
+    if (e->opts->cegar && e->opts->cegar_replay_count == 0 &&
         e->opts->cegar_row_policy == CS_CEGAR_ROW_DIVERSE) {
       rc = enc_diversify_rows(e, cared.data, cared.len,
                               (size_t)initial_count);
       if (rc != 0) goto done;
     }
-    if (e->opts->cegar &&
+    if (e->opts->cegar && e->opts->cegar_replay_count == 0 &&
         e->opts->cegar_row_policy == CS_CEGAR_ROW_INFORMATION_GAIN) {
       rc = enc_select_information_gain_rows(e, cared.data, cared.len,
                                             (size_t)initial_count);
@@ -3457,6 +3703,11 @@ static int enc_run(Enc *e, const int *seed_rows, size_t seed_count,
       rc = enc_add_row(e, cared.data[idx]);
       if (rc != 0) goto done;
     }
+    /* The first initial_count cared rows are the replay prefix. */
+    e->replay_position =
+        (size_t)initial_count < e->replay_rows.len
+            ? (size_t)initial_count
+            : e->replay_rows.len;
   }
   values = (int *)malloc(sizeof(int) * ((size_t)e->n + (size_t)e->budget + 1));
   if (!values) { rc = enc_fail(e, -2, "out of memory"); goto done; }
@@ -3524,6 +3775,7 @@ static int enc_run(Enc *e, const int *seed_rows, size_t seed_count,
       size_t batch = 1;
       IntVec selected;
       size_t chosen_count;
+      const int replay = e->replay_position < e->replay_rows.len;
       memset(&selected, 0, sizeof(selected));
       if (e->opts->cegar_refinement == CS_CEGAR_REFINE_BATCH)
         batch = (size_t)(e->opts->cegar_batch_size > 1
@@ -3539,6 +3791,26 @@ static int enc_run(Enc *e, const int *seed_rows, size_t seed_count,
         batch = (size_t)(capped > 1 ? capped : 1);
       }
       if (batch > failing.len) batch = failing.len;
+      /* Replay priority (synthesis.cpp:778-788): remaining replay rows
+       * fill the batch first; counterexamples are then chosen from
+       * rows not already replay-selected. */
+      {
+        if (replay)
+          memset(e->replay_selected, 0, e->rows ? e->rows : 1);
+        while (e->replay_position < e->replay_rows.len &&
+               selected.len < batch) {
+          const int replay_row = e->replay_rows.data[e->replay_position++];
+          if (!e->row_active[replay_row]) {
+            rc = intvec_push(&selected, replay_row);
+            if (rc != 0) {
+              rc = enc_fail(e, rc, "out of memory");
+              intvec_free(&selected);
+              goto done;
+            }
+            e->replay_selected[replay_row] = 1;
+          }
+        }
+      }
       if (selected.len < batch &&
           e->opts->cegar_row_policy == CS_CEGAR_ROW_DIVERSE) {
         rc = enc_diversify_rows(e, failing.data, failing.len, batch);
@@ -3553,7 +3825,8 @@ static int enc_run(Enc *e, const int *seed_rows, size_t seed_count,
       }
       for (i = 0; i < failing.len && selected.len < batch; ++i) {
         const int failing_row = failing.data[i];
-        if (!e->row_active[failing_row]) {
+        if (!e->row_active[failing_row] &&
+            (!replay || !e->replay_selected[failing_row])) {
           rc = intvec_push(&selected, failing_row);
           if (rc != 0) {
             rc = enc_fail(e, rc, "out of memory");
@@ -3578,11 +3851,19 @@ static int enc_run(Enc *e, const int *seed_rows, size_t seed_count,
           intvec_free(&selected);
           goto done;
         }
-        rc = intvec_push(&e->counterexample_rows, chosen);
-        if (rc != 0) {
-          rc = enc_fail(e, rc, "out of memory");
-          intvec_free(&selected);
-          goto done;
+        if (replay) e->replay_selected[chosen] = 0;
+        /* Replay-chosen rows are recorded as counterexamples only when
+         * the model actually fails them (synthesis.cpp:801-807). */
+        if (!replay ||
+            evaluate_row(e->n, gates, (size_t)e->budget, output_node,
+                         output_inverted, values, (unsigned)chosen) !=
+                e->truth[chosen]) {
+          rc = intvec_push(&e->counterexample_rows, chosen);
+          if (rc != 0) {
+            rc = enc_fail(e, rc, "out of memory");
+            intvec_free(&selected);
+            goto done;
+          }
         }
         rc = enc_add_row(e, chosen);
         if (rc != 0) { intvec_free(&selected); goto done; }
@@ -3699,6 +3980,126 @@ static int solve_budget_single(int n, const uint8_t *truth,
   return rc;
 }
 
+/* light_options + solve_profile transliteration
+ * (synthesis.cpp:3504-3548), minimum-search only: the public
+ * single-budget entry goes straight to solve_budget_single
+ * (solve_budget_internal) exactly as C++ solve_aig_minimum_budget does.
+ * Light strips the six opt-in pruning switches (complexity_bounds and
+ * everything else carry over); a definitive light result stands with
+ * method "light-sat" and no light_* fields. Adaptive caps the light
+ * attempt at light_conflicts (further capped by any overall conflict
+ * budget); an UNKNOWN light attempt falls back to the full options
+ * seeded with the original seeds plus the light counterexample rows,
+ * with stats merged (strong + light) and the light_* fields set. */
+static CsSearchOptions light_options_of(const CsSearchOptions *source) {
+  CsSearchOptions light = *source;
+  light.base.cofactor_reader_caps = 0;
+  light.base.residual_frontier = 0;
+  light.base.recursive_gate_elimination = 0;
+  light.base.single_reader_constraints = 0;
+  light.base.signed_path_constraints = 0;
+  light.base.full_no_reapplication = 0;
+  return light;
+}
+
+static int solve_budget_profile(int n, const uint8_t *truth,
+                                const uint8_t *care, size_t rows, int budget,
+                                const CsSearchOptions *options,
+                                const int *seed_rows, size_t seed_count,
+                                CsBudgetResult *out, char *err,
+                                size_t err_cap) {
+  CsSearchOptions light;
+  if (options->search_profile != CS_SEARCH_PROFILE_ADAPTIVE &&
+      options->search_profile != CS_SEARCH_PROFILE_LIGHT)
+    return solve_budget_single(n, truth, care, rows, budget, options,
+                               seed_rows, seed_count, out, err, err_cap);
+  light = light_options_of(options);
+  if (options->search_profile == CS_SEARCH_PROFILE_LIGHT) {
+    int rc = solve_budget_single(n, truth, care, rows, budget, &light,
+                                 seed_rows, seed_count, out, err, err_cap);
+    if (rc == 0) copy_method(out->method, sizeof(out->method), "light-sat");
+    return rc;
+  }
+  /* Adaptive. */
+  light.conflict_budget = options->light_conflicts;
+  if (options->conflict_budget &&
+      light.conflict_budget > options->conflict_budget)
+    light.conflict_budget = options->conflict_budget;
+  if (!light.conflict_budget)
+    return set_err(err, err_cap,
+                   "adaptive light conflict budget must be positive");
+  {
+    CsBudgetResult light_result;
+    CfStats light_stats;
+    double light_seconds;
+    int fallback;
+    int rc;
+    uint64_t begin;
+    memset(&light_result, 0, sizeof(light_result));
+    light_result.output_node = -1;
+    copy_method(light_result.method, sizeof(light_result.method), "sat");
+    begin = cf_now_ns();
+    rc = solve_budget_single(n, truth, care, rows, budget, &light, seed_rows,
+                             seed_count, &light_result, err, err_cap);
+    if (rc != 0) {
+      cs_budget_result_clear(&light_result);
+      return rc;
+    }
+    light_seconds = (double)(cf_now_ns() - begin) / 1000000000.0;
+    light_stats = light_result.stats;
+    fallback = light_result.status == CS_AIG_UNKNOWN;
+    if (fallback) {
+      CsSearchOptions strong = *options;
+      if (strong.conflict_budget) {
+        if (light_stats.conflicts >= strong.conflict_budget)
+          fallback = 0;
+        else
+          strong.conflict_budget -= light_stats.conflicts;
+      }
+      if (fallback) {
+        IntVec fallback_rows;
+        size_t i;
+        memset(&fallback_rows, 0, sizeof(fallback_rows));
+        for (i = 0; i < seed_count; ++i) {
+          rc = intvec_push(&fallback_rows, seed_rows[i]);
+          if (rc != 0) break;
+        }
+        for (i = 0; rc == 0 && i < light_result.counterexample_count; ++i) {
+          rc = intvec_push(&fallback_rows,
+                           light_result.counterexample_rows[i]);
+        }
+        if (rc != 0) {
+          intvec_free(&fallback_rows);
+          cs_budget_result_clear(&light_result);
+          return set_err_oom(err, err_cap);
+        }
+        rc = solve_budget_single(n, truth, care, rows, budget, &strong,
+                                 fallback_rows.data, fallback_rows.len, out,
+                                 err, err_cap);
+        intvec_free(&fallback_rows);
+        if (rc != 0) {
+          cs_budget_result_clear(&light_result);
+          return rc;
+        }
+        cf_stats_add(&out->stats, &light_stats);
+      }
+    }
+    if (!fallback) {
+      /* The light result stands (ownership moves to *out). */
+      *out = light_result;
+      memset(&light_result, 0, sizeof(light_result));
+    }
+    cs_budget_result_clear(&light_result);
+    out->light_attempted = 1;
+    out->light_fallback = fallback;
+    out->light_seconds = light_seconds;
+    out->light_conflicts = light_stats.conflicts;
+    copy_method(out->method, sizeof(out->method),
+                fallback ? "strong-fallback" : "light-sat");
+    return 0;
+  }
+}
+
 int cs_solve_aig_minimum_budget(int n, const uint8_t *truth,
                                 const uint8_t *care, size_t rows, int budget,
                                 const CsSearchOptions *options,
@@ -3775,6 +4176,9 @@ int cs_minimum_aig(int n, const uint8_t *truth, const uint8_t *care,
   int have_candidate = 0;
   int candidate_upper = -1;
   int aborted = 0;
+  /* reuse-cegar-rows across budgets (synthesis.cpp:3741-3742,3754-3759). */
+  IntVec reusable_rows;
+  uint8_t *reusable_seen = NULL;
   if (!options || !out) return set_err(err, err_cap, "null argument");
   memset(out, 0, sizeof(*out));
   out->steps = -1;
@@ -3784,6 +4188,7 @@ int cs_minimum_aig(int n, const uint8_t *truth, const uint8_t *care,
   copy_method(out->constructive_method, sizeof(out->constructive_method), "");
   memset(&candidate, 0, sizeof(candidate));
   candidate.output_node = -1;
+  memset(&reusable_rows, 0, sizeof(reusable_rows));
   local = *options;
   normalize_options(&local);
   rc = validate_spec_and_options(n, truth, care, rows, &local, err, err_cap);
@@ -3875,6 +4280,13 @@ int cs_minimum_aig(int n, const uint8_t *truth, const uint8_t *care,
       have_candidate = 1;
     }
   }
+  if (local.reuse_cegar_rows_across_budgets) {
+    reusable_seen = (uint8_t *)calloc(rows ? rows : 1, 1);
+    if (!reusable_seen) {
+      rc = set_err_oom(err, err_cap);
+      goto fail;
+    }
+  }
   for (budget = first; budget <= max_budget; ++budget) {
     const uint64_t begin = cf_now_ns();
     CsBudgetResult current;
@@ -3901,11 +4313,28 @@ int cs_minimum_aig(int n, const uint8_t *truth, const uint8_t *care,
       current.symmetry_options_proved_compatible =
           scope.options_proved_compatible;
     } else {
-      rc = solve_budget_single(n, truth, care, rows, budget, &local, NULL, 0,
-                               &current, err, err_cap);
+      rc = solve_budget_profile(
+          n, truth, care, rows, budget, &local,
+          local.reuse_cegar_rows_across_budgets ? reusable_rows.data : NULL,
+          local.reuse_cegar_rows_across_budgets ? reusable_rows.len : 0,
+          &current, err, err_cap);
       if (rc != 0) {
         cs_budget_result_clear(&current);
         goto fail;
+      }
+    }
+    if (local.reuse_cegar_rows_across_budgets) {
+      size_t ri;
+      for (ri = 0; ri < current.counterexample_count; ++ri) {
+        const int row = current.counterexample_rows[ri];
+        if (row < 0 || (size_t)row >= rows || reusable_seen[row]) continue;
+        reusable_seen[row] = 1;
+        rc = intvec_push(&reusable_rows, row);
+        if (rc != 0) {
+          cs_budget_result_clear(&current);
+          rc = set_err_oom(err, err_cap);
+          goto fail;
+        }
       }
     }
     seconds = (double)(cf_now_ns() - begin) / 1000000000.0;
@@ -3942,6 +4371,8 @@ int cs_minimum_aig(int n, const uint8_t *truth, const uint8_t *care,
                   current.method);
       cs_budget_result_clear(&current);
       cs_constructive_result_clear(&candidate);
+      intvec_free(&reusable_rows);
+      free(reusable_seen);
       return 0;
     }
     {
@@ -3950,14 +4381,20 @@ int cs_minimum_aig(int n, const uint8_t *truth, const uint8_t *care,
       if (aborted || status == CS_AIG_UNKNOWN) {
         out->status = CS_AIG_UNKNOWN;
         cs_constructive_result_clear(&candidate);
+        intvec_free(&reusable_rows);
+        free(reusable_seen);
         return 0;
       }
     }
   }
   out->status = out->budget_count == 0 ? CS_AIG_UNKNOWN : CS_AIG_UNSAT;
   cs_constructive_result_clear(&candidate);
+  intvec_free(&reusable_rows);
+  free(reusable_seen);
   return 0;
 fail:
+  intvec_free(&reusable_rows);
+  free(reusable_seen);
   cs_constructive_result_clear(&candidate);
   cs_minimum_result_clear(out);
   memset(out, 0, sizeof(*out));

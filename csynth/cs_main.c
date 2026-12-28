@@ -14,7 +14,11 @@
  * --initial-polarity/--reduce-star/--restart/--blocking-literals/--shrink/
  * --no-clause-minimization/--clause-subsumption/
  * --binary-implication-simplification/--synthesis-branching/
- * --search-profile standard/--portfolio 1/--cubes 0), and (SYN-3) the
+ * --search-profile standard|light|adaptive/--light-conflicts/
+ * --clause-order original|short-first|long-first|lexicographic/
+ * --dynamic-simulation-vars/--preallocate-simulation-vars/
+ * --cegar-replay/--reuse-cegar-rows/
+ * --portfolio 1/--cubes 0), and (SYN-3) the
  * single-solver proof modes --proof-prefix/--lrup-prefix/
  * --lrup-binary-prefix (per-budget PREFIX.k<budget>.cnf + .drup/.lrat/
  * .lratb artifacts, retained LRUP steps streamed per budget),
@@ -34,16 +38,15 @@
  * parallel flags (--cubes > 0 and cube subflags, --portfolio > 1 and
  * --portfolio-diversify-restarts, --fence-topology/--filter-fences/
  * --fence-workers, --auto/--auto-conflicts, Phases 11/12), encoder
- * zoo flags (--clause-order non-original/
- * (batch 1 --cofactor-reader-caps/--residual-frontier/
+ * zoo flags (batch 1 --cofactor-reader-caps/--residual-frontier/
  * --recursive-gate-elimination/--elimination-max-slack/
  * --single-reader-constraints/--reader-subsets/
- * --essential-input-coverage/--signed-paths and batch 2a
+ * --essential-input-coverage/--signed-paths, batch 2a
  * --prune-output-canalization/--full-noreapply/
- * --signed-reconvergence-noreapply/--prefix-colex/--factored-mux
- * are implemented)/
- * --dynamic-simulation-vars/--cegar-replay/--reuse-cegar-rows/
- * --search-profile light|adaptive/--light-conflicts, Phase 8),
+ * --signed-reconvergence-noreapply/--prefix-colex/--factored-mux and
+ * batch 2b --clause-order/--dynamic-simulation-vars/--cegar-replay/
+ * --reuse-cegar-rows/--search-profile light|adaptive/
+ * --light-conflicts are implemented),
  * --cardinality native (cfull has no native at-most-one yet),
  * --math-certificate/-db/--certified-enum4 (Phase 12 wiring), and
  * --inprocess (Phase 9). The stderr prefix names this executable
@@ -195,41 +198,84 @@ static int parse_double_strict(const char *text, double *out) {
   return 1;
 }
 
-/* Strict comma-separated int list (mirrors parse_int_list: non-empty
- * items, each a full-consumption int). Returns 1 on success. */
-static int parse_int_list_strict(const char *text, int **out, size_t *count) {
+/* --cegar-replay list parser (parse_int_list/parse_int transliteration,
+ * synthesis_cli.cpp:66-83): comma items via std::stoi semantics - empty
+ * item / empty list are their own messages, no-conversion and
+ * out-of-range surface the std what() strings (platform-selected, as in
+ * parse_multi_int below), trailing garbage is "invalid integer: <item>",
+ * and a trailing comma is accepted (std::getline stops at EOF). Returns
+ * 0 on success or 2 with the stderr line already printed (fail2). */
+static int parse_replay_list(const char *text, int **out, size_t *count) {
   size_t cap = 4, len = 0;
   int *values = (int *)malloc(cap * sizeof(int));
   const char *p = text;
-  if (!text || !values) return 0;
-  for (;;) {
+  if (!values) return fail2("out of memory");
+  if (!text || !*text) {
+    free(values);
+    return fail2("integer list must not be empty");
+  }
+  while (*p) {
     const char *comma = strchr(p, ',');
-    size_t item_len = comma ? (size_t)(comma - p) : strlen(p);
-    char *end = NULL;
-    long value;
-    if (item_len == 0) { free(values); return 0; }
-    errno = 0;
-    value = strtol(p, &end, 10);
-    if (end != p + item_len || errno == ERANGE || value < INT_MIN ||
-        value > INT_MAX) {
+    const size_t item_len = comma ? (size_t)(comma - p) : strlen(p);
+    char *item, *end = NULL;
+    long long value;
+    if (item_len == 0) {
       free(values);
-      return 0;
+      return fail2("empty item in comma-separated integer list");
     }
+    item = (char *)malloc(item_len + 1);
+    if (!item) {
+      free(values);
+      return fail2("out of memory");
+    }
+    memcpy(item, p, item_len);
+    item[item_len] = '\0';
+    errno = 0;
+    value = strtoll(item, &end, 10);
+    if (end == item) {
+      free(item);
+      free(values);
+#if defined(_WIN32)
+      return fail2("invalid stoi argument");
+#else
+      return fail2("stoi");
+#endif
+    }
+    if (errno == ERANGE || value < (long long)INT_MIN ||
+        value > (long long)INT_MAX) {
+      free(item);
+      free(values);
+#if defined(_WIN32)
+      return fail2("stoi argument out of range");
+#else
+      return fail2("stoi");
+#endif
+    }
+    if (end != item + item_len) {
+      char buf[1024];
+      snprintf(buf, sizeof(buf), "invalid integer: %s", item);
+      free(item);
+      free(values);
+      return fail2(buf);
+    }
+    free(item);
     if (len == cap) {
       int *next;
       cap *= 2;
       next = (int *)realloc(values, cap * sizeof(int));
-      if (!next) { free(values); return 0; }
+      if (!next) {
+        free(values);
+        return fail2("out of memory");
+      }
       values = next;
     }
     values[len++] = (int)value;
     if (!comma) break;
     p = comma + 1;
   }
-  if (len == 0) { free(values); return 0; }
   *out = values;
   *count = len;
-  return 1;
+  return 0;
 }
 
 static char *fmt_alloc(const char *fmt, ...) {
@@ -587,6 +633,13 @@ static void print_search_budget_line(const SearchCtx *ctx,
     json_escape(stdout, budget->method);
     fprintf(stdout, "\"");
   }
+  if (budget->light_attempted)
+    fprintf(stdout,
+            ",\"light_attempted\":true,\"light_fallback\":%s,"
+            "\"light_seconds\":%.8g,\"light_conflicts\":%llu",
+            budget->light_fallback ? "true" : "false",
+            budget->light_seconds,
+            (unsigned long long)budget->light_conflicts);
   if (budget->cegar_row_count > 0) {
     fprintf(stdout, ",\"cegar_rows\":[");
     for (i = 0; i < budget->cegar_row_count; ++i)
@@ -1162,6 +1215,11 @@ int main(int argc, char **argv) {
   int opt_elimination_max_slack = 2;
   int opt_max_reader_subset_size = 1;
   int opt_search_profile = CS_SEARCH_PROFILE_STANDARD;
+  uint64_t opt_light_conflicts = 10000;
+  int opt_clause_insertion_order = CS_CLAUSE_ORDER_ORIGINAL;
+  int opt_reuse_cegar_rows = 0;
+  int *opt_cegar_replay_rows = NULL;
+  size_t opt_cegar_replay_count = 0;
   int opt_portfolio = 1;
   int opt_cube_workers = -1;
   double opt_time_limit = 0.0;
@@ -1345,6 +1403,8 @@ int main(int argc, char **argv) {
       trace_cnf_prefix = value;
     } else if (strcmp(arg, "--preallocate-simulation-vars") == 0) {
       opt_preallocate = 1;
+    } else if (strcmp(arg, "--dynamic-simulation-vars") == 0) {
+      opt_preallocate = 0;
     } else if (strcmp(arg, "--cardinality") == 0) {
       TAKE_VALUE("--cardinality");
       if (strcmp(value, "sequential") == 0)
@@ -1532,10 +1592,10 @@ int main(int argc, char **argv) {
       TAKE_VALUE("--search-profile");
       if (strcmp(value, "standard") == 0) {
         opt_search_profile = CS_SEARCH_PROFILE_STANDARD;
-      } else if (strcmp(value, "light") == 0 ||
-                 strcmp(value, "adaptive") == 0) {
-        return fail2("--search-profile light/adaptive is not implemented "
-                     "in this build (Phase 8)");
+      } else if (strcmp(value, "light") == 0) {
+        opt_search_profile = CS_SEARCH_PROFILE_LIGHT;
+      } else if (strcmp(value, "adaptive") == 0) {
+        opt_search_profile = CS_SEARCH_PROFILE_ADAPTIVE;
       } else {
         snprintf(errbuf, sizeof(errbuf), "unknown search profile: %s", value);
         return fail2(errbuf);
@@ -1654,9 +1714,8 @@ int main(int argc, char **argv) {
       options.full_no_reapplication = 1;
     } else if (strcmp(arg, "--signed-reconvergence-noreapply") == 0) {
       options.signed_reconvergence_no_reapplication = 1;
-    } else if (strcmp(arg, "--dynamic-simulation-vars") == 0 ||
-               strcmp(arg, "--reuse-cegar-rows") == 0) {
-      return refuse_not_implemented(arg, "encoder zoo is Phase 8");
+    } else if (strcmp(arg, "--reuse-cegar-rows") == 0) {
+      opt_reuse_cegar_rows = 1;
     } else if (strcmp(arg, "--light-conflicts") == 0) {
       uint64_t v;
       TAKE_VALUE(arg);
@@ -1666,25 +1725,30 @@ int main(int argc, char **argv) {
         return fail2(errbuf);
       }
       if (!v) return fail2("light conflicts must be positive");
-      return refuse_not_implemented(arg, "encoder zoo is Phase 8");
+      opt_light_conflicts = v;
     } else if (strcmp(arg, "--cegar-replay") == 0) {
       int *rows = NULL;
       size_t row_count_parsed = 0;
       TAKE_VALUE(arg);
-      if (!parse_int_list_strict(value, &rows, &row_count_parsed)) {
-        snprintf(errbuf, sizeof(errbuf), "invalid integer list: %s", value);
-        return fail2(errbuf);
+      {
+        const int parse_rc =
+            parse_replay_list(value, &rows, &row_count_parsed);
+        if (parse_rc != 0) return parse_rc;
       }
-      free(rows);
-      return refuse_not_implemented(arg, "encoder zoo is Phase 8");
+      /* A repeated --cegar-replay replaces the list, as in C++. */
+      free(opt_cegar_replay_rows);
+      opt_cegar_replay_rows = rows;
+      opt_cegar_replay_count = row_count_parsed;
     } else if (strcmp(arg, "--clause-order") == 0) {
       TAKE_VALUE(arg);
       if (strcmp(value, "original") == 0) {
-        /* the implemented order */
-      } else if (strcmp(value, "short-first") == 0 ||
-                 strcmp(value, "long-first") == 0 ||
-                 strcmp(value, "lexicographic") == 0) {
-        return refuse_not_implemented(arg, "encoder zoo is Phase 8");
+        opt_clause_insertion_order = CS_CLAUSE_ORDER_ORIGINAL;
+      } else if (strcmp(value, "short-first") == 0) {
+        opt_clause_insertion_order = CS_CLAUSE_ORDER_SHORT_FIRST;
+      } else if (strcmp(value, "long-first") == 0) {
+        opt_clause_insertion_order = CS_CLAUSE_ORDER_LONG_FIRST;
+      } else if (strcmp(value, "lexicographic") == 0) {
+        opt_clause_insertion_order = CS_CLAUSE_ORDER_LEXICOGRAPHIC;
       } else {
         snprintf(errbuf, sizeof(errbuf), "unknown clause order: %s", value);
         return fail2(errbuf);
@@ -1905,6 +1969,7 @@ int main(int argc, char **argv) {
     append_trust_json(
         cs_synth_bound_trust_tier(0, options.trust_archived_bounds), &options);
     printf("}\n");
+    free(opt_cegar_replay_rows);
     free(truth); free(care);
     return 0;
   }
@@ -1960,6 +2025,11 @@ int main(int argc, char **argv) {
     sopts.elimination_max_slack = opt_elimination_max_slack;
     sopts.max_reader_subset_size = opt_max_reader_subset_size;
     sopts.search_profile = opt_search_profile;
+    sopts.light_conflicts = opt_light_conflicts;
+    sopts.clause_insertion_order = opt_clause_insertion_order;
+    sopts.cegar_replay_rows = opt_cegar_replay_rows;
+    sopts.cegar_replay_count = opt_cegar_replay_count;
+    sopts.reuse_cegar_rows_across_budgets = opt_reuse_cegar_rows;
     sopts.portfolio_workers = opt_portfolio;
     sopts.cube_workers = opt_cube_workers;
     sopts.produce_proof = opt_produce_proof;
@@ -1981,6 +2051,8 @@ int main(int argc, char **argv) {
     rc = cs_minimum_aig(n, truth, care, (size_t)row_count, start_budget,
                         max_budget, &sopts, search_budget_callback, &ctx,
                         &result, search_err, sizeof(search_err));
+    free(opt_cegar_replay_rows);
+    opt_cegar_replay_rows = NULL;
     free(ctx.unsat_seconds);
     if (ctx.io_error) {
       cs_minimum_result_clear(&result);
@@ -2164,6 +2236,8 @@ int main(int argc, char **argv) {
 
   /* --construct-only */
   {
+    free(opt_cegar_replay_rows);
+    opt_cegar_replay_rows = NULL;
     if (effective_proof_prefix) {
       free(truth);
       free(care);
