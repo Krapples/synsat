@@ -35,12 +35,14 @@
  *     would emit a cube-LRUP package instead of a single-solver
  *     CNF+LRUP pair - the SYN-2 divergence, documented);
  *   - multi-output (--multi-output and friends): Phase 8;
- *   - encoder zoo flags beyond the baseline (reader caps/residual
- *     frontier, recursive elimination, single-reader, essential-input,
- *     signed-paths, canalization pruning, full/signed-reconvergence
- *     noreapply, prefix-colex, factored-mux, non-original clause order,
- *     dynamic simulation variables, CEGAR replay, reuse-cegar-rows,
- *     light/adaptive profiles): Phase 8;
+ *   - encoder zoo flags beyond the baseline and batch 1 (canalization
+ *     pruning, full/signed-reconvergence noreapply, prefix-colex,
+ *     factored-mux, non-original clause order, dynamic simulation
+ *     variables, CEGAR replay, reuse-cegar-rows, light/adaptive
+ *     profiles): Phase 8. Batch 1 (reader caps/residual frontier,
+ *     recursive elimination, single-reader, essential-input,
+ *     signed-paths, plus --elimination-max-slack/--reader-subsets)
+ *     is implemented in the encoder below;
  *   - --cardinality native: cfull has no native at-most-one constraint
  *     yet, so this is refused rather than silently falling back to
  *     pairwise (which would change encoding identity and JSON fields);
@@ -172,6 +174,13 @@ typedef struct {
   int factored_mux;
   int prefix_colex;
   int clause_insertion_order;
+  /* Batch-1 zoo tuning (AigOptions elimination_max_slack = 2,
+   * max_reader_subset_size = 1). The on/off switches live in base
+   * (CsOptions: cofactor_reader_caps, residual_frontier,
+   * recursive_gate_elimination, single_reader_constraints,
+   * essential_input_coverage, signed_path_constraints). */
+  int elimination_max_slack;
+  int max_reader_subset_size;
 } CsSearchOptions;
 
 void cs_search_options_init(CsSearchOptions *options);

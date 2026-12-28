@@ -74,6 +74,25 @@ static int abort_callback(const CsBudgetResult *budget, double seconds,
   return 1;
 }
 
+/* Phase 8 batch-1 zoo switches by index: 0 cofactor-reader-caps,
+ * 1 residual-frontier, 2 recursive-gate-elimination (the CLI also
+ * sets complexity_bounds for this flag, synthesis_cli.cpp:405-407),
+ * 3 single-reader-constraints, 4 essential-input-coverage,
+ * 5 signed-paths. */
+static void set_zoo_flag(CsSearchOptions *opts, int idx) {
+  switch (idx) {
+    case 0: opts->base.cofactor_reader_caps = 1; break;
+    case 1: opts->base.residual_frontier = 1; break;
+    case 2:
+      opts->base.recursive_gate_elimination = 1;
+      opts->base.complexity_bounds = 1;
+      break;
+    case 3: opts->base.single_reader_constraints = 1; break;
+    case 4: opts->base.essential_input_coverage = 1; break;
+    default: opts->base.signed_path_constraints = 1; break;
+  }
+}
+
 /* --- SYN-3 proof helpers ------------------------------------------- */
 
 /* Build a CfCnf (checker input) from a stored budget CNF. */
@@ -644,6 +663,215 @@ int main(void) {
   CHECK(rc == -1 && strstr(err, "symvar proof scope") != NULL,
         "proof scope symvar+monotone refused");
   cs_minimum_result_clear(&result);
+
+  /* --- Phase 8 batch-1 encoder zoo -----------------------------------
+   * Ports: test_solver_options.cpp monotone+recursive rejection
+   * (lines 277-279, generalized to every batch-1 flag here);
+   * test_synthesis_options.cpp symmetry-scope pins (lines 460-471,
+   * 537-541, 553-564). Per-flag verdict/witness pins and exact
+   * trace-CNF variable/clause counts for XOR3 at k=6 were derived
+   * from the C++ synsat_synth oracle (zoo1 oracle battery; the C
+   * trace files are byte-identical there). */
+  {
+    static const char *const zoo_names[6] = {
+        "cofactor-reader-caps", "residual-frontier",
+        "recursive-gate-elimination", "single-reader-constraints",
+        "essential-input-coverage", "signed-paths"};
+    /* XOR3 k=6 oracle variable/clause counts per flag. */
+    static const int zoo_vars[6] = {238, 238, 220, 238, 220, 424};
+    static const int zoo_clauses[6] = {3581, 3623, 3479, 3614, 3482, 4263};
+    int zi;
+    for (zi = 0; zi < 6; ++zi) {
+      char msg[160];
+      /* Minimum verdict + simulated witness (XOR3 optimum is 6). */
+      make_tables(3, 0x96, 0, truth, care);
+      base_options(&opts);
+      set_zoo_flag(&opts, zi);
+      snprintf(msg, sizeof(msg), "zoo %s XOR3 minimum", zoo_names[zi]);
+      rc = cs_minimum_aig(3, truth, care, 8, 1, 6, &opts, NULL, NULL,
+                          &result, err, sizeof(err));
+      CHECK(rc == 0 && result.status == CS_AIG_SAT && result.steps == 6, msg);
+      if (rc == 0) CHECK(satisfies_result(3, truth, care, &result), msg);
+      cs_minimum_result_clear(&result);
+      /* Exact encoding identity at the SAT budget (trace retention). */
+      base_options(&opts);
+      set_zoo_flag(&opts, zi);
+      opts.trace_cegar_cnf = 1;
+      snprintf(msg, sizeof(msg), "zoo %s XOR3 k6 encoding pin", zoo_names[zi]);
+      rc = cs_solve_aig_minimum_budget(3, truth, care, 8, 6, &opts, NULL, 0,
+                                       &budget, err, sizeof(err));
+      CHECK(rc == 0 && budget.status == CS_AIG_SAT, msg);
+      if (rc == 0) {
+        CHECK(budget.variables == zoo_vars[zi], msg);
+        CHECK(budget.clauses == zoo_clauses[zi], msg);
+        CHECK(budget.cnf_count == (size_t)budget.clauses, msg);
+        CHECK(!budget.symmetric_input_order_applied &&
+                  !budget.signed_symmetry_order_applied &&
+                  !budget.symmetry_options_proved_compatible,
+              msg);
+        CHECK(cs_satisfies_aig(3, truth, care, 8, budget.gates,
+                               budget.gate_count, budget.output_node,
+                               budget.output_inverted, 0, 0) == 1,
+              msg);
+      }
+      cs_budget_result_clear(&budget);
+      /* Scope predicate (test_synthesis_options outside pins). */
+      base_options(&opts);
+      set_zoo_flag(&opts, zi);
+      snprintf(msg, sizeof(msg), "zoo %s outside proved scope", zoo_names[zi]);
+      CHECK(!cs_symmetry_options_proved_compatible(&opts.base), msg);
+      /* Monotone combination refused (test_solver_options pin). */
+      make_tables(2, 0x8, 0, truth, care);
+      base_options(&opts);
+      opts.base.monotone = 1;
+      set_zoo_flag(&opts, zi);
+      snprintf(msg, sizeof(msg), "zoo %s with monotone refused", zoo_names[zi]);
+      rc = cs_minimum_aig(2, truth, care, 4, 1, 1, &opts, NULL, NULL, &result,
+                          err, sizeof(err));
+      CHECK(rc == -1 && strstr(err, "monotone combines") != NULL, msg);
+      cs_minimum_result_clear(&result);
+      /* Forced symvar in proof mode with a zoo flag refused. */
+      base_options(&opts);
+      set_zoo_flag(&opts, zi);
+      opts.produce_proof = 1;
+      opts.base.symmetric_input_order = 1;
+      snprintf(msg, sizeof(msg), "zoo %s proof scope refused", zoo_names[zi]);
+      rc = cs_minimum_aig(2, truth, care, 4, 1, 1, &opts, NULL, NULL, &result,
+                          err, sizeof(err));
+      CHECK(rc == -1 && strstr(err, "symvar proof scope") != NULL, msg);
+      cs_minimum_result_clear(&result);
+    }
+
+    /* Tuning parameters alone enable no restriction
+     * (test_synthesis_options "inside" pin): scope stays proved and
+     * the defaults are slack 2 / reader subsets 1. */
+    base_options(&opts);
+    CHECK(opts.elimination_max_slack == 2 && opts.max_reader_subset_size == 1,
+          "zoo tuning defaults");
+    opts.elimination_max_slack = 5;
+    opts.max_reader_subset_size = 3;
+    CHECK(cs_symmetry_options_proved_compatible(&opts.base),
+          "zoo tuning parameters alone inside proved scope");
+
+    /* Forced-residual scope reporting (test_synthesis_options
+     * lines 553-564): symgroup forced on, residual on. */
+    base_options(&opts);
+    opts.base.signed_symmetry_order = 1;
+    opts.base.residual_frontier = 1;
+    {
+      const CsSymmetryScope scope = cs_synth_symmetry_scope(&opts.base, 0);
+      CHECK(!scope.symmetric_input_order_applied &&
+                scope.signed_symmetry_order_applied &&
+                !scope.options_proved_compatible,
+            "forced symgroup+residual scope applied flags");
+      CHECK(strcmp(cs_synth_symmetry_scope_name(&scope), "unproved") == 0,
+            "forced symgroup+residual scope name");
+    }
+
+    /* Signed-reconvergence scope pin (test_solver_options.cpp
+     * lines 287-295): forced symgroup in proof mode is refused when
+     * signed-reconvergence no-reapplication is on (still a refused
+     * flag here; the certified-scope gate fires first, as in C++),
+     * and clearing it restores the proved-compatible predicate. */
+    make_tables(2, 0x8, 0, truth, care);
+    base_options(&opts);
+    opts.produce_proof = 1;
+    opts.base.signed_symmetry_order = 1;
+    opts.base.signed_reconvergence_no_reapplication = 1;
+    rc = cs_minimum_aig(2, truth, care, 4, 1, 1, &opts, NULL, NULL, &result,
+                        err, sizeof(err));
+    CHECK(rc == -1 && strstr(err, "symvar proof scope") != NULL,
+          "signed-reconvergence proof scope refused");
+    cs_minimum_result_clear(&result);
+    CHECK(!cs_symmetry_options_proved_compatible(&opts.base),
+          "signed-reconvergence outside proved scope");
+    opts.base.signed_reconvergence_no_reapplication = 0;
+    CHECK(cs_symmetry_options_proved_compatible(&opts.base),
+          "signed-reconvergence cleared inside proved scope");
+
+    /* Slack variants: slack 5 widens recursive elimination on XOR3
+     * k=6 (oracle pin 478/5801); slack 0 matches the default-slack
+     * recursive encoding (220/3479). */
+    make_tables(3, 0x96, 0, truth, care);
+    base_options(&opts);
+    set_zoo_flag(&opts, 2);
+    opts.elimination_max_slack = 5;
+    opts.trace_cegar_cnf = 1;
+    rc = cs_solve_aig_minimum_budget(3, truth, care, 8, 6, &opts, NULL, 0,
+                                     &budget, err, sizeof(err));
+    CHECK(rc == 0 && budget.variables == 478 && budget.clauses == 5801,
+          "recursive slack5 XOR3 k6 pin");
+    cs_budget_result_clear(&budget);
+
+    base_options(&opts);
+    set_zoo_flag(&opts, 2);
+    opts.elimination_max_slack = 0;
+    opts.trace_cegar_cnf = 1;
+    rc = cs_solve_aig_minimum_budget(3, truth, care, 8, 6, &opts, NULL, 0,
+                                     &budget, err, sizeof(err));
+    CHECK(rc == 0 && budget.variables == 220 && budget.clauses == 3479,
+          "recursive slack0 XOR3 k6 pin");
+    cs_budget_result_clear(&budget);
+
+    /* Reader-subset variants on AND4 k=3 (oracle pins 143/1766). */
+    make_tables(4, 0x8000, 0, truth, care);
+    base_options(&opts);
+    set_zoo_flag(&opts, 0);
+    opts.max_reader_subset_size = 3;
+    opts.trace_cegar_cnf = 1;
+    rc = cs_solve_aig_minimum_budget(4, truth, care, 16, 3, &opts, NULL, 0,
+                                     &budget, err, sizeof(err));
+    CHECK(rc == 0 && budget.status == CS_AIG_SAT && budget.variables == 143 &&
+              budget.clauses == 1766,
+          "cofactor subsets3 AND4 k3 pin");
+    if (rc == 0)
+      CHECK(cs_satisfies_aig(4, truth, care, 16, budget.gates,
+                             budget.gate_count, budget.output_node,
+                             budget.output_inverted, 0, 0) == 1,
+            "cofactor subsets3 AND4 witness");
+    cs_budget_result_clear(&budget);
+
+    base_options(&opts);
+    set_zoo_flag(&opts, 1);
+    opts.max_reader_subset_size = 2;
+    opts.trace_cegar_cnf = 1;
+    rc = cs_solve_aig_minimum_budget(4, truth, care, 16, 3, &opts, NULL, 0,
+                                     &budget, err, sizeof(err));
+    CHECK(rc == 0 && budget.status == CS_AIG_SAT && budget.variables == 143 &&
+              budget.clauses == 1766,
+          "residual subsets2 AND4 k3 pin");
+    cs_budget_result_clear(&budget);
+
+    /* All six flags together on AND4 k=3 (oracle pin 375/3200). */
+    base_options(&opts);
+    for (zi = 0; zi < 6; ++zi) set_zoo_flag(&opts, zi);
+    opts.max_reader_subset_size = 2;
+    opts.trace_cegar_cnf = 1;
+    rc = cs_solve_aig_minimum_budget(4, truth, care, 16, 3, &opts, NULL, 0,
+                                     &budget, err, sizeof(err));
+    CHECK(rc == 0 && budget.status == CS_AIG_SAT && budget.variables == 375 &&
+              budget.clauses == 3200,
+          "zoo combo AND4 k3 pin");
+    if (rc == 0)
+      CHECK(cs_satisfies_aig(4, truth, care, 16, budget.gates,
+                             budget.gate_count, budget.output_node,
+                             budget.output_inverted, 0, 0) == 1,
+            "zoo combo AND4 witness");
+    cs_budget_result_clear(&budget);
+
+    /* Signed-paths with no binate input adds no clauses: AND3 k=2
+     * encoding is the default encoding (oracle pin 36/220). */
+    make_tables(3, 0x80, 0, truth, care);
+    base_options(&opts);
+    set_zoo_flag(&opts, 5);
+    opts.trace_cegar_cnf = 1;
+    rc = cs_solve_aig_minimum_budget(3, truth, care, 8, 2, &opts, NULL, 0,
+                                     &budget, err, sizeof(err));
+    CHECK(rc == 0 && budget.status == CS_AIG_SAT && budget.variables == 36 &&
+              budget.clauses == 220,
+          "signed-paths no-binate AND3 pin");
+    cs_budget_result_clear(&budget);
+  }
 
   if (failures) {
     printf("test_cs_synthesis: %d failure(s)\n", failures);

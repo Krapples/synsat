@@ -34,11 +34,13 @@
  * parallel flags (--cubes > 0 and cube subflags, --portfolio > 1 and
  * --portfolio-diversify-restarts, --fence-topology/--filter-fences/
  * --fence-workers, --auto/--auto-conflicts, Phases 11/12), encoder
- * zoo flags (--prune-output-canalization/--cofactor-reader-caps/
- * --residual-frontier/--recursive-gate-elimination/--elimination-max-slack/
- * --single-reader-constraints/--reader-subsets/--essential-input-coverage/
- * --signed-paths/--full-noreapply/--signed-reconvergence-noreapply/
+ * zoo flags (--prune-output-canalization/
+ * --full-noreapply/--signed-reconvergence-noreapply/
  * --prefix-colex/--factored-mux/--clause-order non-original/
+ * (batch 1 --cofactor-reader-caps/--residual-frontier/
+ * --recursive-gate-elimination/--elimination-max-slack/
+ * --single-reader-constraints/--reader-subsets/
+ * --essential-input-coverage/--signed-paths are implemented)/
  * --dynamic-simulation-vars/--cegar-replay/--reuse-cegar-rows/
  * --search-profile light|adaptive/--light-conflicts, Phase 8),
  * --cardinality native (cfull has no native at-most-one yet),
@@ -1154,6 +1156,8 @@ int main(int argc, char **argv) {
   int opt_synth_branching = 0;
   uint64_t opt_conflict_budget = 0;
   int opt_first_gate_bounds = 0;
+  int opt_elimination_max_slack = 2;
+  int opt_max_reader_subset_size = 1;
   int opt_search_profile = CS_SEARCH_PROFILE_STANDARD;
   int opt_portfolio = 1;
   int opt_cube_workers = -1;
@@ -1606,30 +1610,43 @@ int main(int argc, char **argv) {
     } else if (strcmp(arg, "--certified-enum4") == 0) {
       return refuse_not_implemented(arg,
                                     "math-certificate wiring is Phase 12");
-    } else if (strcmp(arg, "--prune-output-canalization") == 0 ||
-               strcmp(arg, "--cofactor-reader-caps") == 0 ||
-               strcmp(arg, "--residual-frontier") == 0 ||
-               strcmp(arg, "--recursive-gate-elimination") == 0 ||
-               strcmp(arg, "--single-reader-constraints") == 0 ||
-               strcmp(arg, "--essential-input-coverage") == 0 ||
-               strcmp(arg, "--signed-paths") == 0 ||
-               strcmp(arg, "--full-noreapply") == 0 ||
-               strcmp(arg, "--signed-reconvergence-noreapply") == 0 ||
-               strcmp(arg, "--prefix-colex") == 0 ||
-               strcmp(arg, "--factored-mux") == 0 ||
-               strcmp(arg, "--dynamic-simulation-vars") == 0 ||
-               strcmp(arg, "--reuse-cegar-rows") == 0) {
-      return refuse_not_implemented(arg, "encoder zoo is Phase 8");
-    } else if (strcmp(arg, "--elimination-max-slack") == 0 ||
-               strcmp(arg, "--reader-subsets") == 0) {
+    } else if (strcmp(arg, "--cofactor-reader-caps") == 0) {
+      options.cofactor_reader_caps = 1;
+    } else if (strcmp(arg, "--residual-frontier") == 0) {
+      options.residual_frontier = 1;
+    } else if (strcmp(arg, "--recursive-gate-elimination") == 0) {
+      options.recursive_gate_elimination = 1;
+      options.complexity_bounds = 1;
+    } else if (strcmp(arg, "--elimination-max-slack") == 0) {
       int v;
       TAKE_VALUE(arg);
       if (!parse_int_strict(value, &v)) {
         snprintf(errbuf, sizeof(errbuf), "invalid integer: %s", value);
         return fail2(errbuf);
       }
-      if (strcmp(arg, "--elimination-max-slack") == 0 && v < 0)
-        return fail2("negative elimination slack");
+      if (v < 0) return fail2("negative elimination slack");
+      opt_elimination_max_slack = v;
+    } else if (strcmp(arg, "--single-reader-constraints") == 0) {
+      options.single_reader_constraints = 1;
+    } else if (strcmp(arg, "--reader-subsets") == 0) {
+      int v;
+      TAKE_VALUE(arg);
+      if (!parse_int_strict(value, &v)) {
+        snprintf(errbuf, sizeof(errbuf), "invalid integer: %s", value);
+        return fail2(errbuf);
+      }
+      opt_max_reader_subset_size = v;
+    } else if (strcmp(arg, "--essential-input-coverage") == 0) {
+      options.essential_input_coverage = 1;
+    } else if (strcmp(arg, "--signed-paths") == 0) {
+      options.signed_path_constraints = 1;
+    } else if (strcmp(arg, "--prune-output-canalization") == 0 ||
+               strcmp(arg, "--full-noreapply") == 0 ||
+               strcmp(arg, "--signed-reconvergence-noreapply") == 0 ||
+               strcmp(arg, "--prefix-colex") == 0 ||
+               strcmp(arg, "--factored-mux") == 0 ||
+               strcmp(arg, "--dynamic-simulation-vars") == 0 ||
+               strcmp(arg, "--reuse-cegar-rows") == 0) {
       return refuse_not_implemented(arg, "encoder zoo is Phase 8");
     } else if (strcmp(arg, "--light-conflicts") == 0) {
       uint64_t v;
@@ -1929,6 +1946,8 @@ int main(int argc, char **argv) {
     sopts.synthesis_branching = opt_synth_branching;
     sopts.conflict_budget = opt_conflict_budget;
     sopts.first_gate_bounds = opt_first_gate_bounds;
+    sopts.elimination_max_slack = opt_elimination_max_slack;
+    sopts.max_reader_subset_size = opt_max_reader_subset_size;
     sopts.search_profile = opt_search_profile;
     sopts.portfolio_workers = opt_portfolio;
     sopts.cube_workers = opt_cube_workers;

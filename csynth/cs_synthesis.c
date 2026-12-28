@@ -11,8 +11,9 @@
  *   - --cubes auto (-1) runs the single-thread path (Phase 11 threads);
  *   - SD0/GE JSON blocks are omitted (counters are zero; enabling the
  *     census/SOB env knobs is refused, Phase 12 D6);
- *   - topology fences, portfolios, cubes and the encoder zoo are
- *     refused at the CLI/library boundary (Phases 8/11). Single-solver
+ *   - topology fences, portfolios, cubes and the remaining encoder
+ *     zoo (Phase 8 batch 1 is implemented) are refused at the
+ *     CLI/library boundary (Phases 8/11). Single-solver
  *     proof modes (DRUP/LRUP text/binary, retained LRUP steps,
  *     --proof-timing) are implemented (SYN-3); cube proof packages are
  *     Phase 11.
@@ -194,6 +195,8 @@ void cs_search_options_init(CsSearchOptions *options) {
   options->factored_mux = 0;
   options->prefix_colex = 0;
   options->clause_insertion_order = CS_CLAUSE_ORDER_ORIGINAL;
+  options->elimination_max_slack = 2;
+  options->max_reader_subset_size = 1;
 }
 
 const char *cs_aig_status_name(int status) {
@@ -577,30 +580,13 @@ static int validate_search_options(const CsSearchOptions *options, int n,
     return set_err(err, err_cap,
                    "--prune-output-canalization is not implemented in this "
                    "build (encoder zoo is Phase 8)");
-  if (b->cofactor_reader_caps)
-    return set_err(err, err_cap,
-                   "--cofactor-reader-caps is not implemented in this "
-                   "build (encoder zoo is Phase 8)");
-  if (b->residual_frontier)
-    return set_err(err, err_cap,
-                   "--residual-frontier is not implemented in this build "
-                   "(encoder zoo is Phase 8)");
-  if (b->recursive_gate_elimination)
-    return set_err(err, err_cap,
-                   "--recursive-gate-elimination is not implemented in "
-                   "this build (encoder zoo is Phase 8)");
-  if (b->single_reader_constraints)
-    return set_err(err, err_cap,
-                   "--single-reader-constraints is not implemented in this "
-                   "build (encoder zoo is Phase 8)");
-  if (b->essential_input_coverage)
-    return set_err(err, err_cap,
-                   "--essential-input-coverage is not implemented in this "
-                   "build (encoder zoo is Phase 8)");
-  if (b->signed_path_constraints)
-    return set_err(err, err_cap,
-                   "--signed-paths is not implemented in this build "
-                   "(encoder zoo is Phase 8)");
+  /* Batch-1 zoo flags (cofactor_reader_caps, residual_frontier,
+   * recursive_gate_elimination, single_reader_constraints,
+   * essential_input_coverage, signed_path_constraints) are
+   * implemented in the encoder; the remaining zoo refusals above
+   * stay. elimination_max_slack < 0 is refused at the CLI parse
+   * (C++ "negative elimination slack"); the encoder only reads
+   * values the CLI/library caller supplied. */
   if (options->cegar_row_policy < 0 || options->cegar_row_policy > 3)
     return set_err(err, err_cap, "unknown CEGAR row order");
   if (options->cegar_refinement < 0 || options->cegar_refinement > 3)
@@ -1610,8 +1596,739 @@ static int enc_symvar_proved_compatible(const Enc *e) {
   return cs_symmetry_options_proved_compatible(&e->opts->base);
 }
 
+/* --- Phase 8 batch-1 zoo helpers (transliterated from
+ * synthesis.cpp: binomial_capped/add_at_most 1566-1624,
+ * restricted_support_lower_bound 1523-1564, add_cofactor_reader_caps
+ * 1626-1679, add_single_reader_constraints (+depends_under)
+ * 1681-1719, add_elimination_for_restriction/
+ * add_recursive_gate_elimination 1721-1798, input_is_binate/
+ * add_signed_path_constraints 1405-1505). Clause/variable order is
+ * the C++ order, so flag-on encodings are clause-identical. --- */
+
+static uint64_t enc_binomial_capped(int n, int k, uint64_t cap) {
+  uint64_t value = 1;
+  int index;
+  if (k < 0 || k > n) return 0;
+  if (k > n - k) k = n - k;
+  for (index = 1; index <= k; ++index) {
+    const uint64_t numerator = (uint64_t)(n - k + index);
+    if (value > cap / numerator) return cap + 1;
+    value = value * numerator / (uint64_t)index;
+    if (value > cap) return cap + 1;
+  }
+  return value;
+}
+
+typedef struct {
+  Enc *e;
+  const int *variables;
+  size_t count;
+  int *selected;
+  size_t selected_len;
+} AtMostComb;
+
+static int enc_at_most_comb_visit(AtMostComb *ctx, size_t start,
+                                  int remaining) {
+  int rc = 0;
+  if (remaining == 0) {
+    int *clause =
+        (int *)malloc(sizeof(int) * (ctx->selected_len ? ctx->selected_len : 1));
+    size_t i;
+    if (!clause) return enc_fail(ctx->e, -2, "out of memory");
+    for (i = 0; i < ctx->selected_len; ++i)
+      clause[i] = -ctx->selected[i];
+    rc = enc_clause(ctx->e, clause, ctx->selected_len);
+    free(clause);
+    return rc;
+  }
+  {
+    const size_t stop = ctx->count - (size_t)remaining;
+    size_t index;
+    for (index = start; index <= stop && rc == 0; ++index) {
+      ctx->selected[ctx->selected_len++] = ctx->variables[index];
+      rc = enc_at_most_comb_visit(ctx, index + 1, remaining - 1);
+      ctx->selected_len -= 1;
+    }
+  }
+  return rc;
+}
+
+static int enc_add_at_most(Enc *e, const int *variables, size_t count,
+                           int limit) {
+  if (limit < 0) {
+    int dummy = 0;
+    return enc_clause(e, &dummy, 0);
+  }
+  if (limit >= (int)count) return 0;
+  if (enc_binomial_capped((int)count, limit + 1, 20000) > 20000) {
+    IntVec prev;
+    size_t vi;
+    int rc = 0;
+    memset(&prev, 0, sizeof(prev));
+    for (vi = 0; vi < count && rc == 0; ++vi) {
+      const int v = variables[vi];
+      IntVec curr;
+      int j, want;
+      memset(&curr, 0, sizeof(curr));
+      if (limit == 0) {
+        rc = enc_clause1(e, -v);
+        continue;
+      }
+      want = limit < (int)prev.len + 1 ? limit : (int)prev.len + 1;
+      for (j = 0; j < want && rc == 0; ++j) {
+        const int var = enc_new_variable(e, CF_ROLE_AUXILIARY, -1, -1);
+        if (var < 0) rc = -1;
+        else rc = intvec_push(&curr, var);
+        if (rc == -2) rc = enc_fail(e, -2, "out of memory");
+      }
+      if (rc == 0) rc = enc_clause2(e, -v, curr.data[0]);
+      for (j = 0; j < (int)prev.len && rc == 0; ++j) {
+        rc = enc_clause2(e, -prev.data[j], curr.data[j]);
+        if (rc != 0) break;
+        if (j + 1 < (int)curr.len)
+          rc = enc_clause3(e, -prev.data[j], -v, curr.data[j + 1]);
+        else
+          rc = enc_clause2(e, -prev.data[j], -v);
+      }
+      intvec_free(&prev);
+      prev = curr;
+    }
+    intvec_free(&prev);
+    return rc;
+  }
+  {
+    AtMostComb ctx;
+    int rc;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.e = e;
+    ctx.variables = variables;
+    ctx.count = count;
+    ctx.selected =
+        (int *)malloc(sizeof(int) * (size_t)(limit + 1 > 0 ? limit + 1 : 1));
+    if (!ctx.selected) return enc_fail(e, -2, "out of memory");
+    rc = enc_at_most_comb_visit(&ctx, 0, limit + 1);
+    free(ctx.selected);
+    return rc;
+  }
+}
+
+static int subset_contains(const int *subset, int count, int value) {
+  int i;
+  for (i = 0; i < count; ++i)
+    if (subset[i] == value) return 1;
+  return 0;
+}
+
+static int enc_restricted_support_lb(const Enc *e, const int *inputs,
+                                     size_t input_count, int assignment) {
+  const CsOptions *b = &e->opts->base;
+  if (b->residual_frontier || b->complexity_bounds ||
+      b->fanout_elimination_bound || b->trust_archived_bounds ||
+      b->recursive_gate_elimination) {
+    const int r = cs_restricted_circuit_lower_bound(
+        e->n, e->truth, e->care, e->rows, inputs, input_count, assignment,
+        b->trust_archived_bounds && !e->opts->produce_proof,
+        b->fanout_elimination_bound);
+    return r < 0 ? 0 : r;
+  }
+  {
+    int *fixed = (int *)malloc(sizeof(int) * (size_t)(e->n > 0 ? e->n : 1));
+    int support = 0;
+    int input, restricted;
+    size_t index, row;
+    if (!fixed) return 0;
+    for (input = 0; input < e->n; ++input) fixed[input] = -1;
+    for (index = 0; index < input_count; ++index)
+      fixed[inputs[index]] = (assignment >> (int)index) & 1;
+    for (input = 0; input < e->n; ++input) {
+      int essential = 0;
+      if (fixed[input] >= 0) continue;
+      for (row = 0; row < e->rows && !essential; ++row) {
+        int matches = 1;
+        size_t other;
+        if (((row >> input) & 1u) != 0) continue;
+        for (restricted = 0; restricted < e->n; ++restricted) {
+          if (fixed[restricted] >= 0 &&
+              (int)((row >> restricted) & 1u) != fixed[restricted]) {
+            matches = 0;
+            break;
+          }
+        }
+        other = row | ((size_t)1 << input);
+        if (matches && e->care[row] && e->care[other] &&
+            e->truth[row] != e->truth[other])
+          essential = 1;
+      }
+      if (essential) ++support;
+    }
+    free(fixed);
+    return support - 1 > 0 ? support - 1 : 0;
+  }
+}
+
+static int enc_cofactor_for_subset(Enc *e, const int *subset,
+                                   int subset_size) {
+  int residual_lb = 0;
+  const int assignments = 1 << subset_size;
+  int assignment, gate, rc = 0;
+  int reader_limit;
+  IntVec readers;
+  for (assignment = 0; assignment < assignments; ++assignment) {
+    const int lb = enc_restricted_support_lb(
+        e, subset, (size_t)subset_size, assignment);
+    if (lb > residual_lb) residual_lb = lb;
+  }
+  reader_limit = e->budget - residual_lb;
+  if (reader_limit < 0) {
+    int dummy = 0;
+    return enc_clause(e, &dummy, 0);
+  }
+  if (reader_limit >= e->budget) return 0;
+  memset(&readers, 0, sizeof(readers));
+  for (gate = 0; gate < e->budget && rc == 0; ++gate) {
+    IntVec relevant;
+    size_t k;
+    memset(&relevant, 0, sizeof(relevant));
+    for (k = 0; k < e->pairs[gate].len && rc == 0; ++k) {
+      const PairSelector *pair = &e->pairs[gate].data[k];
+      const int reads =
+          (pair->first < e->n && subset_contains(subset, subset_size, pair->first)) ||
+          (pair->second < e->n &&
+           subset_contains(subset, subset_size, pair->second));
+      if (reads) {
+        rc = intvec_push(&relevant, pair->variable);
+        if (rc == -2) rc = enc_fail(e, -2, "out of memory");
+      }
+    }
+    if (relevant.len == 0) {
+      intvec_free(&relevant);
+      continue;
+    }
+    if (reader_limit == 0) {
+      for (k = 0; k < relevant.len && rc == 0; ++k)
+        rc = enc_clause1(e, -relevant.data[k]);
+      intvec_free(&relevant);
+      continue;
+    }
+    if (relevant.len == 1) {
+      rc = intvec_push(&readers, relevant.data[0]);
+      if (rc == -2) rc = enc_fail(e, -2, "out of memory");
+      intvec_free(&relevant);
+      continue;
+    }
+    {
+      const int reader = enc_new_variable(e, CF_ROLE_AUXILIARY, gate, -1);
+      IntVec def;
+      if (reader < 0) rc = -1;
+      memset(&def, 0, sizeof(def));
+      for (k = 0; k < relevant.len && rc == 0; ++k) {
+        rc = enc_clause2(e, -relevant.data[k], reader);
+        if (rc == 0) {
+          rc = intvec_push(&def, relevant.data[k]);
+          if (rc == -2) rc = enc_fail(e, -2, "out of memory");
+        }
+      }
+      if (rc == 0) {
+        IntVec clause;
+        memset(&clause, 0, sizeof(clause));
+        rc = intvec_push(&clause, -reader);
+        for (k = 0; rc == 0 && k < def.len; ++k)
+          rc = intvec_push(&clause, def.data[k]);
+        if (rc == -2) rc = enc_fail(e, -2, "out of memory");
+        if (rc == 0) rc = enc_clause(e, clause.data, clause.len);
+        intvec_free(&clause);
+      }
+      intvec_free(&def);
+      if (rc == 0) {
+        rc = intvec_push(&readers, reader);
+        if (rc == -2) rc = enc_fail(e, -2, "out of memory");
+      }
+    }
+    intvec_free(&relevant);
+  }
+  if (rc == 0) rc = enc_add_at_most(e, readers.data, readers.len, reader_limit);
+  intvec_free(&readers);
+  return rc;
+}
+
+static int enc_cofactor_visit(Enc *e, int *subset, int filled, int target,
+                              int next) {
+  int input, rc = 0;
+  if (filled == target) return enc_cofactor_for_subset(e, subset, target);
+  for (input = next;
+       input <= e->n - (target - filled) && rc == 0; ++input) {
+    subset[filled] = input;
+    rc = enc_cofactor_visit(e, subset, filled + 1, target, input + 1);
+  }
+  return rc;
+}
+
+static int enc_add_cofactor_reader_caps(Enc *e) {
+  const int maximum_subset =
+      e->opts->max_reader_subset_size > 1 ? e->opts->max_reader_subset_size : 1;
+  const int capped = maximum_subset < e->n ? maximum_subset : e->n;
+  int subset_size, rc = 0;
+  int *subset = (int *)malloc(sizeof(int) * (size_t)(e->n > 0 ? e->n : 1));
+  if (!subset) return enc_fail(e, -2, "out of memory");
+  for (subset_size = 1; subset_size <= capped && rc == 0; ++subset_size)
+    rc = enc_cofactor_visit(e, subset, 0, subset_size, 0);
+  free(subset);
+  return rc;
+}
+
+static int enc_depends_under(const Enc *e, int i, int j, int a) {
+  size_t r;
+  for (r = 0; r < e->rows; ++r) {
+    size_t other;
+    if (((r >> i) & 1u) != 0 || (int)((r >> j) & 1u) != a) continue;
+    other = r | ((size_t)1 << i);
+    if (e->care[r] && e->care[other] && e->truth[r] != e->truth[other])
+      return 1;
+  }
+  return 0;
+}
+
+static int enc_add_single_reader_constraints(Enc *e) {
+  const int n = e->n;
+  const int budget = e->budget;
+  uint8_t *needs_other =
+      (uint8_t *)calloc((size_t)(n > 0 ? n : 1) * (size_t)(n > 0 ? n : 1), 1);
+  int *uses = (int *)calloc((size_t)(n > 0 ? n : 1) *
+                                (size_t)(budget > 0 ? budget : 1),
+                            sizeof(int));
+  int gate, i, j, rc = 0;
+  if (!needs_other || !uses) {
+    free(needs_other);
+    free(uses);
+    return enc_fail(e, -2, "out of memory");
+  }
+  for (i = 0; i < n; ++i)
+    for (j = 0; j < n; ++j)
+      if (i != j)
+        needs_other[i * n + j] =
+            (uint8_t)(enc_depends_under(e, i, j, 0) &&
+                      enc_depends_under(e, i, j, 1));
+  for (gate = 0; gate < budget && rc == 0; ++gate) {
+    for (i = 0; i < n && rc == 0; ++i) {
+      IntVec read;
+      size_t k;
+      memset(&read, 0, sizeof(read));
+      for (k = 0; k < e->pairs[gate].len && rc == 0; ++k) {
+        const PairSelector *pair = &e->pairs[gate].data[k];
+        if (pair->first == i || pair->second == i) {
+          rc = intvec_push(&read, pair->variable);
+          if (rc == -2) rc = enc_fail(e, -2, "out of memory");
+        }
+      }
+      if (read.len == 0) {
+        intvec_free(&read);
+        continue;
+      }
+      if (read.len == 1) {
+        uses[i * budget + gate] = read.data[0];
+        intvec_free(&read);
+        continue;
+      }
+      {
+        const int v = enc_new_variable(e, CF_ROLE_READ_OR_USE, gate, -1);
+        if (v < 0) rc = -1;
+        else {
+          uses[i * budget + gate] = v;
+          for (k = 0; k < read.len && rc == 0; ++k)
+            rc = enc_clause2(e, -read.data[k], v);
+          if (rc == 0) {
+            rc = intvec_push(&read, -v);
+            if (rc == -2) rc = enc_fail(e, -2, "out of memory");
+          }
+          if (rc == 0) rc = enc_clause(e, read.data, read.len);
+        }
+      }
+      intvec_free(&read);
+    }
+  }
+  for (gate = 0; gate < budget && rc == 0; ++gate) {
+    size_t k;
+    for (k = 0; k < e->pairs[gate].len && rc == 0; ++k) {
+      const PairSelector *pair = &e->pairs[gate].data[k];
+      int side;
+      if (pair->second >= n) continue;
+      for (side = 0; side < 2 && rc == 0; ++side) {
+        const int input = side == 0 ? pair->first : pair->second;
+        const int other_input = side == 0 ? pair->second : pair->first;
+        IntVec clause;
+        int other_gate;
+        if (!needs_other[input * n + other_input]) continue;
+        memset(&clause, 0, sizeof(clause));
+        rc = intvec_push(&clause, -pair->variable);
+        for (other_gate = 0; other_gate < budget && rc == 0; ++other_gate) {
+          if (other_gate != gate && uses[input * budget + other_gate]) {
+            rc = intvec_push(&clause, uses[input * budget + other_gate]);
+            if (rc == -2) rc = enc_fail(e, -2, "out of memory");
+          }
+        }
+        if (rc == 0) rc = enc_clause(e, clause.data, clause.len);
+        intvec_free(&clause);
+      }
+    }
+  }
+  free(needs_other);
+  free(uses);
+  return rc;
+}
+
+static int enc_add_elimination_for_restriction(Enc *e,
+                                               const int *inputs,
+                                               size_t input_count,
+                                               int assignment, int limit) {
+  int *constants;
+  int *eliminated_data = NULL;
+  size_t eliminated_len = 0, eliminated_cap = 0;
+  int yes, gate, rc = 0;
+  size_t idx;
+  if (limit < 0) {
+    int dummy = 0;
+    return enc_clause(e, &dummy, 0);
+  }
+  if (limit >= e->budget) return 0;
+  constants = (int *)calloc((size_t)(e->n + e->budget > 0 ? e->n + e->budget : 1) * 2,
+                            sizeof(int));
+  if (!constants) return enc_fail(e, -2, "out of memory");
+  yes = enc_new_variable(e, CF_ROLE_AUXILIARY, -1, -1);
+  if (yes < 0) rc = -1;
+  if (rc == 0) rc = enc_clause1(e, yes);
+  for (idx = 0; idx < input_count && rc == 0; ++idx)
+    constants[inputs[idx] * 2 + ((assignment >> (int)idx) & 1)] = yes;
+  for (gate = 0; gate < e->budget && rc == 0; ++gate) {
+    const int node = e->n + gate;
+    int *out = &constants[node * 2];
+    int gone, arg[2][2], side, a, b, op;
+    size_t k;
+    out[0] = enc_new_variable(e, CF_ROLE_AUXILIARY, gate, -1);
+    if (out[0] < 0) { rc = -1; break; }
+    out[1] = enc_new_variable(e, CF_ROLE_AUXILIARY, gate, -1);
+    if (out[1] < 0) { rc = -1; break; }
+    rc = enc_clause2(e, -out[0], -out[1]);
+    if (rc != 0) break;
+    gone = enc_new_variable(e, CF_ROLE_AUXILIARY, gate, -1);
+    if (gone < 0) { rc = -1; break; }
+    if (eliminated_len == eliminated_cap) {
+      size_t cap = eliminated_cap ? eliminated_cap * 2 : 16;
+      int *next = (int *)realloc(eliminated_data, cap * sizeof(int));
+      if (!next) { rc = enc_fail(e, -2, "out of memory"); break; }
+      eliminated_data = next;
+      eliminated_cap = cap;
+    }
+    eliminated_data[eliminated_len++] = gone;
+    for (side = 0; side < 2 && rc == 0; ++side)
+      for (a = 0; a < 2 && rc == 0; ++a) {
+        arg[side][a] = enc_new_variable(e, CF_ROLE_AUXILIARY, gate, -1);
+        if (arg[side][a] < 0) rc = -1;
+      }
+    if (rc != 0) break;
+    for (k = 0; k < e->pairs[gate].len && rc == 0; ++k) {
+      const PairSelector *pair = &e->pairs[gate].data[k];
+      for (side = 0; side < 2 && rc == 0; ++side) {
+        const int source = side ? pair->second : pair->first;
+        for (a = 0; a < 2; ++a)
+          if (constants[source * 2 + a])
+            rc = enc_clause3(e, -pair->variable,
+                             -constants[source * 2 + a], arg[side][a]);
+      }
+    }
+    for (side = 0; side < 2 && rc == 0; ++side)
+      for (a = 0; a < 2 && rc == 0; ++a)
+        rc = enc_clause2(e, -arg[side][a], gone);
+    {
+      const int *ops = &e->ops[gate * 4];
+      for (op = 0; op < 4 && rc == 0; ++op) {
+        int not_op[2];
+        int not_op_len = 0;
+        if (e->truth_table_ops) {
+          not_op[0] = (op & 1) ? -ops[0] : ops[0];
+          not_op[1] = (op & 2) ? -ops[1] : ops[1];
+          not_op_len = 2;
+        } else {
+          not_op[0] = -ops[op];
+          not_op_len = 1;
+        }
+        for (side = 0; side < 2 && rc == 0; ++side) {
+          for (a = 0; a < 2 && rc == 0; ++a) {
+            const int v0 = side ? op_value_of(op, 0, a) : op_value_of(op, a, 0);
+            const int v1 = side ? op_value_of(op, 1, a) : op_value_of(op, a, 1);
+            if (v0 == v1) {
+              int clause[4];
+              int clen = 0, t;
+              for (t = 0; t < not_op_len; ++t) clause[clen++] = not_op[t];
+              clause[clen++] = -arg[side][a];
+              clause[clen++] = out[v0];
+              rc = enc_clause(e, clause, (size_t)clen);
+            }
+          }
+        }
+        for (a = 0; a < 2 && rc == 0; ++a) {
+          for (b = 0; b < 2 && rc == 0; ++b) {
+            int clause[5];
+            int clen = 0, t;
+            for (t = 0; t < not_op_len; ++t) clause[clen++] = not_op[t];
+            clause[clen++] = -arg[0][a];
+            clause[clen++] = -arg[1][b];
+            clause[clen++] = out[op_value_of(op, a, b)];
+            rc = enc_clause(e, clause, (size_t)clen);
+          }
+        }
+      }
+    }
+  }
+  if (rc == 0)
+    rc = enc_add_at_most(e, eliminated_data, eliminated_len, limit);
+  free(eliminated_data);
+  free(constants);
+  return rc;
+}
+
+static int enc_elimination_for_subset(Enc *e, const int *subset,
+                                      int subset_size) {
+  const int assignments = 1 << subset_size;
+  int a, rc = 0;
+  for (a = 0; a < assignments && rc == 0; ++a) {
+    const int lb = enc_restricted_support_lb(e, subset, (size_t)subset_size, a);
+    const int limit = e->budget - lb;
+    if (limit <= e->opts->elimination_max_slack)
+      rc = enc_add_elimination_for_restriction(e, subset,
+                                               (size_t)subset_size, a, limit);
+  }
+  return rc;
+}
+
+static int enc_elimination_visit(Enc *e, int *subset, int filled, int target,
+                                 int next) {
+  int input, rc = 0;
+  if (filled == target) return enc_elimination_for_subset(e, subset, target);
+  for (input = next;
+       input <= e->n - (target - filled) && rc == 0; ++input) {
+    subset[filled] = input;
+    rc = enc_elimination_visit(e, subset, filled + 1, target, input + 1);
+  }
+  return rc;
+}
+
+static int enc_add_recursive_gate_elimination(Enc *e) {
+  const int maximum_subset =
+      e->opts->max_reader_subset_size > 1 ? e->opts->max_reader_subset_size : 1;
+  const int capped = maximum_subset < e->n ? maximum_subset : e->n;
+  int subset_size, rc = 0;
+  int *subset = (int *)malloc(sizeof(int) * (size_t)(e->n > 0 ? e->n : 1));
+  if (!subset) return enc_fail(e, -2, "out of memory");
+  for (subset_size = 1; subset_size <= capped && rc == 0; ++subset_size)
+    rc = enc_elimination_visit(e, subset, 0, subset_size, 0);
+  free(subset);
+  return rc;
+}
+
+static int enc_input_is_binate(const Enc *e, int input) {
+  int positive = 0, negative = 0;
+  size_t row;
+  for (row = 0; row < e->rows; ++row) {
+    size_t one_row;
+    if (((row >> input) & 1u) != 0) continue;
+    one_row = row | ((size_t)1 << input);
+    if (!e->care[row] || !e->care[one_row]) continue;
+    positive |= !e->truth[row] && e->truth[one_row];
+    negative |= e->truth[row] && !e->truth[one_row];
+  }
+  return positive && negative;
+}
+
+static int enc_add_signed_path_constraints(Enc *e) {
+  int any_binate = 0;
+  int i, node_count, output_node, gate, node, rc = 0;
+  int *positive = NULL, *negative = NULL;
+  IntVec *supports = NULL;
+  for (i = 0; i < e->n; ++i) any_binate |= enc_input_is_binate(e, i);
+  if (!any_binate) return 0;
+  node_count = e->n + e->budget;
+  positive = (int *)malloc(sizeof(int) * (size_t)(node_count > 0 ? node_count : 1));
+  negative = (int *)malloc(sizeof(int) * (size_t)(node_count > 0 ? node_count : 1));
+  supports = (IntVec *)calloc(
+      (size_t)(node_count > 0 ? node_count : 1) * 2, sizeof(IntVec));
+  if (!positive || !negative || !supports) {
+    free(positive);
+    free(negative);
+    free(supports);
+    return enc_fail(e, -2, "out of memory");
+  }
+  for (node = 0; node < node_count && rc == 0; ++node) {
+    const int gate_no = node >= e->n ? node - e->n : -1;
+    positive[node] = enc_new_variable(e, CF_ROLE_AUXILIARY, gate_no, -1);
+    if (positive[node] < 0) rc = -1;
+    else {
+      negative[node] = enc_new_variable(e, CF_ROLE_AUXILIARY, gate_no, -1);
+      if (negative[node] < 0) rc = -1;
+    }
+  }
+  output_node = node_count - 1;
+  if (rc == 0) {
+    if (e->inverter == 0) {
+      rc = enc_clause1(e, e->fixed_output_phase ? -positive[output_node]
+                                                : positive[output_node]);
+      if (rc == 0)
+        rc = enc_clause1(e, e->fixed_output_phase ? negative[output_node]
+                                                  : -negative[output_node]);
+    } else {
+      rc = enc_clause2(e, e->inverter, positive[output_node]);
+      if (rc == 0) rc = enc_clause2(e, -e->inverter, -positive[output_node]);
+      if (rc == 0) rc = enc_clause2(e, -e->inverter, negative[output_node]);
+      if (rc == 0) rc = enc_clause2(e, e->inverter, -negative[output_node]);
+    }
+  }
+  for (gate = e->budget - 1; gate >= 0 && rc == 0; --gate) {
+    const int gate_node = e->n + gate;
+    const int *ops = &e->ops[gate * 4];
+    int side;
+    for (side = 0; side < 2 && rc == 0; ++side) {
+      int neg = ops[side == 0 ? 2 : 1];
+      int paths[2];
+      IntVec *select;
+      int pol, source;
+      if (e->truth_table_ops) {
+        const int a = side == 0 ? -ops[0] : ops[0];
+        const int b = side == 0 ? ops[1] : -ops[1];
+        neg = enc_new_variable(e, CF_ROLE_AUXILIARY, gate, -1);
+        if (neg < 0) { rc = -1; break; }
+        rc = enc_clause2(e, -neg, a);
+        if (rc == 0) rc = enc_clause2(e, -neg, b);
+        if (rc == 0) rc = enc_clause3(e, -a, -b, neg);
+        if (rc != 0) break;
+      }
+      for (pol = 0; pol < 2 && rc == 0; ++pol) {
+        const int normal = pol ? negative[gate_node] : positive[gate_node];
+        const int reversed = pol ? positive[gate_node] : negative[gate_node];
+        const int v = enc_new_variable(e, CF_ROLE_AUXILIARY, gate, -1);
+        if (v < 0) { rc = -1; break; }
+        paths[pol] = v;
+        rc = enc_clause3(e, neg, -v, normal);
+        if (rc == 0) rc = enc_clause3(e, neg, v, -normal);
+        if (rc == 0) rc = enc_clause3(e, -neg, -v, reversed);
+        if (rc == 0) rc = enc_clause3(e, -neg, v, -reversed);
+      }
+      if (rc != 0) break;
+      select = (IntVec *)calloc((size_t)(gate_node > 0 ? gate_node : 1),
+                                sizeof(IntVec));
+      if (!select) { rc = enc_fail(e, -2, "out of memory"); break; }
+      {
+        size_t k;
+        for (k = 0; k < e->pairs[gate].len && rc == 0; ++k) {
+          const PairSelector *pair = &e->pairs[gate].data[k];
+          rc = intvec_push(&select[side ? pair->second : pair->first],
+                           pair->variable);
+          if (rc == -2) rc = enc_fail(e, -2, "out of memory");
+        }
+      }
+      for (source = 0; source < gate_node && rc == 0; ++source) {
+        IntVec *choices = &select[source];
+        int selected;
+        if (choices->len == 0) continue;
+        selected = choices->data[0];
+        if (choices->len > 1) {
+          size_t k;
+          selected = enc_new_variable(e, CF_ROLE_READ_OR_USE, gate, -1);
+          if (selected < 0) { rc = -1; break; }
+          for (k = 0; k < choices->len && rc == 0; ++k)
+            rc = enc_clause2(e, -choices->data[k], selected);
+          if (rc == 0) {
+            rc = intvec_push(choices, -selected);
+            if (rc == -2) rc = enc_fail(e, -2, "out of memory");
+          }
+          if (rc == 0) rc = enc_clause(e, choices->data, choices->len);
+          if (rc != 0) break;
+        }
+        for (pol = 0; pol < 2 && rc == 0; ++pol) {
+          const int term = enc_new_variable(e, CF_ROLE_AUXILIARY, gate, -1);
+          const int path = pol ? negative[source] : positive[source];
+          if (term < 0) { rc = -1; break; }
+          rc = enc_clause2(e, -term, selected);
+          if (rc == 0) rc = enc_clause2(e, -term, paths[pol]);
+          if (rc == 0) rc = enc_clause3(e, -selected, -paths[pol], term);
+          if (rc == 0) rc = enc_clause2(e, -term, path);
+          if (rc == 0) {
+            rc = intvec_push(&supports[source * 2 + pol], term);
+            if (rc == -2) rc = enc_fail(e, -2, "out of memory");
+          }
+        }
+      }
+      {
+        int s;
+        for (s = 0; s < gate_node; ++s) intvec_free(&select[s]);
+        free(select);
+      }
+    }
+  }
+  for (node = 0; node < output_node && rc == 0; ++node) {
+    int pol;
+    for (pol = 0; pol < 2 && rc == 0; ++pol) {
+      IntVec clause;
+      size_t k;
+      memset(&clause, 0, sizeof(clause));
+      rc = intvec_push(&clause, pol ? -negative[node] : -positive[node]);
+      for (k = 0; k < supports[node * 2 + pol].len && rc == 0; ++k) {
+        rc = intvec_push(&clause, supports[node * 2 + pol].data[k]);
+        if (rc == -2) rc = enc_fail(e, -2, "out of memory");
+      }
+      if (rc == 0) rc = enc_clause(e, clause.data, clause.len);
+      intvec_free(&clause);
+    }
+  }
+  for (i = 0; i < e->n && rc == 0; ++i) {
+    if (!enc_input_is_binate(e, i)) continue;
+    rc = enc_clause1(e, positive[i]);
+    if (rc == 0) rc = enc_clause1(e, negative[i]);
+  }
+  if (supports) {
+    int s;
+    for (s = 0; s < node_count * 2; ++s) intvec_free(&supports[s]);
+  }
+  free(supports);
+  free(positive);
+  free(negative);
+  return rc;
+}
+
 static int enc_add_minimum_search_constraints(Enc *e) {
   int gate, rc;
+  if (e->opts->base.essential_input_coverage) {
+    int input;
+    for (input = 0; input < e->n; ++input) {
+      int essential = 0;
+      size_t row;
+      IntVec readers;
+      int later_gate;
+      for (row = 0; row < e->rows && !essential; ++row) {
+        size_t other;
+        if (((row >> input) & 1u) != 0) continue;
+        other = row | ((size_t)1 << input);
+        essential = e->care[row] && e->care[other] &&
+                    e->truth[row] != e->truth[other];
+      }
+      if (!essential) continue;
+      memset(&readers, 0, sizeof(readers));
+      for (later_gate = 0; later_gate < e->budget; ++later_gate) {
+        size_t k;
+        for (k = 0; k < e->pairs[later_gate].len; ++k) {
+          const PairSelector *pair = &e->pairs[later_gate].data[k];
+          if (pair->first == input || pair->second == input) {
+            rc = intvec_push(&readers, pair->variable);
+            if (rc != 0) {
+              intvec_free(&readers);
+              return enc_fail(e, rc, "out of memory");
+            }
+          }
+        }
+      }
+      rc = enc_clause(e, readers.data, readers.len);
+      intvec_free(&readers);
+      if (rc != 0) return rc;
+    }
+  }
   if (e->opts->all_steps_used) {
     for (gate = 0; gate + 1 < e->budget; ++gate) {
       const int node = e->n + gate;
@@ -1683,6 +2400,22 @@ static int enc_add_minimum_search_constraints(Enc *e) {
       rc = enc_add_signed_symmetry_order(e, symvar_on);
       if (rc != 0) return rc;
     }
+  }
+  if (e->opts->base.cofactor_reader_caps || e->opts->base.residual_frontier) {
+    rc = enc_add_cofactor_reader_caps(e);
+    if (rc != 0) return rc;
+  }
+  if (e->opts->base.single_reader_constraints) {
+    rc = enc_add_single_reader_constraints(e);
+    if (rc != 0) return rc;
+  }
+  if (e->opts->base.recursive_gate_elimination) {
+    rc = enc_add_recursive_gate_elimination(e);
+    if (rc != 0) return rc;
+  }
+  if (e->opts->base.signed_path_constraints) {
+    rc = enc_add_signed_path_constraints(e);
+    if (rc != 0) return rc;
   }
   return 0;
 }

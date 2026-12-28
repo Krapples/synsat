@@ -365,6 +365,78 @@ if(NOT _rc EQUAL 2 OR NOT _err MATCHES "monotone")
 endif()
 message(STATUS "monotone refusal: ok")
 
+# --- Phase 8 batch-1 encoder zoo (CLI) ---
+# Per-flag XOR3 k=6 SAT runs: verdict, exact encoding counts (derived
+# from the C++ oracle trace battery), and symmetry-scope JSON (zoo
+# flags are outside the proved scope, so auto symvar/symgroup stay
+# off and the scope reports off/proved=false).
+foreach(_zoo IN ITEMS
+    "cofactor-reader-caps 238 3581"
+    "residual-frontier 238 3623"
+    "recursive-gate-elimination 220 3479"
+    "single-reader-constraints 238 3614"
+    "essential-input-coverage 220 3482"
+    "signed-paths 424 4263")
+  string(REPLACE " " ";" _zoo_parts "${_zoo}")
+  list(GET _zoo_parts 0 _zoo_flag)
+  list(GET _zoo_parts 1 _zoo_vars)
+  list(GET _zoo_parts 2 _zoo_clauses)
+  expect_ok("zoo ${_zoo_flag}" _zoo_out
+    --n 3 --tt 96 --start 6 --max 6 --no-cegar --cubes 0 --seed 0 --${_zoo_flag})
+  line_with("${_zoo_out}" "\"k\":6,\"status\":\"SAT\"" _zoo_budget)
+  if(NOT _zoo_budget MATCHES "\"variables\":${_zoo_vars},\"clauses\":${_zoo_clauses}"
+     OR NOT _zoo_budget MATCHES "\"symmetry_options_proved_compatible\":false"
+     OR NOT _zoo_budget MATCHES "\"symmetric_input_order_applied\":false")
+    message(FATAL_ERROR "zoo ${_zoo_flag} budget pin wrong\n${_zoo_budget}")
+  endif()
+  line_with("${_zoo_out}" "\"final\":\"SAT\",\"steps\":6" _zoo_final)
+  if(NOT _zoo_final MATCHES "\"symmetry_scope\":\"off\"")
+    message(FATAL_ERROR "zoo ${_zoo_flag} final scope wrong\n${_zoo_final}")
+  endif()
+  message(STATUS "zoo ${_zoo_flag}: ok")
+endforeach()
+
+# Recursive elimination also enables --complexity-bounds in the C++
+# CLI parser (mathematical_lower_bound line present, unlike the
+# other zoo flags at the same call).
+expect_ok("zoo recursive complexity line" _zoo_rec_out
+  --n 3 --tt 96 --start 6 --max 6 --no-cegar --cubes 0 --seed 0
+  --recursive-gate-elimination)
+if(NOT _zoo_rec_out MATCHES "\"mathematical_lower_bound\":")
+  message(FATAL_ERROR "recursive-gate-elimination must enable complexity bounds\n${_zoo_rec_out}")
+endif()
+expect_ok("zoo cofactor no complexity line" _zoo_cof_out
+  --n 3 --tt 96 --start 6 --max 6 --no-cegar --cubes 0 --seed 0
+  --cofactor-reader-caps)
+if(_zoo_cof_out MATCHES "\"mathematical_lower_bound\":")
+  message(FATAL_ERROR "cofactor-reader-caps must not enable complexity bounds\n${_zoo_cof_out}")
+endif()
+message(STATUS "zoo recursive complexity side effect: ok")
+
+# Tuning variants (oracle pins).
+expect_ok("zoo recursive slack5" _zoo_s5_out
+  --n 3 --tt 96 --start 6 --max 6 --no-cegar --cubes 0 --seed 0
+  --recursive-gate-elimination --elimination-max-slack 5)
+line_with("${_zoo_s5_out}" "\"k\":6,\"status\":\"SAT\"" _zoo_s5_budget)
+if(NOT _zoo_s5_budget MATCHES "\"variables\":478,\"clauses\":5801")
+  message(FATAL_ERROR "recursive slack5 pin wrong\n${_zoo_s5_budget}")
+endif()
+expect_ok("zoo cofactor subsets3 and4" _zoo_cs_out
+  --n 4 --tt 8000 --start 3 --max 3 --no-cegar --cubes 0 --seed 0
+  --cofactor-reader-caps --reader-subsets 3)
+line_with("${_zoo_cs_out}" "\"k\":3,\"status\":\"SAT\"" _zoo_cs_budget)
+if(NOT _zoo_cs_budget MATCHES "\"variables\":143,\"clauses\":1766")
+  message(FATAL_ERROR "cofactor subsets3 pin wrong\n${_zoo_cs_budget}")
+endif()
+expect_fail2("negative elimination slack"
+  "synsat_synth_c: negative elimination slack\n"
+  --n 3 --tt 96 --start 6 --max 6 --elimination-max-slack -1)
+expect_fail2("monotone with recursive elimination"
+  "synsat_synth_c: --monotone combines only with the default breaks: no constructive witnesses, witness cache, truth-table operators, symmetry orders or opt-in pruning rules\n"
+  --n 2 --tt 8 --start 1 --max 1 --no-cegar --cubes 0 --seed 0
+  --monotone --recursive-gate-elimination)
+message(STATUS "zoo tuning/refusals: ok")
+
 # --- trace-cnf smoke ---
 set(trace_prefix "${work}/trace_and2")
 expect_ok("trace and2" trace_out --n 2 --tt 8 --start 1 --max 1 --no-cegar --cubes 0 --seed 0 --trace-cnf "${trace_prefix}")
