@@ -1202,9 +1202,72 @@ static void print_search_budget_line(const SearchCtx *ctx,
           (unsigned long long)s->binary_clauses_simplified,
           (unsigned long long)s->native_cardinality_propagations,
           (unsigned long long)s->native_cardinality_conflicts);
-  /* SD0/GE blocks omitted in this slice: the cfull counters stay zero
-   * and the C++ tool omits these blocks unless the census ran (Phase 12
-   * D6; enabling the env knobs is refused in cs_synthesis). */
+  /* SD0 block (synthesis_cli.cpp:946-961): present iff the census ran
+   * (sd0_census_enabled latch), field order exact. */
+  if (s->sd0_census_enabled > 0)
+    fprintf(stdout,
+            ",\"sd0_learned_n_struct\":%llu,\"sd0_learned_n_sim\":%llu,"
+            "\"sd0_learned_n_other\":%llu,\"sd0_lbd_sum_struct\":%llu,"
+            "\"sd0_lbd_sum_sim\":%llu,\"sd0_lbd_sum_other\":%llu,"
+            "\"sd0_lbd_le6_n_struct\":%llu,\"sd0_lbd_le6_n_sim\":%llu,"
+            "\"sd0_lbd_le6_n_other\":%llu,\"sd0_size_sum_struct\":%llu,"
+            "\"sd0_size_sum_sim\":%llu,\"sd0_size_sum_other\":%llu,"
+            "\"sd0_trail_n_struct\":%llu,\"sd0_trail_n_sim\":%llu,"
+            "\"sd0_trail_n_other\":%llu,\"sd0_conf_n_struct\":%llu,"
+            "\"sd0_conf_n_sim\":%llu,\"sd0_conf_n_other\":%llu,"
+            "\"sd0_btlevel_sum_struct\":%llu,\"sd0_btlevel_sum_sim\":%llu,"
+            "\"sd0_btlevel_sum_other\":%llu,\"sd0_margin_n\":%llu,"
+            "\"sd0_margin_hist0\":%llu,\"sd0_margin_hist1\":%llu,"
+            "\"sd0_margin_hist2\":%llu,\"sd0_margin_hist3\":%llu,"
+            "\"sd0_margin_hist4\":%llu,\"sd0_anomaly_learned_mismatch\":%llu,"
+            "\"sd0_anomaly_margin_zero\":%llu,\"sd0_census_enabled\":%llu",
+            (unsigned long long)s->sd0_learned_n_struct,
+            (unsigned long long)s->sd0_learned_n_sim,
+            (unsigned long long)s->sd0_learned_n_other,
+            (unsigned long long)s->sd0_lbd_sum_struct,
+            (unsigned long long)s->sd0_lbd_sum_sim,
+            (unsigned long long)s->sd0_lbd_sum_other,
+            (unsigned long long)s->sd0_lbd_le6_n_struct,
+            (unsigned long long)s->sd0_lbd_le6_n_sim,
+            (unsigned long long)s->sd0_lbd_le6_n_other,
+            (unsigned long long)s->sd0_size_sum_struct,
+            (unsigned long long)s->sd0_size_sum_sim,
+            (unsigned long long)s->sd0_size_sum_other,
+            (unsigned long long)s->sd0_trail_n_struct,
+            (unsigned long long)s->sd0_trail_n_sim,
+            (unsigned long long)s->sd0_trail_n_other,
+            (unsigned long long)s->sd0_conf_n_struct,
+            (unsigned long long)s->sd0_conf_n_sim,
+            (unsigned long long)s->sd0_conf_n_other,
+            (unsigned long long)s->sd0_btlevel_sum_struct,
+            (unsigned long long)s->sd0_btlevel_sum_sim,
+            (unsigned long long)s->sd0_btlevel_sum_other,
+            (unsigned long long)s->sd0_margin_n,
+            (unsigned long long)s->sd0_margin_hist0,
+            (unsigned long long)s->sd0_margin_hist1,
+            (unsigned long long)s->sd0_margin_hist2,
+            (unsigned long long)s->sd0_margin_hist3,
+            (unsigned long long)s->sd0_margin_hist4,
+            (unsigned long long)s->sd0_anomaly_learned_mismatch,
+            (unsigned long long)s->sd0_anomaly_margin_zero,
+            (unsigned long long)s->sd0_census_enabled);
+  /* GE block (synthesis_cli.cpp:963-967): present iff any GE counter
+   * recorded work (detector visits / rows touched / wordops / caps). */
+  if (s->ge_det_visits_prim || s->ge_det_visits_win || s->ge_rows_touched ||
+      s->ge_wordops || s->ge_abstain_matrix_cap)
+    fprintf(stdout,
+            ",\"ge_rows_touched\":%llu,\"ge_row_entries_scanned\":%llu,"
+            "\"ge_wordops\":%llu,\"ge_det_visits_prim\":%llu,"
+            "\"ge_det_visits_win\":%llu,\"ge_abstain_cap_visits_prim\":%llu,"
+            "\"ge_abstain_cap_visits_win\":%llu,\"ge_abstain_matrix_cap\":%llu",
+            (unsigned long long)s->ge_rows_touched,
+            (unsigned long long)s->ge_row_entries_scanned,
+            (unsigned long long)s->ge_wordops,
+            (unsigned long long)s->ge_det_visits_prim,
+            (unsigned long long)s->ge_det_visits_win,
+            (unsigned long long)s->ge_abstain_cap_visits_prim,
+            (unsigned long long)s->ge_abstain_cap_visits_win,
+            (unsigned long long)s->ge_abstain_matrix_cap);
   if (budget->native_cardinality_used)
     fprintf(stdout, ",\"native_cardinality\":true");
   if (strcmp(budget->method, "sat") != 0) {

@@ -12,7 +12,10 @@
  * cf_solve_with_assumptions (empty assumptions in this slice),
  * cf_set_limits, cf_model, cf_clear_interrupt-free path,
  * cf_enable_lrup / cf_set_proof_enabled / cf_set_proof_timing (Phase 5,
- * before any clause), cf_write_drup / cf_write_lrup /
+ * before any clause), cf_set_decision_census / cf_set_sob_arm /
+ * cf_mark_sob_extra_structural / cf_stats_snapshot (Phase 12 census;
+ * env-gated per encoder, synthesis.cpp:440-466,488),
+ * cf_write_drup / cf_write_lrup /
  * cf_write_lrup_binary (non-retained formatting), and
  * cf_take_lrup_refutation (retained-steps streaming; the log is the
  * chunked CfLrupLog, handed to the caller in the budget result), plus
@@ -54,11 +57,12 @@
  *     yet, so this is refused rather than silently falling back to
  *     pairwise (which would change encoding identity and JSON fields);
  *   - --inprocess: cfull has no inprocessing lanes yet (Phase 9);
- *   - census/SOB env knobs (SYNSAT_DECISION_CENSUS / SYNSAT_SOB_ARM arms
- *     1..3): Phase 12 decision D6. The sd0-star/ge-star JSON blocks are omitted
- *     (cfull counters stay zero and the C++ tool omits them whenever the
- *     census is disabled, which is the default); enabling either env knob
- *     is refused instead of reporting silent zeros;
+ *   - census/SOB env knobs (SYNSAT_DECISION_CENSUS, SYNSAT_CENSUS_EVAL_LIMIT,
+ *     SYNSAT_CENSUS_EVAL_STRIDE, SYNSAT_SOB_ARM arms 0..3): implemented
+ *     (Phase 12 census slice; synthesis.cpp:440-466). The sd0-star/ge-star
+ *     JSON blocks are emitted by cs_main iff the census ran / a GE detector
+ *     recorded work, exactly as synthesis_cli.cpp gates them; with the
+ *     knobs unset both blocks are omitted and search is bit-identical;
  *   - --auto Levin interleaving: deferred (SYN-12A evidence in the slice
  *     report - candidate caps derive from measured wall time of threaded
  *     cube/portfolio slices, so the schedule is not thread-independent);

@@ -481,6 +481,14 @@ if(BUILD_TESTING)
     INTERPROCEDURAL_OPTIMIZATION OFF
   )
   add_test(NAME test_cf_unit COMMAND test_cf_unit)
+  # Phase 12 census slice: decision census (SD0) + SOB arms + stats
+  # snapshot latches (cdcl synsat.cpp census/SOB/semantics).
+  add_executable(test_cf_census tests/test_cf_census.c)
+  target_link_libraries(test_cf_census PRIVATE cfull_lib)
+  set_target_properties(test_cf_census PROPERTIES
+    INTERPROCEDURAL_OPTIMIZATION OFF
+  )
+  add_test(NAME test_cf_census COMMAND test_cf_census)
   add_executable(test_cf_oom tests/test_cf_oom.c)
   target_link_libraries(test_cf_oom PRIVATE cfull_lib)
   set_target_properties(test_cf_oom PROPERTIES

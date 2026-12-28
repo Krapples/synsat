@@ -1034,4 +1034,99 @@ expect_fail2("unknown option"
   "synsat_synth_c: unknown option: --frobnicate\n"
   --frobnicate)
 
+# --- Phase 12 census slice: SD0 decision census + SOB env knobs ---
+# parity3 (n=3 tt=96) k=4 --no-cegar pins are the synsat_synth (C++)
+# oracle values: census on -> sd0 block + SYNSAT_CENSUS stderr per
+# solve; SOB arms change the trajectory (arm1/2 conflicts 123, arm3
+# 387, control 87); disabled values omit both blocks entirely.
+set(_census_args --n 3 --tt 96 --start 4 --max 4 --no-cegar --cubes 0 --seed 0)
+function(census_run label)
+  execute_process(COMMAND "${CMAKE_COMMAND}" -E env ${ARGN} "${EXE}" ${_census_args}
+                  RESULT_VARIABLE _rc OUTPUT_VARIABLE _out ERROR_VARIABLE _err)
+  if(NOT _rc EQUAL 0)
+    message(FATAL_ERROR "${label}: exit ${_rc}\n${_out}${_err}")
+  endif()
+  set(_census_out "${_out}" PARENT_SCOPE)
+  set(_census_err "${_err}" PARENT_SCOPE)
+endfunction()
+function(census_expect label needle)
+  string(FIND "${_census_out}" "${needle}" _at_out)
+  string(FIND "${_census_err}" "${needle}" _at_err)
+  if(_at_out EQUAL -1 AND _at_err EQUAL -1)
+    message(FATAL_ERROR "${label}: '${needle}' missing\nstdout: ${_census_out}\nstderr: ${_census_err}")
+  endif()
+endfunction()
+function(census_expect_absent label needle)
+  string(FIND "${_census_out}" "${needle}" _at_out)
+  string(FIND "${_census_err}" "${needle}" _at_err)
+  if(NOT _at_out EQUAL -1 OR NOT _at_err EQUAL -1)
+    message(FATAL_ERROR "${label}: '${needle}' must be absent\nstdout: ${_census_out}\nstderr: ${_census_err}")
+  endif()
+endfunction()
+
+census_run("census on" SYNSAT_DECISION_CENSUS=1)
+census_expect("census on sd0 block"
+  "\"sd0_learned_n_struct\":63,\"sd0_learned_n_sim\":23,\"sd0_learned_n_other\":0")
+census_expect("census on margin" "\"sd0_margin_n\":57,\"sd0_margin_hist0\":0,\"sd0_margin_hist1\":28")
+census_expect("census on latch" "\"sd0_census_enabled\":1,\"cegar_rows\"")
+census_expect("census on stderr" "SYNSAT_CENSUS total=154")
+census_expect("census on stderr sim" "sim_total=57 sim_i=0 sim_ii_forced=22")
+census_expect_absent("census on no ge block" "\"ge_rows_touched\"")
+message(STATUS "census on: ok")
+
+census_run("census limit 0" SYNSAT_DECISION_CENSUS=1 SYNSAT_CENSUS_EVAL_LIMIT=0)
+census_expect("limit0 skipped" "sim_eval_skipped=57 sim_eval_done=0")
+census_expect("limit0 margin kept" "\"sd0_margin_n\":57")
+message(STATUS "census eval limit: ok")
+
+census_run("census stride 2" SYNSAT_DECISION_CENSUS=1 SYNSAT_CENSUS_EVAL_STRIDE=2)
+census_expect("stride2 margin" "\"sd0_margin_n\":28,\"sd0_margin_hist0\":0,\"sd0_margin_hist1\":15")
+census_expect("stride2 eval split" "sim_eval_skipped=29 sim_eval_done=28")
+message(STATUS "census stride: ok")
+
+census_run("census garbage knobs swallowed" SYNSAT_DECISION_CENSUS=on
+  SYNSAT_CENSUS_EVAL_LIMIT=abc SYNSAT_CENSUS_EVAL_STRIDE=xyz)
+census_expect("garbage knobs keep defaults" "\"sd0_margin_n\":57")
+message(STATUS "census garbage-env: ok")
+
+census_run("census off value" SYNSAT_DECISION_CENSUS=0)
+census_expect_absent("off value no sd0" "\"sd0_learned_n_struct\"")
+census_expect_absent("off value no stderr" "SYNSAT_CENSUS")
+census_expect("off value control trajectory" "\"conflicts\":87")
+message(STATUS "census off: ok")
+
+foreach(_arm 1 2)
+  census_run("sob arm ${_arm}" SYNSAT_SOB_ARM=${_arm})
+  census_expect("sob stderr" "SYNSAT_SOB arm=${_arm} fallback_invocations=0 fallback_forced=0 fallback_both_conflict=0 stat_decisions=227 stat_conflicts=123")
+  census_expect("sob trajectory" "\"conflicts\":123,\"decisions\":227")
+  census_expect_absent("sob no sd0" "\"sd0_learned_n_struct\"")
+endforeach()
+message(STATUS "sob arms 1-2: ok")
+
+census_run("sob arm 3" SYNSAT_SOB_ARM=3)
+census_expect("arm3 stderr" "SYNSAT_SOB arm=3 fallback_invocations=0")
+census_expect("arm3 trajectory" "\"conflicts\":387,\"decisions\":526")
+message(STATUS "sob arm 3: ok")
+
+census_run("sob arm 0 control" SYNSAT_SOB_ARM=0)
+census_expect_absent("arm0 no sob line" "SYNSAT_SOB")
+census_expect("arm0 control trajectory" "\"conflicts\":87,\"decisions\":154")
+census_run("sob prefix parse" SYNSAT_SOB_ARM=2abc)
+census_expect("stoi prefix accepted" "SYNSAT_SOB arm=2")
+message(STATUS "sob arm 0/prefix: ok")
+
+execute_process(COMMAND "${CMAKE_COMMAND}" -E env SYNSAT_SOB_ARM=5 "${EXE}" ${_census_args}
+                RESULT_VARIABLE _rc OUTPUT_VARIABLE _out ERROR_VARIABLE _err)
+if(NOT _rc EQUAL 2 OR NOT _out STREQUAL ""
+   OR NOT _err STREQUAL "synsat_synth_c: SOB arm must be in [0,3]\n")
+  message(FATAL_ERROR "sob arm 5 refusal wrong: rc=${_rc} out=[${_out}] err=[${_err}]")
+endif()
+execute_process(COMMAND "${CMAKE_COMMAND}" -E env SYNSAT_SOB_ARM=abc "${EXE}" ${_census_args}
+                RESULT_VARIABLE _rc OUTPUT_VARIABLE _out ERROR_VARIABLE _err)
+if(NOT _rc EQUAL 2 OR NOT _out STREQUAL ""
+   OR NOT _err STREQUAL "synsat_synth_c: SYNSAT_SOB_ARM must be an integer in [0,3]\n")
+  message(FATAL_ERROR "sob arm abc refusal wrong: rc=${_rc} out=[${_out}] err=[${_err}]")
+endif()
+message(STATUS "sob refusals: ok")
+
 message(STATUS "cs_synthesis_cli: all cases passed")

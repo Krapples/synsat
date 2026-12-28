@@ -11,8 +11,12 @@
  *   - --cubes auto (-1) runs the single-thread path; explicit
  *     --cubes > 0 runs the static cube split (Phase 11 synth slice,
  *     non-proof modes only, see the cube section below);
- *   - SD0/GE JSON blocks are omitted (counters are zero; enabling the
- *     census/SOB env knobs is refused, Phase 12 D6);
+ *   - the SD0 decision census and SOB arms are implemented (Phase 12
+ *     census slice): env knobs SYNSAT_DECISION_CENSUS /
+ *     SYNSAT_CENSUS_EVAL_LIMIT / SYNSAT_CENSUS_EVAL_STRIDE /
+ *     SYNSAT_SOB_ARM are applied per encoder exactly as in
+ *     synthesis.cpp:440-466, and the SD0/GE JSON blocks are emitted by
+ *     cs_main when the counters say the census/detector ran;
  *   - the math-certificate text supplied in CsSearchOptions is checked
  *     in cs_minimum_aig and its certified floor skips budgets (SYN-12A,
  *     synthesis.cpp:3682); --auto remains deferred at the CLI;
@@ -650,43 +654,72 @@ static int validate_spec_and_options(int n, const uint8_t *truth,
   return validate_search_options(options, n, err, err_cap);
 }
 
-/* Census/SOB env knobs (Phase 12 D6): enabling either is refused here
- * rather than silently reporting zero counters. Arm 0 / disabled values
- * are accepted exactly as the C++ defaults treat them. */
-static int check_census_sob_env(char *err, size_t err_cap) {
+/* Census/SOB env knobs (synthesis.cpp:440-466, read per encoder):
+ * SYNSAT_DECISION_CENSUS (case-insensitive "1"/"on"/"true") enables the
+ * decision census with SYNSAT_CENSUS_EVAL_LIMIT /
+ * SYNSAT_CENSUS_EVAL_STRIDE parsed by std::stoull (prefix parse;
+ * garbage or overflow is swallowed and the default kept);
+ * SYNSAT_SOB_ARM is parsed by std::stoi (prefix parse; no digits or
+ * overflow -> "SYNSAT_SOB_ARM must be an integer in [0,3]") and then
+ * range-checked by set_sob_arm ("SOB arm must be in [0,3]"). Unset /
+ * empty / disabled values leave the solver defaults (bit-identical). */
+static int parse_env_stoi(const char *s, int *out) {
+  char *end = NULL;
+  long value;
+  errno = 0;
+  value = strtol(s, &end, 10);
+  if (end == s || errno == ERANGE || value > INT_MAX || value < INT_MIN)
+    return 0;
+  *out = (int)value;
+  return 1;
+}
+
+static int parse_env_stoull(const char *s, uint64_t *out) {
+  char *end = NULL;
+  unsigned long long value;
+  errno = 0;
+  value = strtoull(s, &end, 10);
+  if (end == s || errno == ERANGE) return 0;
+  *out = (uint64_t)value;
+  return 1;
+}
+
+static int apply_census_sob_env(CfSolver *solver, char *err, size_t err_cap) {
   char *census = env_string_dup("SYNSAT_DECISION_CENSUS");
-  char *sob = env_string_dup("SYNSAT_SOB_ARM");
-  int rc = 0;
+  char *sob;
   if (census) {
     char *p;
     for (p = census; *p; ++p)
       if (*p >= 'A' && *p <= 'Z') *p = (char)(*p - 'A' + 'a');
     if (strcmp(census, "1") == 0 || strcmp(census, "on") == 0 ||
         strcmp(census, "true") == 0) {
-      rc = set_err(err, err_cap,
-                   "SYNSAT_DECISION_CENSUS is not implemented in this "
-                   "build (SD0 census blocks are Phase 12); refusing "
-                   "rather than reporting zero counters");
+      uint64_t eval_limit = UINT64_MAX;
+      uint64_t eval_stride = 1;
+      char *limit_env = env_string_dup("SYNSAT_CENSUS_EVAL_LIMIT");
+      char *stride_env;
+      uint64_t parsed;
+      if (limit_env && *limit_env && parse_env_stoull(limit_env, &parsed))
+        eval_limit = parsed;
+      free(limit_env);
+      stride_env = env_string_dup("SYNSAT_CENSUS_EVAL_STRIDE");
+      if (stride_env && *stride_env && parse_env_stoull(stride_env, &parsed))
+        eval_stride = parsed;
+      free(stride_env);
+      cf_set_decision_census(solver, true, eval_limit, eval_stride);
     }
     free(census);
-    if (rc != 0) { free(sob); return rc; }
   }
+  sob = env_string_dup("SYNSAT_SOB_ARM");
   if (sob && *sob) {
-    char *end = NULL;
-    long arm;
-    errno = 0;
-    arm = strtol(sob, &end, 10);
-    if (end == sob || *end != '\0' || errno == ERANGE || arm < 0 || arm > 3) {
+    int arm = 0;
+    if (!parse_env_stoi(sob, &arm)) {
       free(sob);
       return set_err(err, err_cap,
                      "SYNSAT_SOB_ARM must be an integer in [0,3]");
     }
-    if (arm != 0) {
+    if (cf_set_sob_arm(solver, arm) != CF_OK) {
       free(sob);
-      return set_err(err, err_cap,
-                     "SYNSAT_SOB_ARM is not implemented in this build "
-                     "(SOB census blocks are Phase 12); refusing rather "
-                     "than reporting zero counters");
+      return set_err(err, err_cap, "SOB arm must be in [0,3]");
     }
   }
   free(sob);
@@ -3430,6 +3463,7 @@ static void enc_free(Enc *e) {
 static int enc_configure_solver(Enc *e) {
   CfOptions o = cf_options_library_default();
   const CsSearchOptions *opts = e->opts;
+  int rc;
   o.reduce_policy = (CfReducePolicy)opts->reduce_policy;
   o.restart_policy = (CfRestartPolicy)opts->restart_policy;
   o.initial_polarity_positive = opts->initial_polarity_positive;
@@ -3460,6 +3494,10 @@ static int enc_configure_solver(Enc *e) {
   if (cf_configure(e->solver, &o) != CF_OK)
     return enc_fail(e, -2, "out of memory");
   cf_set_synthesis_branching(e->solver, opts->synthesis_branching != 0);
+  /* Census/SOB env knobs (synthesis.cpp:440-466, after the synthesis-
+   * branching setter in the C++ constructor). */
+  rc = apply_census_sob_env(e->solver, e->errmsg, sizeof(e->errmsg));
+  if (rc != 0) return rc;
   /* Proof recording (SYN-3): LRUP must be enabled before any clause,
    * DRUP likewise needs a complete (here: fresh) log; proof timing
    * gates the proof_record_ns scopes. Mirrors the C++ constructor
@@ -3499,8 +3537,6 @@ static int enc_init(Enc *e, int n, int budget, const uint8_t *truth,
                         !opts->base.monotone);
   e->keep_clauses = (opts->trace_cegar_cnf || opts->produce_proof) != 0;
   cf_mt64_seed(&e->rng, opts->seed);
-  rc = check_census_sob_env(e->errmsg, sizeof(e->errmsg));
-  if (rc != 0) return rc;
   e->solver = cf_new();
   if (!e->solver) return enc_fail(e, -2, "out of memory");
   rc = enc_configure_solver(e);
@@ -3521,6 +3557,7 @@ static int enc_init(Enc *e, int n, int budget, const uint8_t *truth,
   if (!care[0]) {
     e->inverter = enc_new_variable(e, CF_ROLE_AUXILIARY, -1, -1);
     if (e->inverter < 0) return -1;
+    cf_mark_sob_extra_structural(e->solver, e->inverter); /* synthesis.cpp:488 */
     if (opts->base.monotone) {
       rc = enc_clause1(e, -e->inverter);
       if (rc != 0) return rc;
@@ -3949,7 +3986,7 @@ done:
   result->native_cardinality_used = 0;
   result->variables = e->solver->variable_count;
   result->clauses = (int)e->clause_count;
-  result->stats = e->solver->stats;
+  result->stats = cf_stats_snapshot(e->solver); /* Solver::stats() copy */
   if (e->keep_clauses) {
     result->cnf = e->cnf;
     result->cnf_count = e->cnf_count;
@@ -4279,7 +4316,10 @@ static void *cube_worker_main(void *argp) {
   /* Retire: add this worker's cumulative solver stats once (upstream
    * `latest` at retire), mirroring per-cube stats of the result copy. */
   (void)cf_mutex_lock(sh->mutex);
-  if (enc.solver) cf_stats_add(&sh->stats, &enc.solver->stats);
+  if (enc.solver) {
+    CfStats snap = cf_stats_snapshot(enc.solver);
+    cf_stats_add(&sh->stats, &snap);
+  }
   for (i = 0; i < sh->live_count; ++i) {
     if (sh->live[i] == enc.solver) {
       sh->live[i] = sh->live[sh->live_count - 1];

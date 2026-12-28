@@ -2897,6 +2897,506 @@ static bool cf_recompute_learned_quality(CfSolver* s, CfIntVec* learned,
   return true;
 }
 
+/* ---------- decision census + SOB (synsat.cpp:1139-1508) ---------- */
+/* All hooks below are reached only under census_enabled / sob_arm != 0,
+ * so the census-off path pays one predictable branch per hook and no
+ * allocation or clock read (mirroring the progress-observer discipline). */
+static CfVarScope cf_scope_of(const CfSolver* s, int32_t variable) {
+  CfVarScope scope;
+  scope.role = CF_ROLE_UNKNOWN;
+  scope.gate = -1;
+  scope.row = -1;
+  if (variable >= 0 && (size_t)variable < s->variable_scope_len)
+    scope = s->variable_scope[variable];
+  return scope;
+}
+/* synsat.cpp:1150-1156 sd0_role_class: 0=struct, 1=sim, 2=other. */
+static int cf_sd0_role_class(const CfSolver* s, int32_t variable) {
+  CfVarScope scope;
+  if (variable < 0 || (size_t)variable >= s->variable_scope_len) return 2;
+  scope = s->variable_scope[variable];
+  if (scope.role == CF_ROLE_GATE_OPERATION || scope.role == CF_ROLE_FANIN_SELECTOR)
+    return 0;
+  if (scope.role == CF_ROLE_TRUTH_VALUE ||
+      (scope.role == CF_ROLE_GATE_ARGUMENT && scope.row >= 0))
+    return 1;
+  return 2;
+}
+/* synsat.cpp:1326-1341 census_build_structural (sticky once built;
+ * gates are consulted through cf_scope_of, with gate < 0 mapped to
+ * bucket 0 exactly as upstream's by-gate resize). */
+static bool cf_census_build_structural(CfSolver* s) {
+  size_t scoped, v;
+  if (s->census_struct_built) return true;
+  s->census_struct_built = true;
+  if (s->variable_count <= 0) return true;
+  scoped = (size_t)s->variable_count < s->variable_scope_len
+               ? (size_t)s->variable_count
+               : s->variable_scope_len;
+  for (v = 0; v < scoped; v++) {
+    CfVarScope scope = s->variable_scope[v];
+    if (scope.role != CF_ROLE_FANIN_SELECTOR && scope.role != CF_ROLE_GATE_OPERATION)
+      continue;
+    if (!CfIntVec_push(&s->census_all_structural, (int32_t)v)) {
+      s->callback_oom = true;
+      s->terminal_error = true;
+      return false;
+    }
+  }
+  return true;
+}
+/* synsat.cpp:1354-1426 census_eval_forced: standalone failed-literal
+ * UP over a CSR occurrence index rebuilt on the same growth rule
+ * (clause_total > occ_clauses + max(1024, occ_clauses/10)); never
+ * mutates solver state. Returns 1 when either polarity UP-conflicts
+ * (the opposite value is forced), else 0. Allocation failure sets the
+ * sticky terminal error (upstream throws) and returns 0. */
+static int cf_census_eval_forced(CfSolver* s, int32_t variable) {
+  size_t clause_total = s->clauses_len;
+  size_t add = s->census_occ_clauses / 10;
+  int result = 0;
+  CfI8Vec base_assign;
+  CfIntVec base_queue;
+  int ai;
+  memset(&base_assign, 0, sizeof(base_assign));
+  memset(&base_queue, 0, sizeof(base_queue));
+  if (add < 1024) add = 1024;
+  if (s->census_occ_offsets == NULL ||
+      clause_total > s->census_occ_clauses + add) {
+    size_t slots = s->variable_count > 0 ? 2 * (size_t)s->variable_count : 0;
+    size_t* counts = (size_t*)cfp_calloc(slots ? slots : 1, sizeof(size_t));
+    size_t* offsets = NULL;
+    size_t* cursor = NULL;
+    int32_t* entries = NULL;
+    size_t id, i;
+    if (counts == NULL) goto oom;
+    for (id = 0; id < s->clauses_len; id++) {
+      uint32_t pos, size;
+      if (s->clauses[id].deleted) continue;
+      size = s->clauses[id].size;
+      for (pos = 0; pos < size; pos++) {
+        int32_t lit = s->arena[s->clauses[id].offset + pos];
+        size_t idx = (size_t)(2 * (cf_abs_lit(lit) - 1) + (lit < 0 ? 1 : 0));
+        if (cf_abs_lit(lit) >= 1 && idx < slots) counts[idx]++;
+      }
+    }
+    offsets = (size_t*)cfp_malloc((slots + 1) * sizeof(size_t));
+    if (offsets == NULL) { cfp_free(counts); goto oom; }
+    offsets[0] = 0;
+    for (i = 0; i < slots; i++) offsets[i + 1] = offsets[i] + counts[i];
+    entries = (int32_t*)cfp_malloc((offsets[slots] ? offsets[slots] : 1) *
+                                   sizeof(int32_t));
+    if (entries == NULL) { cfp_free(counts); cfp_free(offsets); goto oom; }
+    cursor = (size_t*)cfp_malloc((slots ? slots : 1) * sizeof(size_t));
+    if (cursor == NULL) {
+      cfp_free(counts); cfp_free(offsets); cfp_free(entries); goto oom;
+    }
+    memcpy(cursor, offsets, slots * sizeof(size_t));
+    for (id = 0; id < s->clauses_len; id++) {
+      uint32_t pos, size;
+      if (s->clauses[id].deleted) continue;
+      size = s->clauses[id].size;
+      for (pos = 0; pos < size; pos++) {
+        int32_t lit = s->arena[s->clauses[id].offset + pos];
+        size_t idx = (size_t)(2 * (cf_abs_lit(lit) - 1) + (lit < 0 ? 1 : 0));
+        if (cf_abs_lit(lit) >= 1 && idx < slots)
+          entries[cursor[idx]++] = (int32_t)id;
+      }
+    }
+    cfp_free(counts);
+    cfp_free(cursor);
+    cfp_free(s->census_occ_offsets);
+    cfp_free(s->census_occ_entries);
+    s->census_occ_offsets = offsets;
+    s->census_occ_entries = entries;
+    s->census_occ_slots = slots;
+    s->census_occ_clauses = clause_total;
+  }
+  {
+    size_t nvars = s->variable_count > 0 ? (size_t)s->variable_count : 0;
+    int32_t v;
+    if (!cf_i8vec_resize_fill(&s->census_assign, nvars, 0)) goto oom;
+    if (nvars > 0) memset(s->census_assign.data, 0, nvars * sizeof(int8_t));
+    s->census_queue.len = 0;
+    for (v = 0; v < s->variable_count; v++) {
+      int32_t value = cf_variable_value(s, v);
+      if (value == 0) continue;
+      s->census_assign.data[v] = (int8_t)value;
+      if (!CfIntVec_push(&s->census_queue, value > 0 ? v + 1 : -(v + 1)))
+        goto oom;
+    }
+    if (nvars > 0) {
+      if (!CfI8Vec_reserve(&base_assign, nvars)) goto oom;
+      memcpy(base_assign.data, s->census_assign.data, nvars * sizeof(int8_t));
+      base_assign.len = nvars;
+    }
+    if (!CfIntVec_reserve(&base_queue, s->census_queue.len ? s->census_queue.len : 1))
+      goto oom;
+    if (s->census_queue.len > 0)
+      memcpy(base_queue.data, s->census_queue.data,
+             s->census_queue.len * sizeof(int32_t));
+    base_queue.len = s->census_queue.len;
+  }
+  for (ai = 0; ai < 2; ai++) {
+    int32_t assumption = ai == 0 ? variable + 1 : -(variable + 1);
+    size_t head = 0;
+    int conflict = 0;
+    if ((size_t)variable >= s->census_assign.len) break;
+    if (base_assign.len > 0)
+      memcpy(s->census_assign.data, base_assign.data,
+             base_assign.len * sizeof(int8_t));
+    s->census_queue.len = base_queue.len;
+    if (base_queue.len > 0)
+      memcpy(s->census_queue.data, base_queue.data,
+             base_queue.len * sizeof(int32_t));
+    s->census_assign.data[variable] = assumption > 0 ? 1 : -1;
+    if (!CfIntVec_push(&s->census_queue, assumption)) goto oom;
+    while (head < s->census_queue.len && !conflict) {
+      int32_t false_lit = -s->census_queue.data[head++];
+      size_t idx =
+          (size_t)(2 * (cf_abs_lit(false_lit) - 1) + (false_lit < 0 ? 1 : 0));
+      size_t ei;
+      if (cf_abs_lit(false_lit) < 1 || idx >= s->census_occ_slots) continue;
+      for (ei = s->census_occ_offsets[idx];
+           ei < s->census_occ_offsets[idx + 1] && !conflict; ei++) {
+        int32_t cid = s->census_occ_entries[ei];
+        uint32_t pos, size;
+        int unassigned = 0;
+        int32_t last_unassigned = 0;
+        bool satisfied = false;
+        if (cid < 0 || (size_t)cid >= s->clauses_len ||
+            s->clauses[cid].deleted)
+          continue;
+        size = s->clauses[cid].size;
+        for (pos = 0; pos < size; pos++) {
+          int32_t lit = s->arena[s->clauses[cid].offset + pos];
+          int32_t av = cf_abs_lit(lit) - 1;
+          int lv = av >= 0 && (size_t)av < s->census_assign.len
+                       ? (int)s->census_assign.data[av]
+                       : 0;
+          if (lv == 0) {
+            unassigned++;
+            last_unassigned = lit;
+          } else if ((lit > 0 && lv > 0) || (lit < 0 && lv < 0)) {
+            satisfied = true;
+            break;
+          }
+        }
+        if (satisfied) continue;
+        if (unassigned == 0) {
+          conflict = 1;
+          break;
+        }
+        if (unassigned == 1) {
+          int32_t uv = cf_abs_lit(last_unassigned) - 1;
+          if (uv >= 0 && (size_t)uv < s->census_assign.len &&
+              s->census_assign.data[uv] == 0) {
+            s->census_assign.data[uv] = last_unassigned > 0 ? 1 : -1;
+            if (!CfIntVec_push(&s->census_queue, last_unassigned)) goto oom;
+          }
+        }
+      }
+    }
+    if (conflict) {
+      result = 1;
+      break;
+    }
+  }
+  CfI8Vec_free(&base_assign);
+  CfIntVec_free(&base_queue);
+  return result;
+oom:
+  s->callback_oom = true;
+  s->terminal_error = true;
+  CfI8Vec_free(&base_assign);
+  CfIntVec_free(&base_queue);
+  return 0;
+}
+/* synsat.cpp:1428-1508 census_note_decision. */
+static void cf_census_note_decision(CfSolver* s, int32_t variable) {
+  CfVarScope scope;
+  bool is_sim, prefix_complete, ancestor_complete;
+  size_t i;
+  uint64_t assigned_structural = 0;
+  s->census.total++;
+  scope = cf_scope_of(s, variable);
+  if (scope.role < 7) s->census.by_role[scope.role]++;
+  is_sim = scope.role == CF_ROLE_TRUTH_VALUE ||
+           (scope.role == CF_ROLE_GATE_ARGUMENT && scope.row >= 0);
+  if (!is_sim) return;
+  s->census.sim_total++;
+  if (!cf_census_build_structural(s)) return;
+  if (s->census_eval_stride == 1 ||
+      s->census.sim_total % s->census_eval_stride == 0) {
+    double best_struct = 0;
+    for (i = 0; i < s->census_all_structural.len; i++) {
+      int32_t v = s->census_all_structural.data[i];
+      if (cf_variable_value(s, v) == 0) {
+        double score = cf_branching_score(s, v);
+        if (score > best_struct) best_struct = score;
+      }
+    }
+    s->stats.sd0_margin_n++;
+    if (best_struct <= 0) {
+      s->stats.sd0_margin_hist4++;
+    } else {
+      double r = cf_branching_score(s, variable) / best_struct;
+      if (r < 1.0) s->stats.sd0_margin_hist0++;
+      else if (r < 1.429) s->stats.sd0_margin_hist1++;
+      else if (r < 2.5) s->stats.sd0_margin_hist2++;
+      else if (r < 10.0) s->stats.sd0_margin_hist3++;
+      else s->stats.sd0_margin_hist4++;
+    }
+  }
+  if (cf_variable_value(s, variable) != 0) {
+    s->census.sim_assigned_i++;
+    return;
+  }
+  for (i = 0; i < s->census_all_structural.len; i++)
+    if (cf_variable_value(s, s->census_all_structural.data[i]) != 0)
+      assigned_structural++;
+  if (s->census_all_structural.len > 0) {
+    if (assigned_structural == (uint64_t)s->census_all_structural.len)
+      s->census.sim_struct_all_assigned++;
+    else if (assigned_structural == 0)
+      s->census.sim_struct_none_assigned++;
+  }
+  prefix_complete = scope.gate >= 0;
+  if (prefix_complete) {
+    for (i = 0; i < s->census_all_structural.len; i++) {
+      int32_t v = s->census_all_structural.data[i];
+      CfVarScope ss = cf_scope_of(s, v);
+      int32_t gv = ss.gate >= 0 ? ss.gate : 0;
+      if (gv <= scope.gate && cf_variable_value(s, v) == 0) {
+        prefix_complete = false;
+        break;
+      }
+    }
+  }
+  if (prefix_complete) s->census.sim_prefix_complete++;
+  ancestor_complete = scope.gate >= 0;
+  if (ancestor_complete) {
+    for (i = 0; i < s->census_all_structural.len; i++) {
+      int32_t v = s->census_all_structural.data[i];
+      CfVarScope ss = cf_scope_of(s, v);
+      int32_t gv = ss.gate >= 0 ? ss.gate : 0;
+      if (gv < scope.gate && cf_variable_value(s, v) == 0) {
+        ancestor_complete = false;
+        break;
+      }
+    }
+  }
+  if (ancestor_complete) s->census.sim_ancestor_complete++;
+  if (s->census_evals_done >= s->census_eval_limit ||
+      (s->census_eval_stride > 1 &&
+       s->census.sim_total % s->census_eval_stride != 0)) {
+    s->census.sim_eval_skipped++;
+    return;
+  }
+  s->census_evals_done++;
+  s->census.sim_eval_done++;
+  if (cf_census_eval_forced(s, variable) == 1) {
+    s->census.sim_ii_forced++;
+    if (prefix_complete) s->census.sim_prefix_and_forced++;
+  } else {
+    s->census.sim_iii++;
+  }
+}
+/* SOB scratch A/B (synsat.cpp:1159-1324). Arm 0 never reaches here. */
+static bool cf_sob_better(const CfSolver* s, int32_t left, int32_t right) {
+  double left_score, right_score;
+  if (left < 0) return false;
+  if (right < 0) return true;
+  left_score = cf_branching_score(s, left);
+  right_score = cf_branching_score(s, right);
+  if (left_score != right_score) return left_score > right_score;
+  return cf_heap_tie_higher(s, left, right);
+}
+static bool cf_sob_usable(const CfSolver* s, int32_t v) {
+  if (v < 0 || (size_t)v >= s->variable_active.len) return false;
+  return cf_variable_value(s, v) == 0 &&
+         s->variable_active.data[v] != CF_VAR_INACTIVE;
+}
+static int32_t cf_sob_best_in(const CfSolver* s, const int32_t* candidates,
+                              size_t n) {
+  int32_t best = -1;
+  size_t i;
+  for (i = 0; i < n; i++) {
+    int32_t v = candidates[i];
+    if (!cf_sob_usable(s, v)) continue;
+    if (cf_sob_better(s, v, best)) best = v;
+  }
+  return best;
+}
+static bool cf_sob_build(CfSolver* s) {
+  int32_t v;
+  s->sob_structural_all.len = 0;
+  s->sob_sim_vars.len = 0;
+  s->sob_other_vars.len = 0;
+  s->sob_extra_list.len = 0;
+  for (v = 0; v < s->variable_count; v++) {
+    CfVarScope scope = cf_scope_of(s, v);
+    bool extra = (size_t)v < s->sob_extra_flag.len &&
+                 s->sob_extra_flag.data[v] != 0;
+    bool is_structural = extra || scope.role == CF_ROLE_FANIN_SELECTOR ||
+                         scope.role == CF_ROLE_GATE_OPERATION;
+    bool is_sim = !is_structural &&
+                  (scope.role == CF_ROLE_TRUTH_VALUE ||
+                   (scope.role == CF_ROLE_GATE_ARGUMENT && scope.row >= 0));
+    if (is_structural) {
+      if (!CfIntVec_push(&s->sob_structural_all, v)) goto oom;
+      if (extra && !CfIntVec_push(&s->sob_extra_list, v)) goto oom;
+    } else if (is_sim) {
+      if (!CfIntVec_push(&s->sob_sim_vars, v)) goto oom;
+    } else {
+      if (!CfIntVec_push(&s->sob_other_vars, v)) goto oom;
+    }
+  }
+  s->sob_polarity_override.len = 0;
+  if (!cf_i8vec_resize_fill(&s->sob_polarity_override,
+                            s->variable_count > 0 ? (size_t)s->variable_count : 0,
+                            0))
+    goto oom;
+  s->sob_built = true;
+  return true;
+oom:
+  s->callback_oom = true;
+  s->terminal_error = true;
+  return false;
+}
+static int32_t cf_sob_best_sim_before(const CfSolver* s, int32_t gate) {
+  int32_t best = -1;
+  size_t i;
+  for (i = 0; i < s->sob_sim_vars.len; i++) {
+    int32_t v = s->sob_sim_vars.data[i];
+    CfVarScope scope;
+    if (v < 0 || (size_t)v >= s->variable_active.len ||
+        (size_t)v >= s->variable_scope_len)
+      continue;
+    scope = s->variable_scope[v];
+    if (scope.gate < 0 || scope.gate >= gate) continue;
+    if (!cf_sob_usable(s, v)) continue;
+    if (cf_sob_better(s, v, best)) best = v;
+  }
+  return best;
+}
+/* synsat.cpp:1244-1256 sob_probe_conflicts. */
+static bool cf_sob_probe_conflicts(CfSolver* s, int32_t variable, bool positive,
+                                   bool* interrupted) {
+  int base = cf_decision_level(s);
+  int32_t outcome;
+  *interrupted = false;
+  if (!cf_new_decision_level_bool(s)) {
+    *interrupted = true;
+    return false;
+  }
+  if (!cf_enqueue_unassigned(s, positive ? variable + 1 : -(variable + 1), -1)) {
+    cf_cancel_until(s, base);
+    *interrupted = true;
+    return false;
+  }
+  outcome = cf_propagate(s);
+  cf_cancel_until(s, base);
+  if (outcome == CF_ABORTED || outcome == CF_PROP_OOM) {
+    *interrupted = true;
+    return false;
+  }
+  return outcome != CF_NO_CONFLICT;
+}
+/* synsat.cpp:1258-1324 sob_pick_branch_variable. The arm-3 gate
+ * buckets are scanned from the structural list (earliest gate with an
+ * unassigned structural variable; gate < 0 structural variables form
+ * no bucket, exactly as upstream). */
+static int32_t cf_sob_pick_branch_variable(CfSolver* s) {
+  if (!s->sob_built ||
+      s->sob_polarity_override.len !=
+          (s->variable_count > 0 ? (size_t)s->variable_count : 0)) {
+    if (!cf_sob_build(s)) return -1;
+  }
+  if (s->sob_arm == 1) {
+    int32_t best = cf_sob_best_in(s, s->sob_structural_all.data,
+                                  s->sob_structural_all.len);
+    if (best >= 0) return best;
+    best = cf_sob_best_in(s, s->sob_other_vars.data, s->sob_other_vars.len);
+    if (best >= 0) return best;
+    return cf_sob_best_in(s, s->sob_sim_vars.data, s->sob_sim_vars.len);
+  }
+  if (s->sob_arm == 2) {
+    int32_t best = cf_sob_best_in(s, s->sob_structural_all.data,
+                                  s->sob_structural_all.len);
+    bool interrupted_pos = false, interrupted_neg = false;
+    bool conflict_pos, conflict_neg;
+    if (best >= 0) return best;
+    best = cf_sob_best_in(s, s->sob_sim_vars.data, s->sob_sim_vars.len);
+    if (best < 0)
+      return cf_sob_best_in(s, s->sob_other_vars.data, s->sob_other_vars.len);
+    s->sob.fallback_invocations++;
+    if ((size_t)best < s->sob_polarity_override.len)
+      s->sob_polarity_override.data[best] = 0;
+    conflict_pos = cf_sob_probe_conflicts(s, best, true, &interrupted_pos);
+    conflict_neg = cf_sob_probe_conflicts(s, best, false, &interrupted_neg);
+    if (!interrupted_pos && !interrupted_neg &&
+        (size_t)best < s->sob_polarity_override.len) {
+      if (conflict_pos && !conflict_neg) {
+        s->sob_polarity_override.data[best] = -1;
+        s->sob.fallback_forced++;
+      } else if (conflict_neg && !conflict_pos) {
+        s->sob_polarity_override.data[best] = 1;
+        s->sob.fallback_forced++;
+      } else if (conflict_pos && conflict_neg) {
+        s->sob.fallback_both_conflict++;
+      }
+    }
+    return best;
+  }
+  if (s->sob_arm == 3) {
+    int32_t block_gate = -2;
+    int block_kind = 0; /* 1 = extra list, 2 = gate bucket */
+    int32_t best;
+    int32_t sim;
+    size_t i;
+    if (cf_sob_best_in(s, s->sob_extra_list.data, s->sob_extra_list.len) >= 0) {
+      block_gate = -1;
+      block_kind = 1;
+    } else {
+      int32_t bg = -1;
+      for (i = 0; i < s->sob_structural_all.len; i++) {
+        int32_t v = s->sob_structural_all.data[i];
+        int32_t g;
+        if (!cf_sob_usable(s, v)) continue;
+        g = cf_scope_of(s, v).gate;
+        if (g >= 0 && (bg < 0 || g < bg)) bg = g;
+      }
+      if (bg >= 0) {
+        block_gate = bg;
+        block_kind = 2;
+      }
+    }
+    if (block_kind == 0) {
+      int32_t other;
+      best = cf_sob_best_in(s, s->sob_sim_vars.data, s->sob_sim_vars.len);
+      other = cf_sob_best_in(s, s->sob_other_vars.data, s->sob_other_vars.len);
+      if (cf_sob_better(s, other, best)) best = other;
+      return best;
+    }
+    if (block_kind == 1) {
+      best = cf_sob_best_in(s, s->sob_extra_list.data, s->sob_extra_list.len);
+    } else {
+      best = -1;
+      for (i = 0; i < s->sob_structural_all.len; i++) {
+        int32_t v = s->sob_structural_all.data[i];
+        if (cf_scope_of(s, v).gate != block_gate) continue;
+        if (!cf_sob_usable(s, v)) continue;
+        if (cf_sob_better(s, v, best)) best = v;
+      }
+    }
+    sim = cf_sob_best_sim_before(s, block_gate);
+    if (cf_sob_better(s, sim, best)) best = sim;
+    return best;
+  }
+  return -1;
+}
+
 static bool cf_analyze(CfSolver* s, int32_t conflict_clause, CfIntVec* learned,
                        int32_t* backtrack_level, int32_t* lbd) {
   if (s->lrup_enabled) {
@@ -2915,6 +3415,23 @@ static bool cf_analyze(CfSolver* s, int32_t conflict_clause, CfIntVec* learned,
   int32_t clause_id = conflict_clause;
   CfIntVec* touched = &s->analyze_touched;
   touched->len = 0;
+  /* SD0 Tier 2 (synsat.cpp:2517-2525): full-trail and original-conflict
+   * role counts at analyze() entry. Observational only. */
+  if (s->census_enabled) {
+    uint64_t* trail_fields[3] = {&s->stats.sd0_trail_n_struct,
+                                 &s->stats.sd0_trail_n_sim,
+                                 &s->stats.sd0_trail_n_other};
+    uint64_t* conf_fields[3] = {&s->stats.sd0_conf_n_struct,
+                                &s->stats.sd0_conf_n_sim,
+                                &s->stats.sd0_conf_n_other};
+    size_t ti;
+    uint32_t ci;
+    for (ti = 0; ti < s->trail_len; ti++)
+      ++*trail_fields[cf_sd0_role_class(s, cf_abs_lit(s->trail[ti]) - 1)];
+    for (ci = 0; ci < s->clauses[conflict_clause].size; ci++)
+      ++*conf_fields[cf_sd0_role_class(
+          s, cf_abs_lit(s->arena[s->clauses[conflict_clause].offset + ci]) - 1)];
+  }
   int current_level = cf_decision_level(s);
   bool bump = !s->vmtf && !s->inprocessing_active; /* synsat.cpp:2532 */
   bool mark_used = s->reduce_policy == CF_RED_CADICAL || s->reduce_policy == CF_RED_KISSAT;
@@ -2984,6 +3501,7 @@ static bool cf_analyze(CfSolver* s, int32_t conflict_clause, CfIntVec* learned,
 
 /* ---------- pick branch ---------- */
 static int32_t cf_pick_branch_variable(CfSolver* s) {
+  if (s->sob_arm != 0) return cf_sob_pick_branch_variable(s); /* SOB A/B */
   if (s->vmtf) return cf_vmtf_next_unassigned(s);
   while (s->heap_len > 0) {
     int32_t variable = s->heap_storage[0].variable;
@@ -4102,6 +4620,32 @@ reapply_assumptions: /* synsat.cpp:3796 (clause-exchange jump target) */
                                             s->learned_scratch.len, true, lbd, true,
                                             proof_ref);
       if (learned_id < 0) return CF_PROP_OOM;
+      /* SD0 Tier 1 + btlevel (synsat.cpp:3948-3965): final learned
+       * clause classified by asserting-literal role. Census-only. */
+      if (s->census_enabled && s->learned_scratch.len > 0) {
+        const int c = cf_sd0_role_class(
+            s, cf_abs_lit(s->learned_scratch.data[0]) - 1);
+        uint64_t* n_f[3] = {&s->stats.sd0_learned_n_struct,
+                            &s->stats.sd0_learned_n_sim,
+                            &s->stats.sd0_learned_n_other};
+        uint64_t* lbd_f[3] = {&s->stats.sd0_lbd_sum_struct,
+                              &s->stats.sd0_lbd_sum_sim,
+                              &s->stats.sd0_lbd_sum_other};
+        uint64_t* le6_f[3] = {&s->stats.sd0_lbd_le6_n_struct,
+                              &s->stats.sd0_lbd_le6_n_sim,
+                              &s->stats.sd0_lbd_le6_n_other};
+        uint64_t* size_f[3] = {&s->stats.sd0_size_sum_struct,
+                               &s->stats.sd0_size_sum_sim,
+                               &s->stats.sd0_size_sum_other};
+        uint64_t* bt_f[3] = {&s->stats.sd0_btlevel_sum_struct,
+                             &s->stats.sd0_btlevel_sum_sim,
+                             &s->stats.sd0_btlevel_sum_other};
+        ++*n_f[c];
+        *lbd_f[c] += (uint64_t)(lbd > 0 ? lbd : 0);
+        if (lbd <= 6) ++*le6_f[c];
+        *size_f[c] += (uint64_t)s->learned_scratch.len;
+        *bt_f[c] += (uint64_t)(backtrack_level > 0 ? backtrack_level : 0);
+      }
       if (!cf_record_learned_lbd(s, lbd)) return CF_PROP_OOM;
       /* Clause-sharing export (synsat.cpp:3967-3980): queue the learned
        * clause when it fits the configured window. Disabled (the
@@ -4348,11 +4892,26 @@ reapply_assumptions: /* synsat.cpp:3796 (clause-exchange jump target) */
     s->diag_excursion_pending = true;
     s->diag_excursion_conflicts = 0;
     s->stats.decisions++;
+    if (s->census_enabled) {
+      cf_census_note_decision(s, variable);
+      if (s->terminal_error || s->callback_oom) return CF_PROP_OOM;
+    }
     if (!cf_new_decision_level_bool(s)) return CF_PROP_OOM;
-    int8_t target = s->stable ? s->target_phase.data[variable] : 0;
-    int8_t phase = target ? target : s->saved_phase.data[variable];
-    int32_t decision = phase >= 0 ? variable + 1 : -(variable + 1);
-    if (!cf_enqueue(s, decision, -1)) return CF_PROP_OOM;
+    {
+      int8_t target = s->stable ? s->target_phase.data[variable] : 0;
+      int8_t phase = target ? target : s->saved_phase.data[variable];
+      int8_t sob_override = 0; /* arm-2 probing-forced polarity, if any */
+      int32_t decision;
+      if (s->sob_arm == 2 && variable >= 0 &&
+          (size_t)variable < s->sob_polarity_override.len) {
+        sob_override = s->sob_polarity_override.data[variable];
+        s->sob_polarity_override.data[variable] = 0;
+      }
+      decision = sob_override > 0 ? variable + 1
+                 : sob_override < 0 ? -(variable + 1)
+                 : (phase >= 0 ? variable + 1 : -(variable + 1));
+      if (!cf_enqueue(s, decision, -1)) return CF_PROP_OOM;
+    }
   }
 }
 
@@ -4378,10 +4937,68 @@ static int cf_solve_common(CfSolver* s, const int32_t* assumptions, size_t n) {
   CfTimer search_timing =
       cf_timer_begin_ex(&s->stats.search_ns, &s->stats.proof_record_ns,
                         s->proof_timing);
+  /* synsat.cpp:3661-3662: per-solve census/SOB deltas for the stderr
+   * diagnostics below (printed only on a normal internal return). */
+  CfDecisionCensus census_before = s->census;
+  CfSobStats sob_before = s->sob;
   int result = cf_solve_internal(s, assumptions, n);
   cf_diag_flush(s);
   s->diag_timing_active = false;
   cf_diag_finalize_excursion(s);
+  /* synsat.cpp:3680-3723: SYNSAT_CENSUS / SYNSAT_SOB stderr lines. */
+  if (result >= 0 && s->census_enabled) {
+    const CfDecisionCensus* c = &s->census;
+    fprintf(stderr,
+            "SYNSAT_CENSUS total=%llu role_unknown=%llu role_gateop=%llu "
+            "role_fanin=%llu role_truth=%llu role_gatearg=%llu role_read=%llu "
+            "role_aux=%llu sim_total=%llu sim_i=%llu sim_ii_forced=%llu "
+            "sim_prefix_complete=%llu sim_ancestor_complete=%llu "
+            "sim_prefix_and_forced=%llu sim_iii=%llu sim_eval_skipped=%llu "
+            "sim_eval_done=%llu sim_struct_all=%llu sim_struct_none=%llu "
+            "vars=%d clauses=%zu stat_decisions=%llu stat_conflicts=%llu\n",
+            (unsigned long long)(c->total - census_before.total),
+            (unsigned long long)(c->by_role[0] - census_before.by_role[0]),
+            (unsigned long long)(c->by_role[1] - census_before.by_role[1]),
+            (unsigned long long)(c->by_role[2] - census_before.by_role[2]),
+            (unsigned long long)(c->by_role[3] - census_before.by_role[3]),
+            (unsigned long long)(c->by_role[4] - census_before.by_role[4]),
+            (unsigned long long)(c->by_role[5] - census_before.by_role[5]),
+            (unsigned long long)(c->by_role[6] - census_before.by_role[6]),
+            (unsigned long long)(c->sim_total - census_before.sim_total),
+            (unsigned long long)(c->sim_assigned_i - census_before.sim_assigned_i),
+            (unsigned long long)(c->sim_ii_forced - census_before.sim_ii_forced),
+            (unsigned long long)(c->sim_prefix_complete -
+                                 census_before.sim_prefix_complete),
+            (unsigned long long)(c->sim_ancestor_complete -
+                                 census_before.sim_ancestor_complete),
+            (unsigned long long)(c->sim_prefix_and_forced -
+                                 census_before.sim_prefix_and_forced),
+            (unsigned long long)(c->sim_iii - census_before.sim_iii),
+            (unsigned long long)(c->sim_eval_skipped -
+                                 census_before.sim_eval_skipped),
+            (unsigned long long)(c->sim_eval_done - census_before.sim_eval_done),
+            (unsigned long long)(c->sim_struct_all_assigned -
+                                 census_before.sim_struct_all_assigned),
+            (unsigned long long)(c->sim_struct_none_assigned -
+                                 census_before.sim_struct_none_assigned),
+            s->variable_count, s->clauses_len,
+            (unsigned long long)s->stats.decisions,
+            (unsigned long long)s->stats.conflicts);
+  }
+  if (result >= 0 && s->sob_arm != 0) {
+    fprintf(stderr,
+            "SYNSAT_SOB arm=%d fallback_invocations=%llu fallback_forced=%llu "
+            "fallback_both_conflict=%llu stat_decisions=%llu "
+            "stat_conflicts=%llu\n",
+            s->sob_arm,
+            (unsigned long long)(s->sob.fallback_invocations -
+                                 sob_before.fallback_invocations),
+            (unsigned long long)(s->sob.fallback_forced - sob_before.fallback_forced),
+            (unsigned long long)(s->sob.fallback_both_conflict -
+                                 sob_before.fallback_both_conflict),
+            (unsigned long long)s->stats.decisions,
+            (unsigned long long)s->stats.conflicts);
+  }
   /* DRUP final lemma (synsat.cpp:3724-3751): on UNSAT the negated
    * assumptions (nonzero, in order) when the clause set itself is
    * consistent, else the empty clause; skipped when the last step
@@ -4516,6 +5133,64 @@ void cf_set_synthesis_branching(CfSolver* s, bool enabled) {
   if (s == NULL || s->synthesis_branching == enabled) return;
   s->synthesis_branching = enabled;
   cf_rebuild_heap(s);
+}
+
+/* synsat.cpp:1139-1145 set_decision_census. */
+void cf_set_decision_census(CfSolver* s, bool enabled, uint64_t eval_limit,
+                            uint64_t eval_stride) {
+  if (s == NULL) return;
+  s->census_enabled = enabled;
+  s->census_eval_limit = eval_limit;
+  s->census_eval_stride = eval_stride >= 1 ? eval_stride : 1;
+  if (enabled) s->stats.sd0_census_enabled = 1;
+}
+CfDecisionCensus cf_decision_census(const CfSolver* s) {
+  CfDecisionCensus empty;
+  memset(&empty, 0, sizeof(empty));
+  return s != NULL ? s->census : empty;
+}
+/* synsat.cpp:1159-1172 set_sob_arm / mark_sob_extra_structural. */
+CfStatus cf_set_sob_arm(CfSolver* s, int32_t arm) {
+  if (s == NULL || arm < 0 || arm > 3) return CF_INVALID;
+  s->sob_arm = arm;
+  s->sob_built = false;
+  return CF_OK;
+}
+int32_t cf_sob_arm(const CfSolver* s) { return s != NULL ? s->sob_arm : 0; }
+CfSobStats cf_sob_stats(const CfSolver* s) {
+  CfSobStats empty;
+  memset(&empty, 0, sizeof(empty));
+  return s != NULL ? s->sob : empty;
+}
+void cf_mark_sob_extra_structural(CfSolver* s, int32_t variable) {
+  size_t index;
+  if (s == NULL || variable <= 0) return;
+  index = (size_t)(variable - 1);
+  if (index >= s->sob_extra_flag.len) {
+    if (!cf_u8vec_resize(&s->sob_extra_flag, index + 1)) {
+      s->callback_oom = true;
+      s->terminal_error = true;
+      return;
+    }
+  }
+  s->sob_extra_flag.data[index] = 1;
+  s->sob_built = false;
+}
+/* synsat.cpp:4257-4272 Solver::stats (anomaly latches on the copy). */
+CfStats cf_stats_snapshot(const CfSolver* s) {
+  CfStats out;
+  memset(&out, 0, sizeof(out));
+  if (s == NULL) return out;
+  out = s->stats;
+  if (s->census_enabled) {
+    uint64_t role_sum = out.sd0_learned_n_struct + out.sd0_learned_n_sim +
+                        out.sd0_learned_n_other;
+    if (role_sum != out.learned) out.sd0_anomaly_learned_mismatch = 1;
+    if (s->census_eval_stride == 1 && s->census.sim_total > 0 &&
+        out.sd0_margin_n == 0)
+      out.sd0_anomaly_margin_zero = 1;
+  }
+  return out;
 }
 
 /* ---- proof recording public API (synsat.cpp:1525-1558,4434-4489) ---- */
@@ -5376,6 +6051,8 @@ CfSolver* cf_new(void) {
   s->vmtf_search = -1;
   s->vivify_ignore_ref = UINT32_MAX;
   s->inprocess_interval = 4000; /* synsat.hpp:1026 */
+  s->census_eval_limit = UINT64_MAX; /* synsat.hpp:783 (~0ULL) */
+  s->census_eval_stride = 1;        /* synsat.hpp:784 */
   s->literal_marks.len = 0;
   /* Phase 11: pre-initialize the process-lazy caches (QPF frequency,
    * dwarf env toggles) on the creating thread. Both inits are also
@@ -5499,6 +6176,17 @@ void cf_free(CfSolver* s) {
   CfU32Vec_free(&s->occ_counts);
   CfU32Vec_free(&s->occ_caps);
   CfIntVec_free(&s->occ_entries);
+  CfIntVec_free(&s->census_all_structural);
+  cfp_free(s->census_occ_offsets);
+  cfp_free(s->census_occ_entries);
+  CfI8Vec_free(&s->census_assign);
+  CfIntVec_free(&s->census_queue);
+  CfU8Vec_free(&s->sob_extra_flag);
+  CfIntVec_free(&s->sob_structural_all);
+  CfIntVec_free(&s->sob_sim_vars);
+  CfIntVec_free(&s->sob_other_vars);
+  CfIntVec_free(&s->sob_extra_list);
+  CfI8Vec_free(&s->sob_polarity_override);
   cfp_free(s);
 }
 

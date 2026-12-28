@@ -178,6 +178,36 @@ typedef struct {
 } CfProgressSnapshot;
 typedef void (*CfProgressObserver)(void* ctx, CfProgressSnapshot snapshot);
 
+/* Decision census snapshot (cdcl DecisionCensus, synsat.hpp:280-294):
+ * per-decision role counts plus the sim (TruthValue / GateArgument with
+ * row >= 0) refinement. by_role is indexed by CF_ROLE_*. Populated only
+ * while the census is enabled (cf_set_decision_census); the sd0_* Stats
+ * fields carry the margin histogram and Tier1/Tier2 counters (they are
+ * part of the frozen 119-field CfStats, exactly as upstream). */
+typedef struct {
+  uint64_t total;
+  uint64_t by_role[7];
+  uint64_t sim_total;
+  uint64_t sim_assigned_i;
+  uint64_t sim_ii_forced;
+  uint64_t sim_prefix_complete;
+  uint64_t sim_ancestor_complete;
+  uint64_t sim_prefix_and_forced;
+  uint64_t sim_iii;
+  uint64_t sim_eval_skipped;
+  uint64_t sim_eval_done;
+  uint64_t sim_struct_all_assigned;
+  uint64_t sim_struct_none_assigned;
+} CfDecisionCensus;
+
+/* SOB (structural-order branching) counters (cdcl SobStats,
+ * synsat.hpp:300-304): only the arm-2 probing fallback moves them. */
+typedef struct {
+  uint64_t fallback_invocations;
+  uint64_t fallback_forced;
+  uint64_t fallback_both_conflict;
+} CfSobStats;
+
 /* Clause-sharing export (Phase 11B; cdcl Solver::ExportedClause /
  * set_clause_export{,_window} / set_clause_exchange / take_exported_clauses,
  * synsat.hpp:567-583, synsat.cpp:1700-1732,3967-3980,4090-4107). Learned
@@ -570,6 +600,39 @@ typedef struct CfSolver {
   CfIntVec occ_entries;
   bool occ_cache_valid;
   uint64_t occ_appended_since_build;
+
+  /* Decision census + SOB scratch (synsat.hpp:781-813). All state is
+   * touched only when census_enabled / sob_arm != 0 respectively, so
+   * census-off runs are bit-identical (one predictable branch at each
+   * hook, no allocation, no clock read). census_eval_limit defaults to
+   * UINT64_MAX and census_eval_stride to 1 (set in cf_new). The census
+   * structural list is built once, lazily at the first sim decision,
+   * and never rebuilt (upstream census_build_structural is sticky);
+   * the occurrence CSR for the failed-literal evaluation is rebuilt
+   * when the clause count grows past census_occ_clauses + max(1024,
+   * census_occ_clauses/10), exactly like upstream. */
+  bool census_enabled;
+  uint64_t census_eval_limit;
+  uint64_t census_eval_stride;
+  uint64_t census_evals_done;
+  CfDecisionCensus census;
+  bool census_struct_built;
+  CfIntVec census_all_structural;
+  size_t* census_occ_offsets; /* CSR over literal index, slots+1 entries */
+  int32_t* census_occ_entries;
+  size_t census_occ_slots;
+  size_t census_occ_clauses;
+  CfI8Vec census_assign;
+  CfIntVec census_queue;
+  int32_t sob_arm;
+  CfSobStats sob;
+  bool sob_built;
+  CfU8Vec sob_extra_flag;
+  CfIntVec sob_structural_all;
+  CfIntVec sob_sim_vars;
+  CfIntVec sob_other_vars;
+  CfIntVec sob_extra_list;
+  CfI8Vec sob_polarity_override; /* arm-2 forced polarity per variable */
 } CfSolver;
 
 /* lifecycle */
@@ -682,6 +745,49 @@ CfStatus cf_set_variable_scope(CfSolver* s, int32_t variable, int32_t role,
  * enables per-role score multipliers in branching scores and rebuilds
  * the heap. Off (default) leaves plain-activity scores bit-identical. */
 void cf_set_synthesis_branching(CfSolver* s, bool enabled);
+
+/* Decision census (Solver::set_decision_census / decision_census,
+ * synsat.hpp:395-397, synsat.cpp:1139-1145): default off. eval_limit
+ * caps the hypothetical-completion (failed-literal) evaluations for
+ * sim decisions (UINT64_MAX evaluates all; skipped ones are counted);
+ * eval_stride samples every stride-th sim decision for the margin
+ * histogram and the forced/free evaluation (0 reads as 1). Enabling
+ * sets stats.sd0_census_enabled = 1 (the writer gate); disabling
+ * leaves it set, exactly like upstream. */
+void cf_set_decision_census(CfSolver* s, bool enabled, uint64_t eval_limit,
+                            uint64_t eval_stride);
+CfDecisionCensus cf_decision_census(const CfSolver* s);
+
+/* SOB scratch A/B (Solver::set_sob_arm / sob_arm / sob_stats /
+ * mark_sob_extra_structural, synsat.hpp:398-416): default arm 0 =
+ * control (legacy heap/VMTF pick, bit-identical). Arms 1-3 pick by
+ * argmax branching score (same VSIDS score + tie-break as the heap)
+ * within eligibility tiers built from variable scopes: structural =
+ * FaninSelector/GateOperation plus variables marked extra-structural,
+ * sim = TruthValue/GateArgument with row >= 0, other = everything
+ * else. Arm 1: structural, then other, then sim. Arm 2: structural,
+ * then sim only via the probing fallback (triggered the moment no
+ * structural variable is unassigned; the fallback probes both
+ * polarities of the best sim and records a forced polarity when
+ * exactly one conflicts), other only if no sim remains. Arm 3:
+ * structural of the earliest incomplete gate (marked extra-structural
+ * variables first, as one block) plus prefix-complete sims (gate <
+ * that gate), VSIDS argmax over the union; when no structural
+ * variable is unassigned, sim/other by score. cf_set_sob_arm returns
+ * CF_INVALID (no state change) outside [0,3], where cdcl throws
+ * std::invalid_argument. mark takes a 1-based variable id. */
+CfStatus cf_set_sob_arm(CfSolver* s, int32_t arm);
+int32_t cf_sob_arm(const CfSolver* s);
+CfSobStats cf_sob_stats(const CfSolver* s);
+void cf_mark_sob_extra_structural(CfSolver* s, int32_t variable);
+
+/* Stats snapshot (Solver::stats, synsat.cpp:4257-4272): by-value copy
+ * of the live counters with the SD0 anomaly latches applied on the
+ * copy only when the census is enabled (learned-role sum != learned,
+ * resp. stride-1 sim decisions with no margin sample). The pure
+ * sd0_* fields live in CfStats itself (frozen 119-field schema), so
+ * census-off snapshots are field-identical to the live counters. */
+CfStats cf_stats_snapshot(const CfSolver* s);
 
 /* Cube-search hooks (Phase 11b; cdcl Solver::backtrack_to_root /
  * select_split_variable, synsat.cpp:4170-4252). Added because the
