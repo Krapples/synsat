@@ -3700,7 +3700,7 @@ static bool cf_farkas_search(const CfCnfFormula* cnf, int32_t declared,
       ex->farkas_weighted_work = wdet.weighted_work;
       if (wdet.kind != CF_FARKAS_DETECT_REFUTED) {
         cf_farkas_staged_detection_free(&sdet);
-        snprintf(outcome_buf, sizeof(outcome_buf), "abstain_%s_staged_%s_weighted_%s",
+        snprintf(outcome_buf, sizeof(outcome_buf), "abstain_%.240s_staged_%.240s_weighted_%.240s",
                  det.reason, sdet.reason, wdet.reason);
         cf_farkas_detection_free(&wdet);
         CF_FARKAS_FINISH(outcome_buf);
@@ -4665,7 +4665,7 @@ static void cf_xor_specialist(CfRace* race, uint64_t det_api_deadline,
       }
       if (!built.proof_available || cf_atomic_flag_load(&race->stop)) {
         snprintf(out->ex.gf2_proof_failure, sizeof(out->ex.gf2_proof_failure),
-                 "%s",
+                 "%.255s",
                  built.failure[0] != '\0' ? built.failure
                                           : "prim_builder_unavailable");
         cf_xor_gauss_prim_proof_result_free(&built);
@@ -4700,7 +4700,7 @@ static void cf_xor_specialist(CfRace* race, uint64_t det_api_deadline,
       }
       if (!built.proof_available || cf_atomic_flag_load(&race->stop)) {
         snprintf(out->ex.gf2_proof_failure, sizeof(out->ex.gf2_proof_failure),
-                 "%s",
+                 "%.255s",
                  built.failure[0] != '\0' ? built.failure
                                           : "super_builder_unavailable");
         cf_xor_gauss_super_proof_result_free(&built);
@@ -4745,7 +4745,7 @@ static void cf_xor_specialist(CfRace* race, uint64_t det_api_deadline,
       out->ex.gf2_work = tierc.work;
     } else if (tierc.failure[0] != '\0') {
       snprintf(out->ex.gf2_abstain_reason, sizeof(out->ex.gf2_abstain_reason),
-               "%s", tierc.failure);
+               "%.255s", tierc.failure);
     } else {
       snprintf(out->ex.gf2_abstain_reason, sizeof(out->ex.gf2_abstain_reason),
                "tierc_unavailable");
