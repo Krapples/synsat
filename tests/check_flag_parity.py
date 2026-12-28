@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Flag parity guard: every flag in the single-source option registry
-(cdcl/synsat_options.hpp) must appear in all shell completions (bash,
-zsh, PowerShell) and the man page, and the completions must not list
+(cfull/cf_registry.h cf_registry_table) must appear in all shell
+completions (bash, zsh, PowerShell) and the man page, and the
+completions must not list
 stale flags.
 
 Usage: check_flag_parity.py <repo-root>
@@ -14,10 +15,21 @@ from pathlib import Path
 
 def parse_registry(path: Path):
     src = path.read_text()
+    # Scope to the cf_registry_table initializer only (the sections
+    # table and header comments carry other string literals). Entry
+    # shape: { "--name", CF_ARG_..., ... } -- the flag name is the
+    # first string literal per entry. The regex stops at the arg-kind
+    # comma on purpose: some entries (e.g. --strategy) split the
+    # following arg_display literal across concatenated strings, so
+    # requiring a single literal + comma after the kind would drop
+    # them.
+    start = src.find("cf_registry_table")
+    end = src.find("};", start) if start >= 0 else -1
+    seg = src[start:end] if start >= 0 and end > start else ""
     pat = re.compile(
-        r'\{\s*"(--[a-z0-9-]+)"\s*,\s*SynsatOptionArgKind::(\w+)\s*,\s*"([^"]*)"\s*,\s*')
+        r'\{\s*"(--[a-z0-9-]+)"\s*,\s*CF_ARG_\w+\s*,')
     names = []
-    for m in pat.finditer(src):
+    for m in pat.finditer(seg):
         if m.group(1) not in names:
             names.append(m.group(1))
     return names
@@ -28,7 +40,7 @@ def main() -> int:
         print("usage: check_flag_parity.py <repo-root>", file=sys.stderr)
         return 2
     root = Path(sys.argv[1])
-    flags = parse_registry(root / "cdcl" / "synsat_options.hpp")
+    flags = parse_registry(root / "cfull" / "cf_registry.h")
     if not flags:
         print("parity: no registry entries parsed", file=sys.stderr)
         return 1

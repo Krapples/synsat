@@ -489,6 +489,14 @@ if(BUILD_TESTING)
     INTERPROCEDURAL_OPTIMIZATION OFF
   )
   add_test(NAME test_cf_census COMMAND test_cf_census)
+  # Phase 13A1: distinct-value pin for cf_stats_add (live M2 pin for
+  # tools/check_stats_mirrors.py).
+  add_executable(test_cf_stats tests/test_cf_stats.c)
+  target_link_libraries(test_cf_stats PRIVATE cfull_lib)
+  set_target_properties(test_cf_stats PROPERTIES
+    INTERPROCEDURAL_OPTIMIZATION OFF
+  )
+  add_test(NAME test_cf_stats COMMAND test_cf_stats)
   add_executable(test_cf_oom tests/test_cf_oom.c)
   target_link_libraries(test_cf_oom PRIVATE cfull_lib)
   set_target_properties(test_cf_oom PROPERTIES
