@@ -367,6 +367,89 @@ static CfCnf build_repeated_cnf(size_t copies_a, size_t copies_b) {
   return cnf;
 }
 
+static CfCnf build_sparse_repeated_cnf(size_t copies_a, size_t copies_b) {
+  static const int32_t clause_a[] = {2000001, 2000002};
+  static const int32_t clause_b[] = {-2000001, 2000002};
+  size_t total = copies_a + copies_b;
+  const int32_t** ptrs = (const int32_t**)malloc(total * sizeof(int32_t*));
+  size_t* lens = (size_t*)malloc(total * sizeof(size_t));
+  CfCnf cnf;
+  cf_cnf_init(&cnf);
+  if (ptrs == NULL || lens == NULL) {
+    free(ptrs);
+    free(lens);
+    CHECK(false, "sparse repeated cnf arrays");
+    return cnf;
+  }
+  for (size_t i = 0; i < copies_a; i++) {
+    ptrs[i] = clause_a;
+    lens[i] = 2;
+  }
+  for (size_t i = 0; i < copies_b; i++) {
+    ptrs[copies_a + i] = clause_b;
+    lens[copies_a + i] = 2;
+  }
+  bool ok = cf_cnf_from_clauses(ptrs, lens, total, 2000002, &cnf);
+  free(ptrs);
+  free(lens);
+  CHECK(ok, "sparse repeated cnf build");
+  return cnf;
+}
+
+static void test_sparse_watch_reuse(void) {
+  /* Sparse-ID (>= dense limit) refutation in both engines: exercises the
+   * sparse watch tables and, backward, the sparse slot/epoch watches.
+   * Expectations cross-checked on the C++ drup_check oracle. */
+  bool loaded = false;
+  CfCnf cnf = load_cnf_from_string(
+      "p cnf 2000003 5\n2000001 2000002 0\n2000001 -2000002 0\n-2000001 "
+      "2000002 0\n-2000001 -2000002 0\n2000001 2000002 2000003 0\n",
+      &loaded);
+  CHECK(loaded, "sparse xor cnf load");
+  CfDrupResult r =
+      check_forward(&cnf, "2000001 0\n0\n", CF_NO_DEADLINE);
+  CHECK(refutes(&r) && r.lemmas == 2 && r.checked_lemmas == 2 &&
+            r.sum_work_total == 2,
+        "sparse xor forward lemmas=%zu work=%llu msg=%s", r.lemmas,
+        (unsigned long long)r.sum_work_total, r.message);
+  r = check_backward(&cnf, "2000001 0\n0\n");
+  CHECK(refutes(&r) && r.checked_lemmas == 1 && r.backward_check_work == 5,
+        "sparse xor backward checked=%zu work=%llu msg=%s", r.checked_lemmas,
+        (unsigned long long)r.backward_check_work, r.message);
+  cf_cnf_free(&cnf);
+
+  /* Watch move to a not-yet-watched sparse literal (creates a sparse
+   * watch entry while the falsified list is being compacted), followed
+   * by a kept entry that must still be assigned from the same list.
+   * Lemma {2000001,2000002} is RUP: its check moves the first clause's
+   * watch to 2000003, assigns 2000004 from the next entry, then
+   * conflicts on {-2000003,-2000004}. Cross-checked on the oracle. */
+  CfCnf move = load_cnf_from_string(
+      "p cnf 2000004 3\n2000001 2000002 2000003 0\n2000001 2000004 "
+      "0\n-2000003 -2000004 0\n",
+      &loaded);
+  CHECK(loaded, "sparse move cnf load");
+  static const int32_t move_lemma[] = {2000001, 2000002};
+  CfDrupStep move_step = {move_lemma, 2, false};
+  CfClauseRef move_req = {move_lemma, 2};
+  r = cf_check_drup_steps(&move, &move_step, 1, &move_req, 1);
+  CHECK(r.ok && !r.refuted && r.lemmas == 1 && r.lemmas_kept == 1 &&
+            r.sum_work_total == 4,
+        "sparse move steps ok=%d kept=%zu work=%llu msg=%s", r.ok, r.lemmas_kept,
+        (unsigned long long)r.sum_work_total, r.message);
+  cf_cnf_free(&move);
+
+  /* Sparse twin of test_rat_budget: the RAT resolvent checks run over
+   * long sparse watch lists whose conflict tails must survive intact
+   * for the next resolvent, until the 4096-check cap fails closed. */
+  CfCnf repeated = build_sparse_repeated_cnf(5000, 5000);
+  r = check_forward(&repeated, "2000001 0\n", CF_NO_DEADLINE);
+  CHECK(!r.ok && !r.refuted && r.failed_lemma == 1 && r.rat_steps == 0 &&
+            strcmp(r.message, "lemma is not RUP or RAT (RAT budget exceeded)") == 0,
+        "sparse rat budget msg=%s", r.message);
+  cf_cnf_free(&repeated);
+}
+
 static void test_rat_budget(void) {
   /* 5000 copies each of {1,2} and {-1,2}: lemma {1} needs 5000 resolvent
    * checks, exceeding the 4096 cap; fail closed with the budget message. */
@@ -584,6 +667,7 @@ int main(void) {
   test_backward_hand();
   test_rat();
   test_backward_rat_trace();
+  test_sparse_watch_reuse();
   test_rat_budget();
   test_deadline_cancel();
   test_steps();

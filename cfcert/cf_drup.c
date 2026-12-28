@@ -589,15 +589,21 @@ static bool cf_rup_rat_remove(CfRup* rup, const int32_t* sorted, size_t len) {
   return true;
 }
 
+/* Watch-pointer lifetime: `list` is reused across the non-growing
+ * compaction paths below (deleted/satisfied/kept entries, watch moves
+ * search, value reads). cf_rup_watch_push and cf_rup_assign may grow the
+ * dense or sparse watch tables (cf_rup_grow / sparse append in
+ * cf_rup_watch_ptr), so `list` is reacquired unconditionally after each
+ * of those calls and never used across them. The conflict tail is moved
+ * with one memmove instead of a fresh lookup per remaining entry. */
 static bool cf_rup_propagate(CfRup* rup) {
   while (rup->head < rup->trail.len) {
     int32_t falsified = -rup->trail.data[rup->head++];
+    CfIntVec* list = cf_rup_watch_ptr(rup, falsified);
+    if (list == NULL) return false;
     size_t keep = 0;
     size_t i = 0;
-    for (;;) {
-      CfIntVec* list = cf_rup_watch_ptr(rup, falsified);
-      if (list == NULL) return false;
-      if (i >= list->len) break;
+    while (i < list->len) {
       rup->visits++;
       int32_t id = list->data[i];
       if (rup->deleted[(size_t)id]) {
@@ -612,9 +618,7 @@ static bool cf_rup_propagate(CfRup* rup) {
         clause[1] = tmp;
       }
       if (cf_rup_value(rup, clause[0]) > 0) {
-        CfIntVec* again = cf_rup_watch_ptr(rup, falsified);
-        if (again == NULL) return false;
-        again->data[keep++] = id;
+        list->data[keep++] = id;
         i++;
         continue;
       }
@@ -632,34 +636,26 @@ static bool cf_rup_propagate(CfRup* rup) {
       }
       if (moved) {
         if (!cf_rup_watch_push(rup, moved_to, id)) return false;
+        list = cf_rup_watch_ptr(rup, falsified);
+        if (list == NULL) return false;
         i++;
         continue;
       }
-      {
-        CfIntVec* again = cf_rup_watch_ptr(rup, falsified);
-        if (again == NULL) return false;
-        again->data[keep++] = id;
-      }
+      list->data[keep++] = id;
       if (cf_rup_value(rup, clause[0]) < 0) {
-        for (size_t j = i + 1;; j++) {
-          CfIntVec* again = cf_rup_watch_ptr(rup, falsified);
-          if (again == NULL) return false;
-          if (j >= again->len) break;
-          again->data[keep++] = again->data[j];
+        size_t tail = list->len - (i + 1);
+        if (tail != 0) {
+          memmove(&list->data[keep], &list->data[i + 1], tail * sizeof(int32_t));
         }
-        CfIntVec* again = cf_rup_watch_ptr(rup, falsified);
-        if (again == NULL) return false;
-        again->len = keep;
+        list->len = keep + tail;
         return false;
       }
       if (!cf_rup_assign(rup, clause[0])) return false;
+      list = cf_rup_watch_ptr(rup, falsified);
+      if (list == NULL) return false;
       i++;
     }
-    {
-      CfIntVec* again = cf_rup_watch_ptr(rup, falsified);
-      if (again == NULL) return false;
-      again->len = keep;
-    }
+    list->len = keep;
   }
   return true;
 }
@@ -2078,15 +2074,21 @@ static bool cf_bwd_propagate_core_first(CfBwd* bwd, size_t* conflict_item_out) {
   }
 }
 
+/* Same watch-pointer lifetime rule as cf_rup_propagate: reuse `list`
+ * across non-growing compaction (inactive/epoch-stale drops, core-only
+ * keeps, satisfied keeps, value reads); reacquire unconditionally after
+ * cf_bwd_watch_push or cf_bwd_assign, which may grow the dense or sparse
+ * watch tables (cf_bwd_grow / sparse append in cf_bwd_watch_ptr). The
+ * conflict tail is moved with one memmove. Slot/epoch semantics and the
+ * core-first keep order are unchanged. */
 static bool cf_bwd_propagate_literal(CfBwd* bwd, int32_t assigned, bool core_only,
                                      size_t* conflict_item_out) {
   int32_t falsified = -assigned;
+  CfBWatchVec* list = cf_bwd_watch_ptr(bwd, falsified);
+  if (list == NULL) return false;
   size_t keep = 0;
   size_t i = 0;
-  for (;;) {
-    CfBWatchVec* list = cf_bwd_watch_ptr(bwd, falsified);
-    if (list == NULL) return false;
-    if (i >= list->len) break;
+  while (i < list->len) {
     bwd->visits++;
     CfBWatch watch = list->data[i];
     size_t slot = (size_t)watch.slot;
@@ -2095,9 +2097,7 @@ static bool cf_bwd_propagate_literal(CfBwd* bwd, int32_t assigned, bool core_onl
       continue;
     }
     if (core_only && !bwd->marked[bwd->slot_item[slot]]) {
-      CfBWatchVec* again = cf_bwd_watch_ptr(bwd, falsified);
-      if (again == NULL) return false;
-      again->data[keep++] = watch;
+      list->data[keep++] = watch;
       i++;
       continue;
     }
@@ -2109,9 +2109,7 @@ static bool cf_bwd_propagate_literal(CfBwd* bwd, int32_t assigned, bool core_onl
       clause[1] = tmp;
     }
     if (cf_bwd_value(bwd, clause[0]) > 0) {
-      CfBWatchVec* again = cf_bwd_watch_ptr(bwd, falsified);
-      if (again == NULL) return false;
-      again->data[keep++] = watch;
+      list->data[keep++] = watch;
       i++;
       continue;
     }
@@ -2129,33 +2127,27 @@ static bool cf_bwd_propagate_literal(CfBwd* bwd, int32_t assigned, bool core_onl
     }
     if (moved) {
       if (!cf_bwd_watch_push(bwd, moved_to, watch)) return false;
+      list = cf_bwd_watch_ptr(bwd, falsified);
+      if (list == NULL) return false;
       i++;
       continue;
     }
-    {
-      CfBWatchVec* again = cf_bwd_watch_ptr(bwd, falsified);
-      if (again == NULL) return false;
-      again->data[keep++] = watch;
-    }
+    list->data[keep++] = watch;
     if (cf_bwd_value(bwd, clause[0]) < 0) {
-      for (size_t j = i + 1;; j++) {
-        CfBWatchVec* again = cf_bwd_watch_ptr(bwd, falsified);
-        if (again == NULL) return false;
-        if (j >= again->len) break;
-        again->data[keep++] = again->data[j];
+      size_t tail = list->len - (i + 1);
+      if (tail != 0) {
+        memmove(&list->data[keep], &list->data[i + 1], tail * sizeof(CfBWatch));
       }
-      CfBWatchVec* again = cf_bwd_watch_ptr(bwd, falsified);
-      if (again == NULL) return false;
-      again->len = keep;
+      list->len = keep + tail;
       *conflict_item_out = bwd->slot_item[slot];
       return false;
     }
     if (!cf_bwd_assign(bwd, clause[0], (int64_t)bwd->slot_item[slot])) return false;
+    list = cf_bwd_watch_ptr(bwd, falsified);
+    if (list == NULL) return false;
     i++;
   }
-  CfBWatchVec* again = cf_bwd_watch_ptr(bwd, falsified);
-  if (again == NULL) return false;
-  again->len = keep;
+  list->len = keep;
   return true;
 }
 
