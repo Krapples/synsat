@@ -9,12 +9,14 @@
  * mechanically from the C++ registry; the hand-written parser
  * in cf_main.c remains authoritative for parsing, and the
  * extra c_status field records cf_main.c's current
- * accepted/deferred split (67 accepted incl. --strategy for
- * the values "cdcl"/"binary-factor"/"feature-transform"/"xor-gauss"
- * only, --proof/--lrup/--lrup-binary since Phase 5 and
+ * accepted/deferred split (73 accepted incl. --strategy for
+ * the values "cdcl"/"binary-factor"/"feature-transform"/"xor-gauss"/
+ * "symmetry" only, --proof/--lrup/--lrup-binary since Phase 5 and
  * --binary-factor flags, --feature-transform and --xor-gauss since
  * Phase 9, --diagnose since Phase 9, the ten --inprocess* lane
- * flags since Phase 9, 26 deferred exit-2).
+ * flags since Phase 9, --symmetry/--satsuma/--symmetry-limit/
+ * --dump-transformed-cnf/--kissat/--kissat-wrapper since Phase 10b,
+ * 20 deferred exit-2).
  * "--stats=json"
  * is an alias spelling of --stats-json, not a separate entry
  * (same convention as the C++ table).
@@ -403,7 +405,7 @@ static const CfOption cf_registry_table[CF_REGISTRY_COUNT] = {
         "quality-of-life",
         "--dump-transformed-cnf FILE (write the transformed CNF for --symmetry/--feat" 
         "ure-transform/--binary-factor)",
-        9, CF_OPT_DEFERRED},
+        9, CF_OPT_ACCEPTED},
     {
         "--competitive-threads", CF_ARG_UNSIGNED,
         "N",
@@ -593,7 +595,7 @@ static const CfOption cf_registry_table[CF_REGISTRY_COUNT] = {
         -1,
         "symmetry",
         "--symmetry",
-        0, CF_OPT_DEFERRED},
+        0, CF_OPT_ACCEPTED},
     {
         "--xor-gauss", CF_ARG_NONE,
         "",
@@ -667,7 +669,7 @@ static const CfOption cf_registry_table[CF_REGISTRY_COUNT] = {
         "symmetry",
         "[--satsuma PATH (default: satsuma next to this program, then $SYNSAT_SATSUMA" 
         ", then PATH)]",
-        1, CF_OPT_DEFERRED},
+        1, CF_OPT_ACCEPTED},
     {
         "--kissat", CF_ARG_FILE,
         "PATH",
@@ -678,7 +680,7 @@ static const CfOption cf_registry_table[CF_REGISTRY_COUNT] = {
         "kissat-lane",
         "--kissat PATH (default: kissat next to this program, then $SYNSAT_KISSAT, th" 
         "en PATH)",
-        0, CF_OPT_DEFERRED},
+        0, CF_OPT_ACCEPTED},
     {
         "--kissat-wrapper", CF_ARG_NONE,
         "",
@@ -706,7 +708,7 @@ static const CfOption cf_registry_table[CF_REGISTRY_COUNT] = {
         "nitial-phases are refused with it, as is --proof (DRUP; use --lrup/--lrup-bi" 
         "nary/--certified, under which unverified slice UNSAT verdicts are discarded " 
         "and re-solved with proof recording)",
-        0, CF_OPT_DEFERRED},
+        0, CF_OPT_ACCEPTED},
     {
         "--symmetry-limit", CF_ARG_POSITIVE_SECONDS,
         "S",
@@ -717,7 +719,7 @@ static const CfOption cf_registry_table[CF_REGISTRY_COUNT] = {
         "symmetry",
         "[--symmetry-limit S (default: a quarter of --time-limit, capped at 30s, else" 
         " none)]",
-        2, CF_OPT_DEFERRED},
+        2, CF_OPT_ACCEPTED},
     {
         "--specialists", CF_ARG_NONE,
         "",

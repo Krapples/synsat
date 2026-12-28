@@ -39,6 +39,9 @@
 #include "cf_lp_guide.h"
 #include "cf_xor_gauss.h"
 #include "cf_external.h"
+#include "cf_kissat_wrapper.h"
+#include "cf_symmetry.h"
+#include "cf_tempfile.h"
 
 /* Injected by CMake for --version (synsat_cfull target only, mirroring
  * cdcl/main.cpp); fallbacks keep cf_main.c buildable standalone. */
@@ -254,6 +257,67 @@ static void cf_bounded_timer_stop(CfBoundedTimer* t) {
 #endif
 }
 
+/* Tracked temp files for the external modes (sequential symmetry
+ * output, kissat-wrapper stdin temp CNF): removed at process exit
+ * through atexit, mirroring upstream's TemporaryFile destructors on
+ * every return path without threading cleanup through each exit. */
+static char g_cf_symmetry_temp_path[8192];
+static char g_cf_kwrap_temp_path[8192];
+static int g_cf_temp_cleanup_registered = 0;
+
+static void cf_remove_tracked_temps_at_exit(void) {
+  cf_remove_file_quietly(g_cf_symmetry_temp_path);
+  cf_remove_file_quietly(g_cf_kwrap_temp_path);
+}
+
+static void cf_register_temp_cleanup(void) {
+  if (!g_cf_temp_cleanup_registered) {
+    atexit(cf_remove_tracked_temps_at_exit);
+    g_cf_temp_cleanup_registered = 1;
+  }
+}
+
+/* Saturating seconds -> ns conversion for slice deadlines
+ * (main.cpp kwrap_deadline_for / symmetry repair bounds): <= 0 or
+ * NaN reads 0 (already expired); huge budgets saturate at UINT64_MAX
+ * (the cf_now_ns() "no deadline" sentinel used by the detectors). */
+static uint64_t cf_seconds_to_ns_saturating(double seconds) {
+  double ns = seconds * 1000000000.0;
+  if (!(ns > 0.0)) return 0;
+  if (ns >= 9.0e18) return UINT64_MAX;
+  return (uint64_t)ns;
+}
+
+static uint64_t cf_deadline_after_ns(uint64_t start_ns, double budget_seconds) {
+  uint64_t budget_ns = cf_seconds_to_ns_saturating(budget_seconds);
+  if (budget_ns == UINT64_MAX || budget_ns > UINT64_MAX - start_ns) return UINT64_MAX;
+  return start_ns + budget_ns;
+}
+
+/* Bounded solve before a deadline (main.cpp solve_bounded_before,
+ * used by kissat-wrapper slice C): an already-expired deadline
+ * reads UNKNOWN without solving; otherwise a CfBoundedTimer thread
+ * interrupts the throwaway solver at the deadline, exactly like the
+ * repair-solve timers above. Returns the cf_solve result. */
+static int cf_solve_bounded_before(CfSolver* solver, uint64_t deadline_ns) {
+  uint64_t now_ns = cf_now_ns();
+  CfBoundedTimer timer;
+  unsigned long long sleep_ms;
+  int result;
+  if (now_ns >= deadline_ns) return CF_RESULT_UNKNOWN;
+  sleep_ms = (unsigned long long)((deadline_ns - now_ns + 999999ULL) / 1000000ULL);
+  if (sleep_ms == 0) sleep_ms = 1;
+  if (!cf_bounded_timer_arm(&timer, solver, sleep_ms)) {
+    /* Timer thread unavailable: interrupt now rather than run
+     * unbounded past the slice deadline. */
+    cf_solver_interrupt(solver);
+    return cf_solve(solver);
+  }
+  result = cf_solve(solver);
+  cf_bounded_timer_stop(&timer);
+  return result;
+}
+
 /* ---- environment / helper-path helpers (print-config parity) ---- */
 static char* cf_env_dup(const char* name) {
 #if defined(_WIN32)
@@ -434,6 +498,7 @@ static void cf_transform_state_free(CfCnfFormula* original,
  * Returns 0 ok, 1 allocation failure, 2 timer-start failure. */
 static int cf_transform_repair_solve(const char* repair_label,
                                      const CfCnfFormula* original,
+                                     const CfCnfFormula* present_formula,
                                   int32_t declared, int32_t orig_limit,
                                   const CfIntVec* assignment,
                                   CfProgress* progress, double time_limit,
@@ -456,12 +521,20 @@ static int cf_transform_repair_solve(const char* repair_label,
   if (orig_limit < 0) orig_limit = 0;
   present = (unsigned char*)calloc((size_t)orig_limit + 1, sizeof(unsigned char));
   if (present == NULL) return 1;
-  for (i = 0; i < original->len; i++) {
-    size_t j;
-    for (j = 0; j < original->clauses[i].len; j++) {
-      int32_t lit = original->clauses[i].data[j];
-      int32_t v = lit == INT32_MIN ? INT32_MAX : (lit < 0 ? -lit : lit);
-      if (v >= 1 && v <= orig_limit) present[v] = 1;
+  /* present_formula (symmetry only): the variables still present in
+   * the satsuma-rewritten formula gate which projected literals
+   * become repair units (main.cpp:4567-4585); NULL keeps the
+   * binary/feature rule (variables present in the original). */
+  {
+    const CfCnfFormula* present_src =
+        present_formula != NULL ? present_formula : original;
+    for (i = 0; i < present_src->len; i++) {
+      size_t j;
+      for (j = 0; j < present_src->clauses[i].len; j++) {
+        int32_t lit = present_src->clauses[i].data[j];
+        int32_t v = lit == INT32_MIN ? INT32_MAX : (lit < 0 ? -lit : lit);
+        if (v >= 1 && v <= orig_limit) present[v] = 1;
+      }
     }
   }
   repair = cf_new();
@@ -773,7 +846,13 @@ static void cf_print_config(const char* input_path, const CfOptions* opt,
                             bool lrup_binary, bool feature_transform_preview,
                             bool binary_factor_preview, bool xor_gauss,
                             long long binary_factor_bound,
-                            double binary_factor_gate, bool diagnose_mode) {
+                            double binary_factor_gate, bool diagnose_mode,
+                            bool symmetry_preview, const char* satsuma_explicit,
+                            const char* kissat_explicit, double symmetry_limit,
+                            bool kissat_wrapper, double kwrap_gf2_slice,
+                            bool kwrap_gf2_proof, double kwrap_satsuma_slice,
+                            double kwrap_feature_slice,
+                            const char* dump_transformed_cnf_path) {
   const char* reduce_name =
       opt->reduce_policy == CF_RED_LBD          ? "lbd"
       : opt->reduce_policy == CF_RED_SIZE       ? "size"
@@ -794,14 +873,16 @@ static void cf_print_config(const char* input_path, const CfOptions* opt,
   char* seed_raw;
   bool progress_enabled;
   const char* progress_source;
-  cf_resolve_helper_path("", "SYNSAT_SATSUMA",
+  cf_resolve_helper_path(satsuma_explicit != NULL ? satsuma_explicit : "",
+                         "SYNSAT_SATSUMA",
 #if defined(_WIN32)
                          "satsuma.exe",
 #else
                          "satsuma",
 #endif
                          argv0, satsuma_path, sizeof(satsuma_path));
-  cf_resolve_helper_path("", "SYNSAT_KISSAT",
+  cf_resolve_helper_path(kissat_explicit != NULL ? kissat_explicit : "",
+                         "SYNSAT_KISSAT",
 #if defined(_WIN32)
                          "kissat.exe",
 #else
@@ -863,9 +944,10 @@ static void cf_print_config(const char* input_path, const CfOptions* opt,
   printf("stall_inprocess=%s\n", cf_bool_str(opt->stall_inprocess != 0));
   snprintf(double_buf, sizeof(double_buf), "%.15g", time_limit);
   printf("time_limit=%s\n", double_buf);
-  printf("symmetry=false\n");
+  printf("symmetry=%s\n", cf_bool_str(symmetry_preview));
   printf("satsuma=%s\n", satsuma_path);
-  printf("symmetry_limit=0\n");
+  snprintf(double_buf, sizeof(double_buf), "%.15g", symmetry_limit);
+  printf("symmetry_limit=%s\n", double_buf);
   printf("xor_gauss=%s\n", cf_bool_str(xor_gauss));
   printf("feature_transform=%s\n", cf_bool_str(feature_transform_preview));
   printf("binary_factor=%s\n", cf_bool_str(binary_factor_preview));
@@ -899,12 +981,15 @@ static void cf_print_config(const char* input_path, const CfOptions* opt,
   printf("competitive_kissat_seed=%s\n",
          (seed_raw != NULL && seed_raw[0] != '\0') ? seed_raw : "1");
   printf("competitive_kissat_proof_preference=false\n");
-  printf("kissat_wrapper=false\n");
+  printf("kissat_wrapper=%s\n", cf_bool_str(kissat_wrapper));
   printf("kissat_wrapper_path=%s\n", kissat_path);
-  printf("kwrap_gf2_slice_seconds=1\n");
-  printf("kwrap_gf2_proof=true\n");
-  printf("kwrap_satsuma_slice_seconds=0.5\n");
-  printf("kwrap_feature_slice_seconds=2\n");
+  snprintf(double_buf, sizeof(double_buf), "%.15g", kwrap_gf2_slice);
+  printf("kwrap_gf2_slice_seconds=%s\n", double_buf);
+  printf("kwrap_gf2_proof=%s\n", cf_bool_str(kwrap_gf2_proof));
+  snprintf(double_buf, sizeof(double_buf), "%.15g", kwrap_satsuma_slice);
+  printf("kwrap_satsuma_slice_seconds=%s\n", double_buf);
+  snprintf(double_buf, sizeof(double_buf), "%.15g", kwrap_feature_slice);
+  printf("kwrap_feature_slice_seconds=%s\n", double_buf);
   printf("competitive_threads=0\n");
   printf("competitive_combo_lane=%s\n",
          cf_bool_str(cf_env_equals("SYNSAT_EXPERIMENT_COMBO_LANE", "1")));
@@ -916,10 +1001,10 @@ static void cf_print_config(const char* input_path, const CfOptions* opt,
   printf("router=off\n");
   printf("strategy_requested=%s\n",
          (strategy_arg != NULL && strategy_arg[0] != '\0') ? strategy_arg : "none");
-  /* Strategy preview chain (main.cpp:2351-2358): symmetry/cubes/
-   * competitive stay deferred here, so feature-transform precedes
-   * binary-factor exactly as upstream. */
-  printf("strategy=%s\n", feature_transform_preview ? "feature-transform"
+  /* Strategy preview chain (main.cpp:2351-2358). */
+  printf("strategy=%s\n", kissat_wrapper          ? "kissat-wrapper"
+                              : symmetry_preview   ? "symmetry"
+                              : feature_transform_preview ? "feature-transform"
                               : binary_factor_preview ? "binary-factor"
                               : xor_gauss                ? "xor-gauss"
                                                          : "cdcl");
@@ -937,7 +1022,8 @@ static void cf_print_config(const char* input_path, const CfOptions* opt,
   printf("no_model=%s\n", cf_bool_str(no_model));
   printf("progress=%s\n", cf_onoff_str(progress_enabled));
   printf("progress_source=%s\n", progress_source);
-  printf("dump_transformed_cnf=\n");
+  printf("dump_transformed_cnf=%s\n",
+         dump_transformed_cnf_path != NULL ? dump_transformed_cnf_path : "");
   printf("check_proof=false\n");
   printf("diagnose=%s\n", cf_bool_str(diagnose_mode));
   free(seed_raw);
@@ -1234,6 +1320,20 @@ int main(int argc, char** argv) {
                                     default 5; competitive lanes only in
                                     cdcl - the sequential branch ignores
                                     it, mirrored here) */
+  bool symmetry = false; /* raw pre-fence --symmetry (or --strategy
+                            symmetry); fenced off below when a proof
+                            file is requested (sequential shape) */
+  const char* satsuma_path = NULL;   /* --satsuma PATH */
+  const char* kissat_path = NULL;    /* --kissat PATH */
+  bool kissat_wrapper = false;       /* --kissat-wrapper (main.cpp:1740) */
+  double symmetry_limit = 0;         /* --symmetry-limit S (0: default) */
+  const char* dump_transformed_cnf_path = NULL; /* --dump-transformed-cnf FILE */
+  /* --kissat-wrapper slice budgets (main.cpp:2092-2101 defaults; env
+   * parsed after --diagnose dispatch, only when the wrapper is on). */
+  double kwrap_gf2_slice = 1.0;
+  double kwrap_satsuma_slice = 0.5;
+  double kwrap_feature_slice = 2.0;
+  bool kwrap_gf2_proof = true;
 
   for (int i = 1; i < argc; i++) {
     const char* arg = argv[i];
@@ -1485,6 +1585,9 @@ int main(int argc, char** argv) {
       } else if (strcmp(v, "xor-gauss") == 0) {
         /* main.cpp:1942: the sequential xor-gauss specialist */
         xor_gauss = true;
+      } else if (strcmp(v, "symmetry") == 0) {
+        /* main.cpp:1936-1937: the sequential symmetry specialist */
+        symmetry = true;
       } else {
         fprintf(stderr, "unsupported in cfull prototype: --strategy %s\n", v);
         return 2;
@@ -1531,6 +1634,55 @@ int main(int argc, char** argv) {
       opt.inprocess.eliminate = 0;
     } else if (strcmp(arg, "--no-substitute") == 0) {
       opt.inprocess.substitute = 0;
+    } else if (strcmp(arg, "--symmetry") == 0) {
+      /* main.cpp:1724 */
+      symmetry = true;
+    } else if (strcmp(arg, "--satsuma") == 0) {
+      /* main.cpp:1734-1736 */
+      const char* v;
+      if (i + 1 >= argc) { fprintf(stderr, "unknown option: %s\n", arg); return 2; }
+      v = argv[++i];
+      if (v[0] == '\0') {
+        fprintf(stderr, "synsat: --satsuma needs a path\n");
+        return 2;
+      }
+      satsuma_path = v;
+    } else if (strcmp(arg, "--kissat") == 0) {
+      /* main.cpp:1737-1739 */
+      const char* v;
+      if (i + 1 >= argc) { fprintf(stderr, "unknown option: %s\n", arg); return 2; }
+      v = argv[++i];
+      if (v[0] == '\0') {
+        fprintf(stderr, "synsat: --kissat needs a path\n");
+        return 2;
+      }
+      kissat_path = v;
+    } else if (strcmp(arg, "--kissat-wrapper") == 0) {
+      /* main.cpp:1740-1741 */
+      kissat_wrapper = true;
+    } else if (strcmp(arg, "--symmetry-limit") == 0) {
+      /* main.cpp:1742-1749 */
+      const char* v;
+      char* end = NULL;
+      double seconds;
+      if (i + 1 >= argc) { fprintf(stderr, "unknown option: %s\n", arg); return 2; }
+      v = argv[++i];
+      seconds = strtod(v, &end);
+      if (end == v || *end != '\0' || !isfinite(seconds) || seconds <= 0) {
+        fprintf(stderr, "synsat: --symmetry-limit needs a positive number of seconds\n");
+        return 2;
+      }
+      symmetry_limit = seconds;
+    } else if (strcmp(arg, "--dump-transformed-cnf") == 0) {
+      /* main.cpp:1656-1659 */
+      const char* v;
+      if (i + 1 >= argc) { fprintf(stderr, "unknown option: %s\n", arg); return 2; }
+      v = argv[++i];
+      if (v[0] == '\0') {
+        fprintf(stderr, "synsat: %s needs an output path\n", arg);
+        return 2;
+      }
+      dump_transformed_cnf_path = v;
     } else if (cf_is_deferred_flag(arg)) {
       fprintf(stderr, "unsupported in cfull prototype: %s\n", arg);
       return 2;
@@ -1576,6 +1728,29 @@ int main(int argc, char** argv) {
     return 2;
   }
 
+  /* --kissat-wrapper slice budgets (main.cpp:2088-2101): env read
+   * once, only when the wrapper is selected (after --diagnose, so a
+   * diagnose run never consults these names, exactly as upstream);
+   * a malformed value with the wrapper on is a usage error. */
+  if (kissat_wrapper) {
+    if (!cf_kwrap_parse_slice_env("SYNSAT_KWRAP_GF2_S", 1.0, &kwrap_gf2_slice)) {
+      fprintf(stderr, "synsat: SYNSAT_KWRAP_GF2_S requires a nonnegative number of seconds\n");
+      return 2;
+    }
+    if (!cf_kwrap_parse_slice_env("SYNSAT_KWRAP_SATSUMA_S", 0.5, &kwrap_satsuma_slice)) {
+      fprintf(stderr, "synsat: SYNSAT_KWRAP_SATSUMA_S requires a nonnegative number of seconds\n");
+      return 2;
+    }
+    if (!cf_kwrap_parse_slice_env("SYNSAT_KWRAP_FEATURE_S", 2.0, &kwrap_feature_slice)) {
+      fprintf(stderr, "synsat: SYNSAT_KWRAP_FEATURE_S requires a nonnegative number of seconds\n");
+      return 2;
+    }
+    if (!cf_kwrap_parse_gf2_proof_env(&kwrap_gf2_proof)) {
+      fprintf(stderr, "synsat: SYNSAT_KWRAP_GF2_PROOF requires 0 or 1\n");
+      return 2;
+    }
+  }
+
   /* Plain-CDCL requirements (main.cpp:2103-2113), checked on the raw
    * pre-fence binary_factor/feature_transform flags before the phases
    * file is read or --print-config runs: --conflicts and
@@ -1583,12 +1758,12 @@ int main(int argc, char** argv) {
    * later proof fence does not rescue the combination in cdcl
    * either). */
   if (opt.conflict_limit != 0 &&
-      (binary_factor || feature_transform || xor_gauss)) {
+      (kissat_wrapper || symmetry || binary_factor || feature_transform || xor_gauss)) {
     fprintf(stderr, "synsat: --conflicts requires plain CDCL search\n");
     return 2;
   }
   if (initial_phases_path != NULL &&
-      (binary_factor || feature_transform || xor_gauss)) {
+      (kissat_wrapper || symmetry || binary_factor || feature_transform || xor_gauss)) {
     fprintf(stderr, "synsat: --initial-phases requires plain CDCL search\n");
     return 2;
   }
@@ -1615,6 +1790,7 @@ int main(int argc, char** argv) {
      * request fences the sequential transform off (--certified and
      * --cube-lrup are deferred exit-2 in cfull, so they cannot
      * contribute here). */
+    bool symmetry_preview = symmetry && proof_path == NULL && lrup_path == NULL;
     bool feature_transform_preview =
         feature_transform && proof_path == NULL && lrup_path == NULL;
     bool binary_factor_preview =
@@ -1623,7 +1799,10 @@ int main(int argc, char** argv) {
                     print_stats_json, no_model, progress_override, strategy_arg, argv[0],
                     proof_path, lrup_path, lrup_binary, feature_transform_preview,
                     binary_factor_preview, xor_gauss, binary_factor_bound,
-                    binary_factor_gate, diagnose);
+                    binary_factor_gate, diagnose, symmetry_preview, satsuma_path,
+                    kissat_path, symmetry_limit, kissat_wrapper, kwrap_gf2_slice,
+                    kwrap_gf2_proof, kwrap_satsuma_slice, kwrap_feature_slice,
+                    dump_transformed_cnf_path);
     free(initial_phases);
     return 0;
   }
@@ -1638,6 +1817,35 @@ int main(int argc, char** argv) {
    * kinds, mirroring cdcl. */
   if (proof_path != NULL && lrup_path != NULL) {
     fprintf(stderr, "choose either --proof or --lrup/--lrup-binary\n");
+    free(initial_phases);
+    return 2;
+  }
+
+  /* --kissat-wrapper fencing (main.cpp:2551-2585): sequential
+   * one-core mode; competing selectors refused up front. The
+   * competitive/cubes disjuncts stay deferred exit-2 at parse time
+   * in cfull; strategy_arg covers the accepted strategy values
+   * (upstream refuses any non-empty --strategy with the wrapper). */
+  if (kissat_wrapper && strategy_arg != NULL) {
+    fprintf(stderr,
+            "--kissat-wrapper is a sequential one-core mode; drop "
+            "--competitive/--specialists/--preprocess-race/"
+            "--sharing-portfolio/--iterative-symmetry/--strategy\n");
+    free(initial_phases);
+    return 2;
+  }
+  if (kissat_wrapper && (symmetry || xor_gauss || feature_transform || binary_factor)) {
+    fprintf(stderr,
+            "--kissat-wrapper runs its slices internally; drop the explicit "
+            "--symmetry/--xor-gauss/--feature-transform/--binary-factor flag(s)\n");
+    free(initial_phases);
+    return 2;
+  }
+  if (kissat_wrapper && proof_path != NULL) {
+    fprintf(stderr,
+            "--kissat-wrapper supports only LRUP proofs (slice-A prim/super "
+            "builders, as for --xor-gauss); drop --proof (use --lrup/"
+            "--lrup-binary/--certified)\n");
     free(initial_phases);
     return 2;
   }
@@ -1666,6 +1874,20 @@ int main(int argc, char** argv) {
    * xor runs first, feature second if consistent, main.cpp:3857ff.)
    * The --cube-lrup/--cubes/--symmetry conflicts cdcl checks
    * around them stay deferred exit-2 at parse time in cfull. */
+  if (feature_transform && symmetry) {
+    fprintf(stderr,
+            "--feature-transform and --symmetry both rewrite the "
+            "formula; choose one\n");
+    free(initial_phases);
+    return 2;
+  }
+  if (binary_factor && symmetry) {
+    fprintf(stderr,
+            "--binary-factor and --symmetry both rewrite the "
+            "formula; choose one\n");
+    free(initial_phases);
+    return 2;
+  }
   if (binary_factor && xor_gauss) {
     fprintf(stderr,
             "--binary-factor and --xor-gauss both rewrite the "
@@ -1703,6 +1925,94 @@ int main(int argc, char** argv) {
     fprintf(stderr,
             "c proof-backed: --binary-factor fenced off (no proof "
             "against the original clauses); solving with proof-recording CDCL\n");
+  }
+  /* Sequential --symmetry fence (main.cpp:2689-2693): the satsuma
+   * rewrite adds clauses with no proof against the original, so a
+   * proof request fences the sequential shape off (the competitive
+   * satsuma-lane shape is Phase 11; --competitive stays deferred). */
+  if (symmetry && (proof_path != NULL || lrup_path != NULL)) {
+    symmetry = false;
+    fprintf(stderr,
+            "c proof-backed: --symmetry (sequential) fenced off (no proof "
+            "against the original clauses); solving with proof-recording CDCL\n");
+  }
+
+  /* Sequential --symmetry (main.cpp:2743-2859): run satsuma fix on
+   * the input file and solve its output instead. A proof request
+   * already fenced the sequential shape off above; --cube-lrup
+   * (deferred exit-2 at parse) is the only remaining upstream
+   * refusal here and is unreachable in cfull. The competitive
+   * satsuma-lane shape is Phase 11. Time accounted exactly as
+   * upstream: the limit is reduced by the helper's wall seconds and
+   * `started` (below) begins after the helper returns. */
+  bool symmetry_applied = false;
+  bool symmetry_refuted = false;
+  bool dump_transformed_written = false;
+  CfSatsumaFixResult symmetry_run;
+  char satsuma_resolved_path_buf[1024] = "";
+  cf_satsuma_fix_result_init(&symmetry_run);
+  if (symmetry) {
+    if (input_path == NULL) {
+      fprintf(stderr, "--symmetry needs an input file\n");
+      free(initial_phases);
+      return 2;
+    }
+    {
+      bool satsuma_resolved = cf_resolve_satsuma(
+          satsuma_path, argv[0], satsuma_resolved_path_buf,
+          sizeof(satsuma_resolved_path_buf));
+      double symmetry_run_limit =
+          symmetry_limit > 0
+              ? symmetry_limit
+              : time_limit > 0 ? (time_limit / 4 < 30.0 ? time_limit / 4 : 30.0) : 0;
+      const char* why;
+      cf_run_satsuma_fix(satsuma_resolved_path_buf, satsuma_resolved, input_path,
+                         symmetry_run_limit, "synsat-symmetry-", &symmetry_run);
+      symmetry_applied = cf_satsuma_fix_applied(&symmetry_run);
+      symmetry_refuted = symmetry_applied && symmetry_run.refuted;
+      why = cf_satsuma_fix_why(&symmetry_run);
+      if (symmetry_applied) {
+        snprintf(g_cf_symmetry_temp_path, sizeof(g_cf_symmetry_temp_path), "%s",
+                 symmetry_run.output_path);
+        cf_register_temp_cleanup();
+        if (dump_transformed_cnf_path != NULL) {
+          char dump_err[9000];
+          int dump_rc = cf_dump_transformed_file(
+              dump_transformed_cnf_path, input_path, symmetry_run.output_path,
+              dump_err, sizeof(dump_err));
+          if (dump_rc != CF_DUMP_OK) {
+            fprintf(stderr, "synsat: %s\n", dump_err);
+            free(initial_phases);
+            return 2;
+          }
+          dump_transformed_written = true;
+        }
+      }
+      fprintf(stderr, "c symmetry satsuma %s seconds %g%s%s%s\n",
+              satsuma_resolved_path_buf, symmetry_run.seconds,
+              symmetry_applied ? " applied" : " not applied: ",
+              symmetry_applied ? "" : why, symmetry_refuted ? " refuted" : "");
+      if (time_limit > 0) {
+        double remaining_s = time_limit - symmetry_run.seconds;
+        time_limit = remaining_s < 0.001 ? 0.001 : remaining_s;
+      }
+    }
+  }
+
+  /* Step-1 retain banners (main.cpp:2905-2911): printed on every
+   * text-proof run (the competitive retain wiring they announce is
+   * Phase 11; the banner lines themselves are unconditional there).
+   * --cube-lrup participation stays deferred exit-2 in cfull. */
+  if (!lrup_binary && (proof_path != NULL || lrup_path != NULL) &&
+      !cf_env_equals("SYNSAT_NO_FARKAS_CERT_RETAIN", "1")) {
+    fprintf(stderr,
+            "c farkas-cert retain enabled (text proof file requested; "
+            "SYNSAT_NO_FARKAS_CERT_RETAIN=1 kills)\n");
+  }
+  if (lrup_path != NULL && !cf_env_equals("SYNSAT_NO_GF2_PROOF_RETAIN", "1")) {
+    fprintf(stderr,
+            "c gf2-proof retain enabled (--lrup requested; "
+            "SYNSAT_NO_GF2_PROOF_RETAIN=1 kills)\n");
   }
 
   uint64_t started_ns = cf_now_ns();
@@ -1779,8 +2089,26 @@ int main(int argc, char** argv) {
    * one-line diagnostics, printed verbatim, exit 2. */
   FILE* input = stdin;
   CfCnfInput cnf_input;
+  FILE* symmetry_solved_file = NULL;
   memset(&cnf_input, 0, sizeof(cnf_input));
-  if (input_path == NULL) {
+  if (symmetry_applied) {
+    /* solve_path is the satsuma temp output (main.cpp:3061 opens
+     * solve_path, not input_path); the original is re-read on demand
+     * for ids / model projection / telemetry. */
+#if defined(_WIN32)
+    if (fopen_s(&symmetry_solved_file, symmetry_run.output_path, "rb") != 0)
+      symmetry_solved_file = NULL;
+#else
+    symmetry_solved_file = fopen(symmetry_run.output_path, "rb");
+#endif
+    if (symmetry_solved_file == NULL) {
+      fprintf(stderr, "invalid or incomplete DIMACS CNF input\n");
+      cf_free(solver);
+      free(initial_phases);
+      return 2;
+    }
+    input = symmetry_solved_file;
+  } else if (input_path == NULL) {
     setvbuf(stdin, NULL, _IOFBF, 256 * 1024);
   } else {
     char input_error[4096];
@@ -1884,6 +2212,28 @@ int main(int argc, char** argv) {
   char transform_id_original[65] = "";
   char transform_id_solved[65] = "";
   int32_t transform_original_maxvar = 0;
+  /* Phase 10b symmetry / dump / kissat-wrapper state (main.cpp
+   * locals at :3233-3248 + the dump helpers at :2702-2741).
+   * symmetry_original_declared feeds model emission/truncation on
+   * the symmetry path (main.cpp symmetry_original_variables);
+   * kwrap model lives in transform_assignment (indexed), like the
+   * binary/feature projected assignments. */
+  int32_t symmetry_original_declared = 0;
+  bool symmetry_model_applied = false;
+  char transform_error[9000] = "";
+  bool transform_error_set = false;
+  bool kwrap_satsuma_refuted = false;
+  bool kwrap_kissat_refuted = false;
+  bool kwrap_have_model = false;
+  char kwrap_winning_slice[32] = "none";
+  char kwrap_gf2_outcome[48] = "not-run";
+  char kwrap_satsuma_outcome[48] = "not-run";
+  char kwrap_feature_outcome[48] = "not-run";
+  char kwrap_kissat_outcome[48] = "not-run";
+  char kwrap_plain_outcome[48] = "not-run";
+  double kwrap_gf2_budget = 0, kwrap_satsuma_budget = 0, kwrap_feature_budget = 0;
+  double kwrap_gf2_seconds = 0, kwrap_satsuma_seconds = 0, kwrap_feature_seconds = 0;
+  double kwrap_kissat_seconds = 0, kwrap_plain_seconds = 0;
   cf_cnf_formula_init(&transform_original);
   cf_binary_factor_result_init(&binary_result);
   cf_feature_transform_result_init(&feature_result);
@@ -1896,10 +2246,10 @@ int main(int argc, char** argv) {
   /* LP guidance (main.cpp:3254,4439-4503): env-gated exactly as
    * upstream (SYNSAT_LP_GUIDE == "1", no CLI flag), plain
    * sequential branch only -- the transform/cube/competitive
-   * branches never collect clauses for it or report it. The
-   * symmetry_applied collection skip is vacuous here:
-   * --symmetry is deferred exit-2 in cfull, so symmetry never
-   * applies on this path. Scalars mirror main.cpp's lp_guide_*
+   * branches never collect clauses for it or report it. With
+   * --symmetry applied on the plain path, collection is skipped
+   * and the guide abstains (reason symmetry_applied,
+   * main.cpp:4479-4481). Scalars mirror main.cpp's lp_guide_*
    * locals for the stderr line and the --stats lp_guide_stats
    * line. */
   const bool lp_guide_enabled = cf_env_equals("SYNSAT_LP_GUIDE", "1");
@@ -1924,7 +2274,742 @@ int main(int argc, char** argv) {
   callbacks.on_clause = cf_on_clause;
   int32_t declared_variables = 0;
   bool parsed;
-  if (xor_gauss) {
+  if (symmetry_refuted) {
+    /* Satsuma refuted the formula itself (main.cpp:3279-3281): the
+     * verdict is preset UNSAT and no dispatch branch parses the
+     * stream. Both formula ids + enc_* bind from re-reads of the
+     * original and the satsuma output (main.cpp:4891-4910). */
+    parsed = true;
+    transform_preset = true;
+    preset_result = CF_RESULT_UNSAT;
+    {
+      CfCnfFormula sym_orig;
+      CfCnfInput sym_in;
+      char sym_err[256];
+      int32_t sym_decl = 0;
+      int sym_rc;
+      cf_cnf_formula_init(&sym_orig);
+      memset(&sym_in, 0, sizeof(sym_in));
+      sym_err[0] = '\0';
+      if (input_path != NULL &&
+          cf_open_cnf_input(input_path, &sym_in, sym_err, sizeof(sym_err))) {
+        sym_rc = cf_cnf_load_dimacs(sym_in.file, &sym_orig, &sym_decl);
+        cf_close_cnf_input(&sym_in);
+        if (sym_rc == CF_CNF_LOAD_OK) {
+          size_t ci;
+          cf_cnf_formula_id_hex(&sym_orig, sym_decl, transform_id_original);
+          symmetry_original_declared = sym_decl;
+          declared_variables = sym_decl;
+          transform_ids = true;
+          for (ci = 0; ci < sym_orig.len; ci++) {
+            size_t n = sym_orig.clauses[ci].len;
+            parse_ctx.enc_clauses++;
+            parse_ctx.enc_lits += n;
+            if (n == 1) parse_ctx.enc_len1++;
+            else if (n == 2) parse_ctx.enc_len2++;
+            else if (n == 3) parse_ctx.enc_len3++;
+            else if (n >= 4 && n <= 7) parse_ctx.enc_len4_7++;
+            else if (n >= 8) parse_ctx.enc_len8plus++;
+            if (n > parse_ctx.enc_maxlen) parse_ctx.enc_maxlen = n;
+          }
+        } else if (sym_rc == CF_CNF_LOAD_OOM) {
+          transform_oom = true;
+        }
+      }
+      cf_cnf_formula_free(&sym_orig);
+    }
+    {
+      int32_t solved_decl = 0;
+      char solved_hex[65] = "";
+      if (cf_cnf_formula_id_from_file(symmetry_run.output_path, &solved_decl,
+                                      solved_hex)) {
+        memcpy(transform_id_solved, solved_hex, sizeof(transform_id_solved));
+        transform_ids = true;
+      }
+    }
+    if (transform_id_original[0] == '\0')
+      memcpy(transform_id_original, transform_id_solved,
+             sizeof(transform_id_original));
+    if (transform_id_solved[0] == '\0')
+      memcpy(transform_id_solved, transform_id_original,
+             sizeof(transform_id_solved));
+  } else if (kissat_wrapper) {
+    /* Sequential one-core wrapper (main.cpp:3282-3844): slice A
+     * xor-gauss GF(2), slice B satsuma refutation-only, slice C
+     * pair-feature, main stock kissat on the original CNF, then the
+     * plain sequential fallback on the same core. Every slice is
+     * capped by its env budget AND the remaining --time-limit
+     * (accounted from started_ns); a slice with no accepted verdict
+     * falls through. Proof-backed acceptance/discards mirror
+     * upstream exactly (see the slice comments below). */
+    int load_rc = cf_cnf_load_dimacs(input, &transform_original, &declared_variables);
+    parsed = load_rc == CF_CNF_LOAD_OK;
+    transform_load_oom = load_rc == CF_CNF_LOAD_OOM;
+    if (parsed) {
+      int kwrap_result = CF_RESULT_UNKNOWN;
+      bool kwrap_done = false;
+      const bool proof_backed_required = proof_path != NULL || lrup_path != NULL;
+      CfProgress kwrap_progress;
+      bool kwrap_progress_enabled = false;
+      const char* kwrap_progress_source = NULL;
+      char kwrap_original_path_buf[8192] = "";
+      const char* kwrap_original_path = NULL;
+      size_t ci;
+      if (declared_variables > CF_KMAX_DENSE_VAR) {
+        fprintf(stderr,
+                "c dense-cap: declared variables %" PRId32
+                " exceeds the dense-variable cap %d (1<<24); dense storage/model "
+                "emission capped at %d, verdict/exit semantics unchanged\n",
+                declared_variables, CF_KMAX_DENSE_VAR, CF_KMAX_DENSE_VAR);
+      }
+      for (ci = 0; ci < transform_original.len; ci++) {
+        size_t n = transform_original.clauses[ci].len;
+        parse_ctx.enc_clauses++;
+        parse_ctx.enc_lits += n;
+        if (n == 1) parse_ctx.enc_len1++;
+        else if (n == 2) parse_ctx.enc_len2++;
+        else if (n == 3) parse_ctx.enc_len3++;
+        else if (n >= 4 && n <= 7) parse_ctx.enc_len4_7++;
+        else if (n >= 8) parse_ctx.enc_len8plus++;
+        if (n > parse_ctx.enc_maxlen) parse_ctx.enc_maxlen = n;
+      }
+      transform_original_maxvar = cf_cnf_max_variable(&transform_original);
+      cf_cnf_formula_id_hex(&transform_original, declared_variables,
+                            transform_id_original);
+      memcpy(transform_id_solved, transform_id_original, sizeof(transform_id_solved));
+      transform_ids = true;
+      cf_progress_state(progress_override, &kwrap_progress_enabled,
+                        &kwrap_progress_source);
+      (void)kwrap_progress_source;
+      memset(&kwrap_progress, 0, sizeof(kwrap_progress));
+      kwrap_progress.started_ns = cf_now_ns();
+      kwrap_progress.last_publish_ns = kwrap_progress.started_ns;
+      kwrap_progress.time_limit = time_limit;
+      {
+        char* no_color = cf_env_dup("NO_COLOR");
+        kwrap_progress.no_color = no_color != NULL;
+        free(no_color);
+      }
+      /* Original CNF path for the external slices (no rewrite): the
+       * decompressed temp file for gzip input, the named input file
+       * otherwise; stdin writes the parsed clauses to an exclusive
+       * temp file once (main.cpp:3333-3362). */
+      if (input_path != NULL && cnf_input.is_temporary) {
+        snprintf(kwrap_original_path_buf, sizeof(kwrap_original_path_buf), "%s",
+                 cnf_input.temp_path);
+        kwrap_original_path = kwrap_original_path_buf;
+      } else if (input_path != NULL) {
+        kwrap_original_path = input_path;
+      } else {
+        FILE* kwrap_raw_input = NULL;
+        cf_register_temp_cleanup();
+        if (!cf_create_exclusive_temp_file("synsat-kwrap-input-", ".cnf",
+                                           g_cf_kwrap_temp_path,
+                                           sizeof(g_cf_kwrap_temp_path),
+                                           &kwrap_raw_input)) {
+          snprintf(transform_error, sizeof(transform_error),
+                   "cannot write wrapper temp CNF in %s", g_cf_kwrap_temp_path);
+          transform_error_set = true;
+          transform_oom = true;
+        } else {
+          bool kwrap_wrote =
+              cf_write_dimacs_formula(kwrap_raw_input, declared_variables,
+                                      &transform_original);
+          int kwrap_close_rc = fclose(kwrap_raw_input);
+          if (!kwrap_wrote) {
+            snprintf(transform_error, sizeof(transform_error),
+                     "cannot write wrapper temp CNF in %s", g_cf_kwrap_temp_path);
+            transform_error_set = true;
+            transform_oom = true;
+          } else if (kwrap_close_rc != 0) {
+            snprintf(transform_error, sizeof(transform_error),
+                     "cannot finish wrapper temp CNF in %s", g_cf_kwrap_temp_path);
+            transform_error_set = true;
+            transform_oom = true;
+          } else {
+            snprintf(kwrap_original_path_buf, sizeof(kwrap_original_path_buf), "%s",
+                     g_cf_kwrap_temp_path);
+            kwrap_original_path = kwrap_original_path_buf;
+          }
+        }
+      }
+      /* Slice A: xor-gauss GF(2) attempt (main.cpp:3379-3495). The
+       * builders share the slice deadline when no proof is
+       * requested; under a proof request they run unbounded exactly
+       * as the sequential --xor-gauss path. Only a builder that
+       * could not be ATTEMPTED at all (SYNSAT_KWRAP_GF2_PROOF=0, or
+       * analysis consumed the slice) takes the unverified accept;
+       * an attempted-but-failed/timed-out builder discards. */
+      {
+        double remaining_now =
+            time_limit <= 0
+                ? INFINITY
+                : time_limit - (double)(cf_now_ns() - started_ns) / 1000000000.0;
+        kwrap_gf2_budget =
+            remaining_now <= 0 ? 0 : (kwrap_gf2_slice < remaining_now ? kwrap_gf2_slice
+                                                                      : remaining_now);
+        if (kwrap_gf2_budget <= 0) {
+          snprintf(kwrap_gf2_outcome, sizeof(kwrap_gf2_outcome), "skipped-budget");
+        } else if (!transform_error_set) {
+          uint64_t slice_started_ns = cf_now_ns();
+          uint64_t slice_deadline_ns =
+              cf_deadline_after_ns(slice_started_ns, kwrap_gf2_budget);
+          bool analyzed = cf_analyze_xor_gauss(&transform_original, 0, 6, 200000,
+                                               slice_deadline_ns, NULL, &xor_result);
+          kwrap_gf2_seconds =
+              (double)(cf_now_ns() - slice_started_ns) / 1000000000.0;
+          if (!analyzed) {
+            transform_oom = true;
+            kwrap_done = true; /* abort remaining slices (OOM divergence) */
+          } else {
+            solver->stats.ge_rows_touched += xor_result.ge_rows_touched;
+            solver->stats.ge_row_entries_scanned +=
+                xor_result.ge_row_entries_scanned;
+            solver->stats.ge_wordops += xor_result.ge_wordops;
+            solver->stats.ge_det_visits_prim += xor_result.ge_det_visits_prim;
+            solver->stats.ge_det_visits_win += xor_result.ge_det_visits_win;
+            solver->stats.ge_abstain_cap_visits_prim +=
+                xor_result.ge_abstain_cap_visits_prim;
+            solver->stats.ge_abstain_cap_visits_win +=
+                xor_result.ge_abstain_cap_visits_win;
+            solver->stats.ge_abstain_matrix_cap += xor_result.ge_abstain_matrix_cap;
+            if (xor_result.inconsistent) {
+              bool proved = false;
+              bool builder_attempted = false;
+              bool builder_timed_out = false;
+              bool builder_unavailable = false;
+              char builder_failure[512] = "";
+              const bool try_builder = proof_backed_required || kwrap_gf2_proof;
+              CfXorGaussProofOptions proof_options =
+                  cf_xor_gauss_proof_options_default();
+              if (try_builder && !proof_backed_required) {
+                if (cf_now_ns() >= slice_deadline_ns) {
+                  builder_unavailable = true;
+                } else {
+                  proof_options.deadline_ns = slice_deadline_ns;
+                }
+              }
+              if (try_builder && !builder_unavailable && xor_result.prim_inconsistent) {
+                uint64_t proof_started_ns = cf_now_ns();
+                bool built_ok = cf_build_xor_gauss_prim_proof(
+                    &transform_original, &proof_options, &xor_prim_result);
+                double proof_seconds =
+                    (double)(cf_now_ns() - proof_started_ns) / 1000000000.0;
+                kwrap_gf2_seconds += proof_seconds;
+                fprintf(stderr, "c kissat-wrapper gf2 prim proof available=%d seconds=%g\n",
+                        built_ok && xor_prim_result.proof_available ? 1 : 0,
+                        proof_seconds);
+                if (built_ok && xor_prim_result.proof_available) {
+                  xor_prim_proved = true;
+                  proved = true;
+                } else {
+                  builder_attempted = true;
+                  builder_timed_out = built_ok && xor_prim_result.deadline_exceeded;
+                  snprintf(builder_failure, sizeof(builder_failure), "%s",
+                           xor_prim_result.failure);
+                }
+              } else if (try_builder && !builder_unavailable &&
+                         !xor_result.prim_inconsistent && !lrup_binary) {
+                uint64_t proof_started_ns = cf_now_ns();
+                bool built_ok = cf_build_xor_gauss_super_proof(
+                    &transform_original, &proof_options, declared_variables,
+                    &xor_super_result);
+                double proof_seconds =
+                    (double)(cf_now_ns() - proof_started_ns) / 1000000000.0;
+                kwrap_gf2_seconds += proof_seconds;
+                fprintf(stderr,
+                        "c kissat-wrapper gf2 super proof available=%d seconds=%g\n",
+                        built_ok && xor_super_result.proof_available ? 1 : 0,
+                        proof_seconds);
+                if (built_ok && xor_super_result.proof_available) {
+                  xor_super_proved = true;
+                  proved = true;
+                } else {
+                  builder_attempted = true;
+                  builder_timed_out = built_ok && xor_super_result.deadline_exceeded;
+                  snprintf(builder_failure, sizeof(builder_failure), "%s",
+                           xor_super_result.failure);
+                }
+              } else if (try_builder && !proof_backed_required &&
+                         !xor_result.prim_inconsistent && lrup_binary) {
+                builder_unavailable = true;
+              }
+              if (proved) {
+                kwrap_result = CF_RESULT_UNSAT;
+                snprintf(kwrap_gf2_outcome, sizeof(kwrap_gf2_outcome), "%s",
+                         xor_result.prim_inconsistent ? "proved-prim" : "proved-super");
+                snprintf(kwrap_winning_slice, sizeof(kwrap_winning_slice), "gf2");
+                kwrap_done = true;
+              } else if (proof_backed_required) {
+                snprintf(kwrap_gf2_outcome, sizeof(kwrap_gf2_outcome),
+                         "refuted-unproved-discarded");
+                fprintf(stderr,
+                        "c kissat-wrapper gf2 refutation discarded (proof "
+                        "required, no verified proof built)\n");
+              } else if (!builder_attempted) {
+                xor_refuted = true;
+                kwrap_result = CF_RESULT_UNSAT;
+                snprintf(kwrap_gf2_outcome, sizeof(kwrap_gf2_outcome), "refuted");
+                snprintf(kwrap_winning_slice, sizeof(kwrap_winning_slice), "gf2");
+                kwrap_done = true;
+              } else {
+                snprintf(kwrap_gf2_outcome, sizeof(kwrap_gf2_outcome), "%s",
+                         builder_timed_out ? "refuted-proof-timeout-discarded"
+                                           : "refuted-proof-discarded");
+                fprintf(stderr,
+                        "c kissat-wrapper gf2 refutation discarded "
+                        "(proof-by-default builder %s",
+                        builder_timed_out ? "timed out in slice budget" : "failed");
+                if (builder_failure[0] != '\0')
+                  fprintf(stderr, ": %s", builder_failure);
+                fprintf(stderr, ")\n");
+              }
+            } else {
+              snprintf(kwrap_gf2_outcome, sizeof(kwrap_gf2_outcome), "no-refutation");
+            }
+          }
+        }
+        fprintf(stderr, "c kissat-wrapper slice=gf2 outcome=%s seconds=%g budget=%g\n",
+                kwrap_gf2_outcome, kwrap_gf2_seconds, kwrap_gf2_budget);
+      }
+      /* Slice B: satsuma fix, refutation-only (main.cpp:3502-3561).
+       * Success iff satsuma started cleanly, exited 0, and its
+       * output contains an empty clause; unverified tier, discarded
+       * under a proof requirement. */
+      if (!kwrap_done && !transform_oom && !transform_error_set) {
+        double remaining_now =
+            time_limit <= 0
+                ? INFINITY
+                : time_limit - (double)(cf_now_ns() - started_ns) / 1000000000.0;
+        kwrap_satsuma_budget =
+            remaining_now <= 0
+                ? 0
+                : (kwrap_satsuma_slice < remaining_now ? kwrap_satsuma_slice
+                                                       : remaining_now);
+        if (kwrap_satsuma_budget <= 0) {
+          snprintf(kwrap_satsuma_outcome, sizeof(kwrap_satsuma_outcome), "skipped-budget");
+        } else {
+          char satsuma_buf[1024] = "";
+          bool satsuma_resolved = cf_resolve_satsuma(satsuma_path, argv[0], satsuma_buf,
+                                                     sizeof(satsuma_buf));
+          if (!satsuma_resolved) {
+            snprintf(kwrap_satsuma_outcome, sizeof(kwrap_satsuma_outcome), "unavailable");
+          } else {
+            CfSatsumaFixResult fix_result;
+            bool refuted = false;
+            cf_run_satsuma_fix(satsuma_buf, true, kwrap_original_path,
+                               kwrap_satsuma_budget, "synsat-kwrap-satsuma-",
+                               &fix_result);
+            kwrap_satsuma_seconds = fix_result.seconds;
+            if (!fix_result.started) {
+              snprintf(kwrap_satsuma_outcome, sizeof(kwrap_satsuma_outcome),
+                       "could-not-start");
+            } else if (fix_result.timed_out) {
+              snprintf(kwrap_satsuma_outcome, sizeof(kwrap_satsuma_outcome), "timeout");
+            } else if (fix_result.exit_code != 0) {
+              snprintf(kwrap_satsuma_outcome, sizeof(kwrap_satsuma_outcome), "failed");
+            } else if (fix_result.refuted) {
+              refuted = true;
+              snprintf(kwrap_satsuma_outcome, sizeof(kwrap_satsuma_outcome), "refuted");
+            } else {
+              snprintf(kwrap_satsuma_outcome, sizeof(kwrap_satsuma_outcome),
+                       "no-refutation");
+            }
+            if (refuted && !proof_backed_required) {
+              char solved_hex[65] = "";
+              int32_t solved_decl = 0;
+              kwrap_satsuma_refuted = true;
+              kwrap_result = CF_RESULT_UNSAT;
+              snprintf(kwrap_winning_slice, sizeof(kwrap_winning_slice), "satsuma");
+              kwrap_done = true;
+              if (cf_cnf_formula_id_from_file(fix_result.output_path, &solved_decl,
+                                              solved_hex) &&
+                  solved_hex[0] != '\0') {
+                memcpy(transform_id_solved, solved_hex, sizeof(transform_id_solved));
+              }
+            } else if (refuted) {
+              snprintf(kwrap_satsuma_outcome, sizeof(kwrap_satsuma_outcome),
+                       "refuted-discarded-proof");
+              fprintf(stderr,
+                      "c kissat-wrapper satsuma refutation discarded (proof "
+                      "required)\n");
+            }
+            cf_remove_file_quietly(fix_result.output_path);
+          }
+        }
+        fprintf(stderr,
+                "c kissat-wrapper slice=satsuma outcome=%s seconds=%g budget=%g\n",
+                kwrap_satsuma_outcome, kwrap_satsuma_seconds, kwrap_satsuma_budget);
+      }
+      /* Slice C: pair-feature attempt (main.cpp:3571-3732). The
+       * transformed solve (and any repair solve) runs on throwaway
+       * solvers interrupted at the slice deadline; a transformed
+       * SAT is accepted only with a model verified against the
+       * original clauses; a transformed UNSAT is unverified and
+       * discarded under a proof requirement. */
+      if (!kwrap_done && !transform_oom && !transform_error_set) {
+        double remaining_now =
+            time_limit <= 0
+                ? INFINITY
+                : time_limit - (double)(cf_now_ns() - started_ns) / 1000000000.0;
+        kwrap_feature_budget =
+            remaining_now <= 0
+                ? 0
+                : (kwrap_feature_slice < remaining_now ? kwrap_feature_slice
+                                                       : remaining_now);
+        if (kwrap_feature_budget <= 0) {
+          snprintf(kwrap_feature_outcome, sizeof(kwrap_feature_outcome), "skipped-budget");
+        } else {
+          uint64_t slice_started_ns = cf_now_ns();
+          uint64_t slice_deadline_ns =
+              cf_deadline_after_ns(slice_started_ns, kwrap_feature_budget);
+          bool analyzed = cf_analyze_feature_transform(
+              &transform_original, declared_variables, slice_deadline_ns, NULL,
+              &feature_result);
+          kwrap_feature_seconds =
+              (double)(cf_now_ns() - slice_started_ns) / 1000000000.0;
+          snprintf(kwrap_feature_outcome, sizeof(kwrap_feature_outcome), "no-transform");
+          if (!analyzed) {
+            transform_oom = true;
+            kwrap_done = true; /* abort remaining slices (OOM divergence) */
+          } else if (feature_result.has_transform) {
+            if (dump_transformed_cnf_path != NULL && !transform_error_set) {
+              int dump_rc = cf_dump_transformed_clauses(
+                  dump_transformed_cnf_path, input_path, &feature_result.transformed,
+                  feature_result.transformed_vars, transform_error,
+                  sizeof(transform_error));
+              if (dump_rc != CF_DUMP_OK) {
+                transform_error_set = true;
+                transform_oom = true;
+                kwrap_done = true;
+              } else {
+                dump_transformed_written = true;
+              }
+            }
+            if (!transform_error_set) {
+              CfSolver* feat_solver = cf_new();
+              if (feat_solver == NULL) {
+                transform_oom = true;
+                kwrap_done = true;
+              } else {
+                int feat_result = CF_RESULT_UNKNOWN;
+                bool feat_oom = false;
+                if (cf_configure(feat_solver, &opt) != CF_OK ||
+                    feat_solver->terminal_error) {
+                  feat_oom = true;
+                }
+                if (!feat_oom && kwrap_progress_enabled)
+                  cf_set_progress_observer(feat_solver, cf_progress_observer,
+                                           &kwrap_progress);
+                if (!feat_oom && feature_result.transformed_vars > 0) {
+                  int32_t reserve_vars = feature_result.transformed_vars <
+                                                 CF_KHEADER_RESERVE_CAP
+                                             ? feature_result.transformed_vars
+                                             : CF_KHEADER_RESERVE_CAP;
+                  if (cf_ensure_variable(feat_solver, reserve_vars, true) != CF_OK)
+                    feat_oom = true;
+                }
+                if (!feat_oom &&
+                    !cf_feed_cnf_formula(feat_solver, &feature_result.transformed, 0))
+                  feat_oom = true;
+                if (!feat_oom) {
+                  feat_result =
+                      cf_solve_bounded_before(feat_solver, slice_deadline_ns);
+                  if (feat_result == CF_PROP_OOM || feat_solver->terminal_error)
+                    feat_oom = true;
+                }
+                if (feat_oom) {
+                  transform_oom = true;
+                  kwrap_done = true;
+                } else if (feat_result == CF_RESULT_UNSAT) {
+                  if (!proof_backed_required) {
+                    feature_transformed_refuted = true;
+                    kwrap_result = CF_RESULT_UNSAT;
+                    snprintf(kwrap_feature_outcome, sizeof(kwrap_feature_outcome),
+                             "refuted");
+                    snprintf(kwrap_winning_slice, sizeof(kwrap_winning_slice),
+                             "feature");
+                    kwrap_done = true;
+                    cf_cnf_formula_id_hex(&feature_result.transformed,
+                                          feature_result.transformed_vars,
+                                          transform_id_solved);
+                  } else {
+                    snprintf(kwrap_feature_outcome, sizeof(kwrap_feature_outcome),
+                             "refuted-discarded-proof");
+                  }
+                } else if (feat_result == CF_RESULT_SAT) {
+                  int32_t orig_maxvar_c = transform_original_maxvar;
+                  CfIntVec slice_assign;
+                  unsigned char* present = NULL;
+                  int projected;
+                  bool satisfied = false;
+                  memset(&slice_assign, 0, sizeof(slice_assign));
+                  projected = cf_cnf_project_model(
+                      &transform_original, feat_solver->model.data,
+                      feat_solver->model.len, orig_maxvar_c, &slice_assign);
+                  if (projected < 0) {
+                    transform_oom = true;
+                    kwrap_done = true;
+                  } else {
+                    satisfied = projected == 1;
+                  }
+                  if (!satisfied && !transform_oom &&
+                      cf_now_ns() < slice_deadline_ns) {
+                    present = (unsigned char*)calloc((size_t)orig_maxvar_c + 1,
+                                                     sizeof(unsigned char));
+                    if (present == NULL) {
+                      transform_oom = true;
+                      kwrap_done = true;
+                    } else {
+                      CfSolver* repair = NULL;
+                      size_t pi;
+                      for (pi = 0; pi < transform_original.len; pi++) {
+                        size_t pj;
+                        for (pj = 0; pj < transform_original.clauses[pi].len; pj++) {
+                          int32_t lit = transform_original.clauses[pi].data[pj];
+                          int32_t v = lit == INT32_MIN
+                                          ? INT32_MAX
+                                          : (lit < 0 ? -lit : lit);
+                          if (v >= 1 && v <= orig_maxvar_c) present[v] = 1;
+                        }
+                      }
+                      repair = cf_new();
+                      if (repair == NULL ||
+                          cf_configure(repair, &opt) != CF_OK ||
+                          repair->terminal_error) {
+                        transform_oom = true;
+                        kwrap_done = true;
+                      } else {
+                        int32_t var;
+                        bool repair_oom = false;
+                        if (kwrap_progress_enabled)
+                          cf_set_progress_observer(repair, cf_progress_observer,
+                                                   &kwrap_progress);
+                        if (declared_variables > 0) {
+                          int32_t reserve_vars =
+                              declared_variables < CF_KHEADER_RESERVE_CAP
+                                  ? declared_variables
+                                  : CF_KHEADER_RESERVE_CAP;
+                          if (cf_ensure_variable(repair, reserve_vars, true) != CF_OK)
+                            repair_oom = true;
+                        }
+                        if (!repair_oom &&
+                            !cf_feed_cnf_formula(repair, &transform_original, 0))
+                          repair_oom = true;
+                        for (var = 1; var <= orig_maxvar_c && !repair_oom; var++) {
+                          int32_t lit =
+                              (size_t)(var - 1) < slice_assign.len
+                                  ? slice_assign.data[(size_t)(var - 1)]
+                                  : 0;
+                          if (lit != 0 && present[(size_t)var]) {
+                            int r = cf_add_clause(repair, &lit, 1);
+                            if (r == -1 || r == -2 || repair->terminal_error)
+                              repair_oom = true;
+                          }
+                        }
+                        if (repair_oom) {
+                          transform_oom = true;
+                          kwrap_done = true;
+                        } else if (cf_solve_bounded_before(repair, slice_deadline_ns) ==
+                                   CF_RESULT_SAT) {
+                          CfIntVec repaired_assign;
+                          int reproj;
+                          memset(&repaired_assign, 0, sizeof(repaired_assign));
+                          reproj = cf_cnf_project_model(
+                              &transform_original, repair->model.data,
+                              repair->model.len, orig_maxvar_c, &repaired_assign);
+                          if (reproj < 0) {
+                            CfIntVec_free(&repaired_assign);
+                            transform_oom = true;
+                            kwrap_done = true;
+                          } else {
+                            CfIntVec_free(&slice_assign);
+                            slice_assign = repaired_assign;
+                            satisfied = reproj == 1;
+                          }
+                        }
+                        if (kwrap_progress_enabled)
+                          cf_set_progress_observer(repair, NULL, NULL);
+                      }
+                      cf_free(repair);
+                      free(present);
+                      present = NULL;
+                    }
+                  }
+                  if (!transform_oom && satisfied) {
+                    CfIntVec_free(&transform_assignment);
+                    transform_assignment = slice_assign;
+                    memset(&slice_assign, 0, sizeof(slice_assign));
+                    kwrap_have_model = true;
+                    kwrap_result = CF_RESULT_SAT;
+                    snprintf(kwrap_feature_outcome, sizeof(kwrap_feature_outcome),
+                             "sat-verified");
+                    snprintf(kwrap_winning_slice, sizeof(kwrap_winning_slice),
+                             "feature");
+                    kwrap_done = true;
+                    cf_cnf_formula_id_hex(&feature_result.transformed,
+                                          feature_result.transformed_vars,
+                                          transform_id_solved);
+                  } else if (!transform_oom) {
+                    snprintf(kwrap_feature_outcome, sizeof(kwrap_feature_outcome),
+                             "sat-unverified-discarded");
+                  }
+                  CfIntVec_free(&slice_assign);
+                  free(present);
+                } else {
+                  snprintf(kwrap_feature_outcome, sizeof(kwrap_feature_outcome),
+                           "timeout");
+                }
+                if (kwrap_progress_enabled)
+                  cf_set_progress_observer(feat_solver, NULL, NULL);
+                cf_free(feat_solver);
+              }
+              kwrap_feature_seconds =
+                  (double)(cf_now_ns() - slice_started_ns) / 1000000000.0;
+            }
+          }
+        }
+        fprintf(stderr,
+                "c kissat-wrapper slice=feature outcome=%s seconds=%g budget=%g\n",
+                kwrap_feature_outcome, kwrap_feature_seconds, kwrap_feature_budget);
+      }
+      /* Main slice: stock kissat on the original CNF path
+       * (main.cpp:3742-3810). Every failure mode falls through to
+       * the plain sequential fallback. */
+      if (!kwrap_done && !transform_oom && !transform_error_set) {
+        char kissat_buf[1024] = "";
+        bool kissat_resolved =
+            cf_resolve_kissat(kissat_path, argv[0], kissat_buf, sizeof(kissat_buf));
+        double remaining_now =
+            time_limit <= 0
+                ? INFINITY
+                : time_limit - (double)(cf_now_ns() - started_ns) / 1000000000.0;
+        if (!kissat_resolved) {
+          snprintf(kwrap_kissat_outcome, sizeof(kwrap_kissat_outcome), "unavailable");
+          fprintf(stderr,
+                  "c kissat-wrapper kissat unavailable (not found "
+                  "(searched beside exe, $SYNSAT_KISSAT, PATH)); falling "
+                  "through to plain sequential CDCL\n");
+        } else if (remaining_now <= 0) {
+          snprintf(kwrap_kissat_outcome, sizeof(kwrap_kissat_outcome), "skipped-budget");
+        } else {
+          size_t capture_cap = cf_kwrap_kissat_capture_cap(declared_variables);
+          double timeout_seconds = isfinite(remaining_now) ? remaining_now : 0;
+          const char* kissat_argv[] = {kissat_buf, "-q", kwrap_original_path, NULL};
+          CfExternalRun run = cf_external_run_capture(
+              kissat_argv, timeout_seconds, capture_cap, NULL);
+          kwrap_kissat_seconds = run.seconds;
+          if (!run.started) {
+            snprintf(kwrap_kissat_outcome, sizeof(kwrap_kissat_outcome),
+                     "could-not-start");
+          } else if (run.timed_out) {
+            snprintf(kwrap_kissat_outcome, sizeof(kwrap_kissat_outcome), "timeout");
+          } else if (run.stdout_truncated) {
+            snprintf(kwrap_kissat_outcome, sizeof(kwrap_kissat_outcome),
+                     "output-truncated");
+          } else {
+            CfIntVec kissat_model;
+            int status = CF_RESULT_UNKNOWN;
+            bool parsed_ok;
+            memset(&kissat_model, 0, sizeof(kissat_model));
+            parsed_ok = cf_parse_kissat_wrapper_output(
+                run.stdout_text != NULL ? run.stdout_text : "", run.stdout_len,
+                declared_variables, &status, &kissat_model);
+            if (!parsed_ok) {
+              snprintf(kwrap_kissat_outcome, sizeof(kwrap_kissat_outcome),
+                       "parse-failed");
+            } else if (run.exit_code != status) {
+              /* status is CF_RESULT_* == the kissat exit convention
+               * (SAT 10 / UNSAT 20 / UNKNOWN 0), as upstream maps. */
+              snprintf(kwrap_kissat_outcome, sizeof(kwrap_kissat_outcome),
+                       "exit-mismatch");
+            } else if (status == CF_RESULT_UNKNOWN) {
+              snprintf(kwrap_kissat_outcome, sizeof(kwrap_kissat_outcome), "unknown");
+            } else if (status == CF_RESULT_SAT) {
+              if (cf_kwrap_model_satisfies(&transform_original, kissat_model.data,
+                                           kissat_model.len)) {
+                CfIntVec_free(&transform_assignment);
+                transform_assignment = kissat_model;
+                memset(&kissat_model, 0, sizeof(kissat_model));
+                kwrap_have_model = true;
+                kwrap_result = CF_RESULT_SAT;
+                snprintf(kwrap_kissat_outcome, sizeof(kwrap_kissat_outcome),
+                         "sat-verified");
+                snprintf(kwrap_winning_slice, sizeof(kwrap_winning_slice), "kissat");
+                kwrap_done = true;
+              } else {
+                snprintf(kwrap_kissat_outcome, sizeof(kwrap_kissat_outcome),
+                         "sat-invalid-discarded");
+              }
+            } else if (!proof_backed_required) {
+              kwrap_kissat_refuted = true;
+              kwrap_result = CF_RESULT_UNSAT;
+              snprintf(kwrap_kissat_outcome, sizeof(kwrap_kissat_outcome), "refuted");
+              snprintf(kwrap_winning_slice, sizeof(kwrap_winning_slice), "kissat");
+              kwrap_done = true;
+            } else {
+              snprintf(kwrap_kissat_outcome, sizeof(kwrap_kissat_outcome),
+                       "refuted-discarded-proof");
+              fprintf(stderr,
+                      "c kissat-wrapper kissat UNSAT discarded (proof "
+                      "required); re-solving with proof recording\n");
+            }
+            CfIntVec_free(&kissat_model);
+          }
+          cf_external_run_free(&run);
+        }
+        fprintf(stderr, "c kissat-wrapper slice=kissat outcome=%s seconds=%g kissat=%s\n",
+                kwrap_kissat_outcome, kwrap_kissat_seconds, kissat_buf);
+      }
+      /* Plain sequential fallback on the original clauses with the
+       * remaining budget (main.cpp:3816-3838); also the resolution
+       * path for a discarded unverified UNSAT under a proof
+       * requirement (the main solver already has recording enabled
+       * from the common proof setup, exactly as configure_proof
+       * leaves it). */
+      if (!kwrap_done && !transform_oom && !transform_error_set) {
+        double remaining_now =
+            time_limit <= 0
+                ? INFINITY
+                : time_limit - (double)(cf_now_ns() - started_ns) / 1000000000.0;
+        if (remaining_now <= 0.001) {
+          snprintf(kwrap_plain_outcome, sizeof(kwrap_plain_outcome), "skipped-budget");
+          kwrap_result = CF_RESULT_UNKNOWN;
+        } else {
+          int32_t reserve_vars = declared_variables < CF_KHEADER_RESERVE_CAP
+                                     ? declared_variables
+                                     : CF_KHEADER_RESERVE_CAP;
+          if (!cf_feed_cnf_formula(solver, &transform_original, reserve_vars)) {
+            transform_oom = true;
+          } else {
+            uint64_t plain_started_ns = cf_now_ns();
+            if (kwrap_progress_enabled)
+              cf_set_progress_observer(solver, cf_progress_observer, &kwrap_progress);
+            kwrap_result = cf_solve(solver);
+            if (kwrap_progress_enabled)
+              cf_set_progress_observer(solver, NULL, NULL);
+            kwrap_plain_seconds =
+                (double)(cf_now_ns() - plain_started_ns) / 1000000000.0;
+            snprintf(kwrap_plain_outcome, sizeof(kwrap_plain_outcome), "%s",
+                     kwrap_result == CF_RESULT_SAT     ? "sat"
+                     : kwrap_result == CF_RESULT_UNSAT ? "unsat"
+                                                       : "unknown");
+            if (kwrap_result == CF_RESULT_SAT || kwrap_result == CF_RESULT_UNSAT)
+              snprintf(kwrap_winning_slice, sizeof(kwrap_winning_slice), "plain");
+          }
+        }
+        fprintf(stderr, "c kissat-wrapper slice=plain outcome=%s seconds=%g\n",
+                kwrap_plain_outcome, kwrap_plain_seconds);
+      }
+      fprintf(stderr, "c kissat-wrapper winning_slice=%s result=%s\n",
+              kwrap_winning_slice,
+              kwrap_result == CF_RESULT_SAT     ? "sat"
+              : kwrap_result == CF_RESULT_UNSAT ? "unsat"
+                                                : "unknown");
+      transform_preset = true;
+      preset_result = kwrap_result;
+    }
+  } else if (xor_gauss) {
     /* Sequential xor-gauss branch (main.cpp:3857-3980, with the
      * feature-transform chain at :3982-4020): materialize the CNF,
      * run analyze_xor_gauss (no deadline), print the detector line,
@@ -1966,6 +3051,52 @@ int main(int argc, char** argv) {
                             transform_id_original);
       memcpy(transform_id_solved, transform_id_original, sizeof(transform_id_solved));
       transform_ids = true;
+      if (symmetry_applied) {
+        /* The materialized cnf is the satsuma rewrite
+         * (main.cpp:3853-3855): bind the original id from
+         * input_path and re-count enc_* over the original (the
+         * stats-emission re-read upstream). */
+        CfCnfFormula sym_orig;
+        CfCnfInput sym_in;
+        char sym_err[256];
+        int32_t sym_decl = 0;
+        int sym_rc;
+        cf_cnf_formula_init(&sym_orig);
+        memset(&sym_in, 0, sizeof(sym_in));
+        sym_err[0] = '\0';
+        if (input_path != NULL &&
+            cf_open_cnf_input(input_path, &sym_in, sym_err, sizeof(sym_err))) {
+          sym_rc = cf_cnf_load_dimacs(sym_in.file, &sym_orig, &sym_decl);
+          cf_close_cnf_input(&sym_in);
+          if (sym_rc == CF_CNF_LOAD_OK) {
+            /* reuses the xor branch's ci (declared at its top) */
+            cf_cnf_formula_id_hex(&sym_orig, sym_decl, transform_id_original);
+            symmetry_original_declared = sym_decl;
+            parse_ctx.enc_clauses = 0;
+            parse_ctx.enc_lits = 0;
+            parse_ctx.enc_len1 = 0;
+            parse_ctx.enc_len2 = 0;
+            parse_ctx.enc_len3 = 0;
+            parse_ctx.enc_len4_7 = 0;
+            parse_ctx.enc_len8plus = 0;
+            parse_ctx.enc_maxlen = 0;
+            for (ci = 0; ci < sym_orig.len; ci++) {
+              size_t n = sym_orig.clauses[ci].len;
+              parse_ctx.enc_clauses++;
+              parse_ctx.enc_lits += n;
+              if (n == 1) parse_ctx.enc_len1++;
+              else if (n == 2) parse_ctx.enc_len2++;
+              else if (n == 3) parse_ctx.enc_len3++;
+              else if (n >= 4 && n <= 7) parse_ctx.enc_len4_7++;
+              else if (n >= 8) parse_ctx.enc_len8plus++;
+              if (n > parse_ctx.enc_maxlen) parse_ctx.enc_maxlen = n;
+            }
+          } else if (sym_rc == CF_CNF_LOAD_OOM) {
+            transform_oom = true;
+          }
+        }
+        cf_cnf_formula_free(&sym_orig);
+      }
       {
         uint64_t gauss_started_ns = cf_now_ns();
         bool analyzed = cf_analyze_xor_gauss(&transform_original, 0, 6, 200000,
@@ -2050,6 +3181,13 @@ int main(int argc, char** argv) {
                   fflush(stdout);
                 }
               }
+            } else if (lrup_path == NULL && symmetry_applied) {
+              /* Tier-C is bound to the original CNF; with a symmetry
+               * rewrite the cnf here is not the original, so the
+               * unverified accept stands with no tierc line
+               * (main.cpp:3939-3971). */
+              xor_refuted = true;
+              gauss_handled = true;
             } else if (lrup_path == NULL) {
               /* No proof file: Tier-C producer + checker gate
                * (main.cpp:3928-3972). --certified stays deferred
@@ -2119,6 +3257,18 @@ int main(int argc, char** argv) {
                 cf_cnf_formula_id_hex(&feature_result.transformed,
                                       feature_result.transformed_vars,
                                       transform_id_solved);
+                if (dump_transformed_cnf_path != NULL && !transform_error_set) {
+                  int dump_rc = cf_dump_transformed_clauses(
+                      dump_transformed_cnf_path, input_path,
+                      &feature_result.transformed, feature_result.transformed_vars,
+                      transform_error, sizeof(transform_error));
+                  if (dump_rc != CF_DUMP_OK) {
+                    transform_error_set = true;
+                    transform_oom = true;
+                  } else {
+                    dump_transformed_written = true;
+                  }
+                }
                 reserve_vars = feature_result.transformed_vars <
                                        CF_KHEADER_RESERVE_CAP
                                    ? feature_result.transformed_vars
@@ -2207,6 +3357,18 @@ int main(int argc, char** argv) {
             cf_cnf_formula_id_hex(&binary_result.transformed,
                                   binary_result.transformed_vars,
                                   transform_id_solved);
+            if (dump_transformed_cnf_path != NULL && !transform_error_set) {
+              int dump_rc = cf_dump_transformed_clauses(
+                  dump_transformed_cnf_path, input_path, &binary_result.transformed,
+                  binary_result.transformed_vars, transform_error,
+                  sizeof(transform_error));
+              if (dump_rc != CF_DUMP_OK) {
+                transform_error_set = true;
+                transform_oom = true;
+              } else {
+                dump_transformed_written = true;
+              }
+            }
             reserve_vars = binary_result.transformed_vars <
                                    CF_KHEADER_RESERVE_CAP
                                ? binary_result.transformed_vars
@@ -2286,6 +3448,18 @@ int main(int argc, char** argv) {
             cf_cnf_formula_id_hex(&feature_result.transformed,
                                   feature_result.transformed_vars,
                                   transform_id_solved);
+            if (dump_transformed_cnf_path != NULL && !transform_error_set) {
+              int dump_rc = cf_dump_transformed_clauses(
+                  dump_transformed_cnf_path, input_path, &feature_result.transformed,
+                  feature_result.transformed_vars, transform_error,
+                  sizeof(transform_error));
+              if (dump_rc != CF_DUMP_OK) {
+                transform_error_set = true;
+                transform_oom = true;
+              } else {
+                dump_transformed_written = true;
+              }
+            }
             reserve_vars = feature_result.transformed_vars <
                                    CF_KHEADER_RESERVE_CAP
                                ? feature_result.transformed_vars
@@ -2305,10 +3479,63 @@ int main(int argc, char** argv) {
     }
   } else {
     plain_sequential_branch = true;
-    parse_ctx.lp_cnf = lp_guide_enabled ? &lp_cnf_materialized : NULL;
+    parse_ctx.lp_cnf =
+        lp_guide_enabled && !symmetry_applied ? &lp_cnf_materialized : NULL;
     parsed = cf_read_dimacs(input, &declared_variables, &callbacks);
+    if (parsed && symmetry_applied) {
+      /* The streamed formula is the satsuma rewrite: solved id from
+       * the streaming builder, original id + enc_* from input_path
+       * (main.cpp:4454-4460; enc re-read at stats emission). */
+      CfCnfFormula sym_orig;
+      CfCnfInput sym_in;
+      char sym_err[256];
+      int32_t sym_decl = 0;
+      int sym_rc;
+      cf_formula_id_finish_hex(&parse_ctx.builder, transform_id_solved);
+      cf_cnf_formula_init(&sym_orig);
+      memset(&sym_in, 0, sizeof(sym_in));
+      sym_err[0] = '\0';
+      transform_ids = true;
+      memcpy(transform_id_original, transform_id_solved,
+             sizeof(transform_id_original));
+      if (input_path != NULL &&
+          cf_open_cnf_input(input_path, &sym_in, sym_err, sizeof(sym_err))) {
+        sym_rc = cf_cnf_load_dimacs(sym_in.file, &sym_orig, &sym_decl);
+        cf_close_cnf_input(&sym_in);
+        if (sym_rc == CF_CNF_LOAD_OK) {
+          size_t ci;
+          cf_cnf_formula_id_hex(&sym_orig, sym_decl, transform_id_original);
+          symmetry_original_declared = sym_decl;
+          parse_ctx.enc_clauses = 0;
+          parse_ctx.enc_lits = 0;
+          parse_ctx.enc_len1 = 0;
+          parse_ctx.enc_len2 = 0;
+          parse_ctx.enc_len3 = 0;
+          parse_ctx.enc_len4_7 = 0;
+          parse_ctx.enc_len8plus = 0;
+          parse_ctx.enc_maxlen = 0;
+          for (ci = 0; ci < sym_orig.len; ci++) {
+            size_t n = sym_orig.clauses[ci].len;
+            parse_ctx.enc_clauses++;
+            parse_ctx.enc_lits += n;
+            if (n == 1) parse_ctx.enc_len1++;
+            else if (n == 2) parse_ctx.enc_len2++;
+            else if (n == 3) parse_ctx.enc_len3++;
+            else if (n >= 4 && n <= 7) parse_ctx.enc_len4_7++;
+            else if (n >= 8) parse_ctx.enc_len8plus++;
+            if (n > parse_ctx.enc_maxlen) parse_ctx.enc_maxlen = n;
+          }
+        }
+      }
+      cf_cnf_formula_free(&sym_orig);
+    }
   }
-  if (input_path != NULL) cf_close_cnf_input(&cnf_input);
+  if (symmetry_solved_file != NULL) {
+    fclose(symmetry_solved_file);
+    symmetry_solved_file = NULL;
+  } else if (input_path != NULL) {
+    cf_close_cnf_input(&cnf_input);
+  }
   if (!parsed) {
     if (transform_load_oom || parse_ctx.lp_oom)
       fprintf(stderr, "synsat: out of memory\n");
@@ -2319,6 +3546,35 @@ int main(int argc, char** argv) {
       InterlockedExchange(&watchdog.stop, 1); /* inside _WIN32 guard */
       WaitForSingleObject(watchdog_thread, INFINITE);
       CloseHandle(watchdog_thread);
+    }
+#else
+    if (watchdog_started) {
+      atomic_store_explicit(&watchdog.stop, true, memory_order_release);
+      (void)pthread_join(watchdog_thread, NULL);
+      watchdog_started = false;
+    }
+#endif
+    cf_cnf_formula_free(&lp_cnf_materialized);
+    cf_transform_state_free(&transform_original, &binary_result,
+                              &transform_assignment, &feature_result, &xor_result,
+                               &xor_prim_result, &xor_super_result,
+                               &xor_tierc_result);
+    cf_free(solver);
+    free(initial_phases);
+    return 2;
+  }
+
+  if (transform_error_set) {
+    /* Dump/temp write failure (main.cpp dump helpers throw; the
+     * top-level catch prints "synsat: <what>" and exits 2 before
+     * any solve/verdict). */
+    fprintf(stderr, "synsat: %s\n", transform_error);
+#if defined(_WIN32)
+    if (watchdog_thread) {
+      InterlockedExchange(&watchdog.stop, 1); /* inside _WIN32 guard */
+      WaitForSingleObject(watchdog_thread, INFINITE);
+      CloseHandle(watchdog_thread);
+      watchdog_thread = NULL;
     }
 #else
     if (watchdog_started) {
@@ -2375,6 +3631,9 @@ int main(int argc, char** argv) {
             initial_phases_path, initial_phases_len, pos, neg, declared_variables);
   }
 
+  if (dump_transformed_cnf_path != NULL && !dump_transformed_written)
+    fprintf(stderr, "c dump_transformed_cnf skipped (no transform)\n");
+
   /* LP guidance (main.cpp:4477-4503): plain sequential branch
    * only, after the E7 check and the initial-phases summary, only
    * when the env gate is on. CLI initial phases abstain it
@@ -2387,7 +3646,10 @@ int main(int argc, char** argv) {
    * lp_guide line -- upstream throws bad_alloc there). */
   if (plain_sequential_branch && lp_guide_enabled) {
     lp_guide_attempted = true;
-    if (initial_phases_len > 0) {
+    if (symmetry_applied) {
+      snprintf(lp_guide_status, sizeof(lp_guide_status), "abstain");
+      snprintf(lp_guide_reason, sizeof(lp_guide_reason), "symmetry_applied");
+    } else if (initial_phases_len > 0) {
       snprintf(lp_guide_status, sizeof(lp_guide_status), "abstain");
       snprintf(lp_guide_reason, sizeof(lp_guide_reason),
                "cli_initial_phases_present");
@@ -2510,6 +3772,113 @@ int main(int argc, char** argv) {
     return 2;
   }
 
+  /* Symmetry model projection/repair (main.cpp:4520-4645): project
+   * the satsuma-output model onto the original variables and check
+   * every original clause; repair-solve the original under the
+   * projected literals still present in the satsuma output when the
+   * projection is incomplete (satsuma assigns simplified-out
+   * variables unreliably), else report UNKNOWN. */
+  if (symmetry_applied && result == CF_RESULT_SAT) {
+    CfCnfFormula sym_original_formula;
+    CfCnfFormula sym_solved_formula;
+    CfCnfInput sym_in;
+    char sym_err[256];
+    int32_t sym_decl = 0;
+    int32_t sym_used = 0;
+    int projected = 0;
+    bool sym_failed = false;
+    const char* sym_fail_msg = "out of memory";
+    cf_cnf_formula_init(&sym_original_formula);
+    cf_cnf_formula_init(&sym_solved_formula);
+    memset(&sym_in, 0, sizeof(sym_in));
+    sym_err[0] = '\0';
+    if (input_path == NULL ||
+        !cf_open_cnf_input(input_path, &sym_in, sym_err, sizeof(sym_err))) {
+      sym_failed = true;
+      sym_fail_msg = "cannot re-read the original CNF to check the model";
+    } else {
+      int sym_rc = cf_cnf_load_dimacs(sym_in.file, &sym_original_formula, &sym_decl);
+      cf_close_cnf_input(&sym_in);
+      if (sym_rc == CF_CNF_LOAD_OOM) {
+        sym_failed = true;
+      } else if (sym_rc != CF_CNF_LOAD_OK) {
+        sym_failed = true;
+        sym_fail_msg = "cannot re-read the original CNF to check the model";
+      }
+    }
+    if (!sym_failed) {
+      FILE* sym_solved_file = NULL;
+#if defined(_WIN32)
+      if (fopen_s(&sym_solved_file, symmetry_run.output_path, "rb") != 0)
+        sym_solved_file = NULL;
+#else
+      sym_solved_file = fopen(symmetry_run.output_path, "rb");
+#endif
+      if (sym_solved_file != NULL) {
+        int sym_rc = cf_cnf_load_dimacs(sym_solved_file, &sym_solved_formula, NULL);
+        fclose(sym_solved_file);
+        if (sym_rc == CF_CNF_LOAD_OOM) sym_failed = true;
+        /* A parse failure here reads as an empty present set,
+         * mirroring upstream's unchecked re-read. */
+      }
+    }
+    if (!sym_failed) {
+      symmetry_original_declared = sym_decl;
+      projected = cf_symmetry_project_model(
+          &sym_original_formula, solver->model.data, solver->model.len,
+          &transform_assignment, &sym_used);
+      if (projected < 0) {
+        sym_failed = true;
+      } else if (projected == 0) {
+        CfIntVec repair_assignment;
+        int repaired_result = CF_RESULT_UNKNOWN;
+        bool repair_satisfied = false;
+        int repair_rc;
+        memset(&repair_assignment, 0, sizeof(repair_assignment));
+        repair_rc = cf_transform_repair_solve(
+            "symmetry", &sym_original_formula, &sym_solved_formula, sym_decl,
+            sym_used, &transform_assignment,
+            progress_enabled ? &progress : NULL, time_limit, started_ns,
+            &repaired_result, &repair_assignment, &repair_satisfied);
+        if (repair_rc == 1) {
+          CfIntVec_free(&repair_assignment);
+          sym_failed = true;
+        } else if (repair_rc == 2) {
+          CfIntVec_free(&repair_assignment);
+          sym_failed = true;
+          sym_fail_msg = "cannot start --time-limit watchdog";
+        } else if (repaired_result == CF_RESULT_SAT) {
+          CfIntVec_free(&transform_assignment);
+          transform_assignment = repair_assignment;
+          memset(&repair_assignment, 0, sizeof(repair_assignment));
+          projected = repair_satisfied ? 1 : 0;
+        } else {
+          CfIntVec_free(&repair_assignment);
+        }
+      }
+      if (!sym_failed && projected == 0) {
+        fprintf(stderr,
+                "c symmetry: no model of the original formula recovered; "
+                "reporting UNKNOWN\n");
+        result = CF_RESULT_UNKNOWN;
+      } else if (!sym_failed) {
+        symmetry_model_applied = true;
+      }
+    }
+    cf_cnf_formula_free(&sym_original_formula);
+    cf_cnf_formula_free(&sym_solved_formula);
+    if (sym_failed) {
+      fprintf(stderr, "synsat: %s\n", sym_fail_msg);
+      cf_transform_state_free(&transform_original, &binary_result,
+                                &transform_assignment, &feature_result, &xor_result,
+                                 &xor_prim_result, &xor_super_result,
+                                 &xor_tierc_result);
+      cf_free(solver);
+      free(initial_phases);
+      return 2;
+    }
+  }
+
   /* Binary-factor model projection/repair (main.cpp:4754-4864):
    * project the factored model onto the original variables and
    * check every original clause; repair-solve the original under
@@ -2540,7 +3909,7 @@ int main(int argc, char** argv) {
       int repair_rc;
       memset(&repair_assignment, 0, sizeof(repair_assignment));
       repair_rc = cf_transform_repair_solve(
-          "binary-factor", &transform_original, declared_variables,
+          "binary-factor", &transform_original, NULL, declared_variables,
           transform_original_maxvar,
           &transform_assignment, progress_enabled ? &progress : NULL, time_limit,
           started_ns, &repaired_result, &repair_assignment, &repair_satisfied);
@@ -2612,7 +3981,7 @@ int main(int argc, char** argv) {
       int repair_rc;
       memset(&repair_assignment, 0, sizeof(repair_assignment));
       repair_rc = cf_transform_repair_solve(
-          "feature-transform", &transform_original, declared_variables,
+          "feature-transform", &transform_original, NULL, declared_variables,
           transform_original_maxvar,
           &transform_assignment, progress_enabled ? &progress : NULL, time_limit,
           started_ns, &repaired_result, &repair_assignment, &repair_satisfied);
@@ -2671,7 +4040,9 @@ int main(int argc, char** argv) {
   bool transform_applied = strcmp(formula_id_original, formula_id_solved) != 0 &&
                            formula_id_original[0] != '\0' && formula_id_solved[0] != '\0';
 
-  bool model_truncated = result == CF_RESULT_SAT && declared_variables > CF_KMAX_DENSE_VAR;
+  int32_t effective_declared =
+      symmetry_applied ? symmetry_original_declared : declared_variables;
+  bool model_truncated = result == CF_RESULT_SAT && effective_declared > CF_KMAX_DENSE_VAR;
   bool model_emitted = result == CF_RESULT_SAT && !no_model;
   /* sequential_recording_won (main.cpp:4916-4920): recording + UNSAT
    * on the plain/fenced/fall-through paths; a transformed refutation
@@ -2679,7 +4050,8 @@ int main(int argc, char** argv) {
   bool proof_recorded = result == CF_RESULT_UNSAT &&
                         ((proof_recording_enabled && !xor_refuted &&
                           !binary_transformed_refuted &&
-                          !feature_transformed_refuted) ||
+                          !feature_transformed_refuted && !symmetry_applied &&
+                          !kwrap_satsuma_refuted && !kwrap_kissat_refuted) ||
                          xor_prim_proved || xor_super_proved);
   /* Tier-C bound (main.cpp:4973-4977 sequential site): proof-backed
    * only from a checker PASS bound to formula_id_original. */
@@ -2698,17 +4070,42 @@ int main(int argc, char** argv) {
       printf("c UNVERIFIED: SAT model suppressed (--no-model); no witness emitted to check\n");
     } else if (result == CF_RESULT_SAT && model_truncated) {
       printf("c UNVERIFIED: SAT model truncated at var cap; no complete witness emitted to check\n");
-    } else if (result == CF_RESULT_UNSAT && xor_refuted) {
-      printf("c UNVERIFIED: xor-gauss equations have no DRUP proof\n");
-    } else if (result == CF_RESULT_UNSAT && feature_transformed_refuted) {
-      printf("c UNVERIFIED: feature-transform (pair features) transformed clauses "
-             "have no proof against the original formula\n");
-    } else if (result == CF_RESULT_UNSAT && binary_transformed_refuted) {
-      printf("c UNVERIFIED: binary-factor (auxiliary divider variables) transformed "
-             "clauses have no proof against the original formula\n");
     } else if (result == CF_RESULT_UNSAT) {
-      printf("c UNVERIFIED: UNSAT without proof recording (no --proof/--lrup certificate "
-             "emitted and --certified/--require-proof not given)\n");
+      /* Path-specific lines in upstream order (main.cpp:5033-5199);
+       * several may fire together (e.g. symmetry + xor refutation). */
+      bool specific_printed = false;
+      if (symmetry_applied) {
+        printf("c UNVERIFIED: symmetry breaking (satsuma) added clauses without a proof\n");
+        specific_printed = true;
+      }
+      if (xor_refuted) {
+        printf("c UNVERIFIED: xor-gauss equations have no DRUP proof\n");
+        specific_printed = true;
+      }
+      if (feature_transformed_refuted) {
+        printf("c UNVERIFIED: feature-transform (pair features) transformed clauses "
+               "have no proof against the original formula\n");
+        specific_printed = true;
+      }
+      if (binary_transformed_refuted) {
+        printf("c UNVERIFIED: binary-factor (auxiliary divider variables) transformed "
+               "clauses have no proof against the original formula\n");
+        specific_printed = true;
+      }
+      if (kwrap_satsuma_refuted) {
+        printf("c UNVERIFIED: satsuma fix refutation (kissat-wrapper slice) "
+               "has no proof against the original formula\n");
+        specific_printed = true;
+      }
+      if (kwrap_kissat_refuted) {
+        printf("c UNVERIFIED: kissat subprocess verdict (kissat-wrapper "
+               "main slice) has no proof against the original formula\n");
+        specific_printed = true;
+      }
+      if (!specific_printed) {
+        printf("c UNVERIFIED: UNSAT without proof recording (no --proof/--lrup certificate "
+               "emitted and --certified/--require-proof not given)\n");
+      }
     }
   }
   if (result == CF_RESULT_UNSAT && xor_tierc_bound) {
@@ -2720,10 +4117,10 @@ int main(int argc, char** argv) {
   if (result == CF_RESULT_SAT && no_model) {
     printf("s SATISFIABLE\n");
   } else if (result == CF_RESULT_SAT) {
-    int print_variables = declared_variables < CF_KMAX_DENSE_VAR ? declared_variables
+    int print_variables = effective_declared < CF_KMAX_DENSE_VAR ? effective_declared
                                                                  : CF_KMAX_DENSE_VAR;
-    if (declared_variables > CF_KMAX_DENSE_VAR)
-      printf("c model truncated at var cap (declared %" PRId32 ")\n", declared_variables);
+    if (effective_declared > CF_KMAX_DENSE_VAR)
+      printf("c model truncated at var cap (declared %" PRId32 ")\n", effective_declared);
     /* assignment: default -1, model overrides. On the transformed
      * (factored / feature) path the indexed source is the
      * projected/repaired assignment over the original variables
@@ -2733,7 +4130,7 @@ int main(int argc, char** argv) {
     int column = 0;
     const int32_t* emission_model = solver->model.data;
     size_t model_len = solver->model.len;
-    if (binary_applied || feature_applied) {
+    if (binary_applied || feature_applied || symmetry_model_applied || kwrap_have_model) {
       emission_model = transform_assignment.data;
       model_len = transform_assignment.len;
     }
@@ -2915,6 +4312,24 @@ int main(int argc, char** argv) {
     fprintf(stderr, "c proof_recorded %d proof_emitted %d model_emitted %d model_truncated %d\n",
             proof_recorded ? 1 : 0, proof_emitted ? 1 : 0,
             model_emitted ? 1 : 0, model_truncated ? 1 : 0);
+    if (kissat_wrapper) {
+      fprintf(stderr, "c search_method kissat-wrapper\n");
+      fprintf(stderr,
+              "c kissat-wrapper-stats winning_slice=%s slice=gf2 outcome=%s "
+              "seconds=%g budget=%g\n",
+              kwrap_winning_slice, kwrap_gf2_outcome, kwrap_gf2_seconds,
+              kwrap_gf2_budget);
+      fprintf(stderr,
+              "c kissat-wrapper-stats slice=satsuma outcome=%s seconds=%g budget=%g\n",
+              kwrap_satsuma_outcome, kwrap_satsuma_seconds, kwrap_satsuma_budget);
+      fprintf(stderr,
+              "c kissat-wrapper-stats slice=feature outcome=%s seconds=%g budget=%g\n",
+              kwrap_feature_outcome, kwrap_feature_seconds, kwrap_feature_budget);
+      fprintf(stderr, "c kissat-wrapper-stats slice=kissat outcome=%s seconds=%g\n",
+              kwrap_kissat_outcome, kwrap_kissat_seconds);
+      fprintf(stderr, "c kissat-wrapper-stats slice=plain outcome=%s seconds=%g\n",
+              kwrap_plain_outcome, kwrap_plain_seconds);
+    }
     fprintf(stderr, "c elapsed %g\n", elapsed_s);
     if (print_stats_json) {
       double now_elapsed = (double)(cf_now_ns() - started_ns) / 1e9;
@@ -3033,7 +4448,7 @@ int main(int argc, char** argv) {
       fprintf(stderr, ",\"model_emitted\":%s,\"model_truncated\":%s",
               model_emitted ? "true" : "false", model_truncated ? "true" : "false");
       if (input_path != NULL) {
-        JNUM("enc_vars", (uint64_t)declared_variables);
+        JNUM("enc_vars", (uint64_t)effective_declared);
         JNUM("enc_clauses", parse_ctx.enc_clauses);
         JNUM("enc_lits", parse_ctx.enc_lits);
         JNUM("enc_len1", parse_ctx.enc_len1);
@@ -3046,6 +4461,41 @@ int main(int argc, char** argv) {
               parse_ctx.enc_clauses > 0
                   ? (double)parse_ctx.enc_len2 / (double)parse_ctx.enc_clauses
                   : 0.0);
+      }
+      {
+        /* Satsuma telemetry (main.cpp:5820-5852): counted from the
+         * original and solved files at emission time. */
+        uint32_t satsuma_vars_before = 0, satsuma_vars_after = 0,
+                 satsuma_clauses_before = 0, satsuma_clauses_after = 0;
+        if (symmetry_applied && input_path != NULL) {
+          cf_cnf_file_counts(input_path, &satsuma_vars_before,
+                             &satsuma_clauses_before);
+          cf_cnf_file_counts(symmetry_run.output_path, &satsuma_vars_after,
+                             &satsuma_clauses_after);
+        }
+        if (satsuma_vars_before > 0) {
+          JNUM("satsuma_vars_before", satsuma_vars_before);
+          JNUM("satsuma_vars_after", satsuma_vars_after);
+          JNUM("satsuma_clauses_before", satsuma_clauses_before);
+          JNUM("satsuma_clauses_after", satsuma_clauses_after);
+        }
+      }
+      if (kissat_wrapper) {
+        fprintf(stderr, ",\"wrapper_mode\":\"kissat-wrapper\"");
+        fprintf(stderr, ",\"kwrap_winning_slice\":\"%s\"", kwrap_winning_slice);
+        fprintf(stderr, ",\"kwrap_gf2_outcome\":\"%s\"", kwrap_gf2_outcome);
+        JNUMD("kwrap_gf2_seconds", kwrap_gf2_seconds);
+        JNUMD("kwrap_gf2_budget_s", kwrap_gf2_budget);
+        fprintf(stderr, ",\"kwrap_satsuma_outcome\":\"%s\"", kwrap_satsuma_outcome);
+        JNUMD("kwrap_satsuma_seconds", kwrap_satsuma_seconds);
+        JNUMD("kwrap_satsuma_budget_s", kwrap_satsuma_budget);
+        fprintf(stderr, ",\"kwrap_feature_outcome\":\"%s\"", kwrap_feature_outcome);
+        JNUMD("kwrap_feature_seconds", kwrap_feature_seconds);
+        JNUMD("kwrap_feature_budget_s", kwrap_feature_budget);
+        fprintf(stderr, ",\"kwrap_kissat_outcome\":\"%s\"", kwrap_kissat_outcome);
+        JNUMD("kwrap_kissat_seconds", kwrap_kissat_seconds);
+        fprintf(stderr, ",\"kwrap_plain_outcome\":\"%s\"", kwrap_plain_outcome);
+        JNUMD("kwrap_plain_seconds", kwrap_plain_seconds);
       }
       fprintf(stderr, "}\n");
 #undef JNUM

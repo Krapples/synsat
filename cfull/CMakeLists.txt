@@ -63,6 +63,8 @@ add_library(cfull_lib STATIC
   cf_mt64.c
   cf_memory_info.c
   cf_external.c
+  cf_symmetry.c
+  cf_kissat_wrapper.c
   # LRUP chunked log (Phase 5 producer): cf_lrup_log.c + cf_util.c are
   # compiled directly here in BOTH modes. Root order is cfull ->
   # cfcert -> csynth, so cfcert_lib does not exist yet when this
@@ -203,6 +205,190 @@ set_target_properties(synsat_cfull PROPERTIES
   INTERPROCEDURAL_OPTIMIZATION ${CFULL_INTERPROCEDURAL_OPTIMIZATION}
 )
 
+# --- satsuma/kissat helper packaging (Phase 10b move) ---
+# These blocks lived in the root CMakeLists.txt attached to the legacy
+# C++ synsat target (inside SYNSAT_CPP_SOLVER). They now attach to this
+# directory's synsat_cfull target: add_custom_command(TARGET ...) must
+# run in the directory that created the target, and synsat_cfull is
+# created here (a root-scope attach is a configure error). Resolution,
+# warnings and copy destinations are otherwise unchanged from the
+# original blocks: SYNSAT_SATSUMA_EXE/SYNSAT_KISSAT_EXE cache vars
+# (empty = auto-discover ../synsat-bench/bin, then <repo>/build, then
+# the build tree/binaries dir), an explicit-but-missing value warns
+# without falling back, a missing helper warns only (build succeeds),
+# and THIRD_PARTY_NOTICES.md is copied beside the exe whenever a
+# helper is packaged (or already beside it). Gated on the CLI build
+# in the root build (SYNSAT_BUILD_CLI, undefined standalone).
+if(NOT DEFINED SYNSAT_BUILD_CLI OR SYNSAT_BUILD_CLI)
+set(SYNSAT_SATSUMA_EXE "" CACHE FILEPATH
+    "External satsuma helper copied beside synsat after build (empty = auto-discover ../synsat-bench/bin, then build/satsuma.exe)")
+if(WIN32)
+  set(_cfull_satsuma_name "satsuma.exe")
+else()
+  set(_cfull_satsuma_name "satsuma")
+endif()
+set(_cfull_satsuma_resolved "")
+if(SYNSAT_SATSUMA_EXE)
+  get_filename_component(_cfull_satsuma_candidate "${SYNSAT_SATSUMA_EXE}"
+    ABSOLUTE BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/..")
+  if(EXISTS "${_cfull_satsuma_candidate}" AND NOT IS_DIRECTORY "${_cfull_satsuma_candidate}")
+    set(_cfull_satsuma_resolved "${_cfull_satsuma_candidate}")
+  else()
+    message(WARNING
+      "SYNSAT_SATSUMA_EXE is set to '${SYNSAT_SATSUMA_EXE}' but it does not exist "
+      "(or is a directory); no satsuma will be copied beside synsat and the "
+      "competitive auto-satsuma lane will be unavailable in this build tree "
+      "unless $SYNSAT_SATSUMA or PATH resolves satsuma at runtime. "
+      "Build continues without the satsuma lane.")
+  endif()
+else()
+  foreach(_cfull_satsuma_try
+      "${CMAKE_CURRENT_SOURCE_DIR}/../../synsat-bench/bin/${_cfull_satsuma_name}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/../build/${_cfull_satsuma_name}"
+      "${CMAKE_BINARY_DIR}/${_cfull_satsuma_name}"
+      "${CMAKE_CURRENT_BINARY_DIR}/${_cfull_satsuma_name}")
+    if(NOT _cfull_satsuma_resolved AND EXISTS "${_cfull_satsuma_try}"
+       AND NOT IS_DIRECTORY "${_cfull_satsuma_try}")
+      get_filename_component(_cfull_satsuma_resolved "${_cfull_satsuma_try}" ABSOLUTE)
+    endif()
+  endforeach()
+  if(NOT _cfull_satsuma_resolved)
+    message(WARNING
+      "No satsuma helper found to copy beside synsat (tried "
+      "../synsat-bench/bin/${_cfull_satsuma_name}, build/${_cfull_satsuma_name}, "
+      "and the build tree); the competitive auto-satsuma lane will be "
+      "unavailable in this build tree unless $SYNSAT_SATSUMA or PATH "
+      "resolves satsuma at runtime. Set SYNSAT_SATSUMA_EXE to a satsuma "
+      "executable to package it. Build continues without the satsuma lane.")
+  endif()
+endif()
+if(_cfull_satsuma_resolved)
+  file(SHA256 "${_cfull_satsuma_resolved}" _cfull_satsuma_sha256)
+  if(_cfull_satsuma_resolved STREQUAL "${CMAKE_CURRENT_BINARY_DIR}/${_cfull_satsuma_name}")
+    message(STATUS
+      "SYNSAT_SATSUMA_EXE: '${_cfull_satsuma_resolved}' (sha256 "
+      "${_cfull_satsuma_sha256}, satsuma 1.4 MIT, see THIRD_PARTY_NOTICES.md) "
+      "is already beside synsat; not copying onto itself.")
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../THIRD_PARTY_NOTICES.md")
+      add_custom_command(TARGET synsat_cfull POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${CMAKE_CURRENT_SOURCE_DIR}/../THIRD_PARTY_NOTICES.md"
+                "$<TARGET_FILE_DIR:synsat_cfull>/THIRD_PARTY_NOTICES.md"
+        COMMENT "Packaging third-party notices beside synsat (MIT helpers: satsuma)"
+        VERBATIM)
+    endif()
+  else()
+    message(STATUS
+      "SYNSAT_SATSUMA_EXE: packaging '${_cfull_satsuma_resolved}' "
+      "(sha256 ${_cfull_satsuma_sha256}, satsuma 1.4 MIT, see THIRD_PARTY_NOTICES.md) "
+      "beside synsat as ${_cfull_satsuma_name}; "
+      "set SYNSAT_SATSUMA_EXE explicitly or clear it to change this.")
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../THIRD_PARTY_NOTICES.md")
+      add_custom_command(TARGET synsat_cfull POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${_cfull_satsuma_resolved}"
+                "$<TARGET_FILE_DIR:synsat_cfull>/${_cfull_satsuma_name}"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${CMAKE_CURRENT_SOURCE_DIR}/../THIRD_PARTY_NOTICES.md"
+                "$<TARGET_FILE_DIR:synsat_cfull>/THIRD_PARTY_NOTICES.md"
+        COMMENT "Packaging satsuma beside synsat: ${_cfull_satsuma_resolved} (sha256 ${_cfull_satsuma_sha256}), MIT notices in THIRD_PARTY_NOTICES.md"
+        VERBATIM)
+    else()
+      add_custom_command(TARGET synsat_cfull POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${_cfull_satsuma_resolved}"
+                "$<TARGET_FILE_DIR:synsat_cfull>/${_cfull_satsuma_name}"
+        COMMENT "Packaging satsuma beside synsat: ${_cfull_satsuma_resolved} (sha256 ${_cfull_satsuma_sha256})"
+        VERBATIM)
+    endif()
+  endif()
+endif()
+
+set(SYNSAT_KISSAT_EXE "" CACHE FILEPATH
+    "External kissat helper copied beside synsat after build (empty = auto-discover ../synsat-bench/bin, then build/kissat.exe)")
+if(WIN32)
+  set(_cfull_kissat_name "kissat.exe")
+else()
+  set(_cfull_kissat_name "kissat")
+endif()
+set(_cfull_kissat_resolved "")
+if(SYNSAT_KISSAT_EXE)
+  get_filename_component(_cfull_kissat_candidate "${SYNSAT_KISSAT_EXE}"
+    ABSOLUTE BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/..")
+  if(EXISTS "${_cfull_kissat_candidate}" AND NOT IS_DIRECTORY "${_cfull_kissat_candidate}")
+    set(_cfull_kissat_resolved "${_cfull_kissat_candidate}")
+  else()
+    message(WARNING
+      "SYNSAT_KISSAT_EXE is set to '${SYNSAT_KISSAT_EXE}' but it does not exist "
+      "(or is a directory); no kissat will be copied beside synsat and the "
+      "competitive kissat lane will be unavailable in this build tree "
+      "unless $SYNSAT_KISSAT or PATH resolves kissat at runtime. "
+      "Build continues without the kissat lane.")
+  endif()
+else()
+  foreach(_cfull_kissat_try
+      "${CMAKE_CURRENT_SOURCE_DIR}/../../synsat-bench/bin/${_cfull_kissat_name}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/../build/${_cfull_kissat_name}"
+      "${CMAKE_BINARY_DIR}/${_cfull_kissat_name}"
+      "${CMAKE_CURRENT_BINARY_DIR}/${_cfull_kissat_name}")
+    if(NOT _cfull_kissat_resolved AND EXISTS "${_cfull_kissat_try}"
+       AND NOT IS_DIRECTORY "${_cfull_kissat_try}")
+      get_filename_component(_cfull_kissat_resolved "${_cfull_kissat_try}" ABSOLUTE)
+    endif()
+  endforeach()
+  if(NOT _cfull_kissat_resolved)
+    message(WARNING
+      "No kissat helper found to copy beside synsat (tried "
+      "../synsat-bench/bin/${_cfull_kissat_name}, build/${_cfull_kissat_name}, "
+      "and the build tree); the competitive kissat lane will be "
+      "unavailable in this build tree unless $SYNSAT_KISSAT or PATH "
+      "resolves kissat at runtime. Set SYNSAT_KISSAT_EXE to a kissat "
+      "executable to package it. Build continues without the kissat lane.")
+  endif()
+endif()
+if(_cfull_kissat_resolved)
+  file(SHA256 "${_cfull_kissat_resolved}" _cfull_kissat_sha256)
+  if(_cfull_kissat_resolved STREQUAL "${CMAKE_CURRENT_BINARY_DIR}/${_cfull_kissat_name}")
+    message(STATUS
+      "SYNSAT_KISSAT_EXE: '${_cfull_kissat_resolved}' (sha256 "
+      "${_cfull_kissat_sha256}, kissat 4.0.4 MIT, see THIRD_PARTY_NOTICES.md) "
+      "is already beside synsat; not copying onto itself.")
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../THIRD_PARTY_NOTICES.md")
+      add_custom_command(TARGET synsat_cfull POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${CMAKE_CURRENT_SOURCE_DIR}/../THIRD_PARTY_NOTICES.md"
+                "$<TARGET_FILE_DIR:synsat_cfull>/THIRD_PARTY_NOTICES.md"
+        COMMENT "Packaging third-party notices beside synsat (MIT helpers: kissat)"
+        VERBATIM)
+    endif()
+  else()
+    message(STATUS
+      "SYNSAT_KISSAT_EXE: packaging '${_cfull_kissat_resolved}' "
+      "(sha256 ${_cfull_kissat_sha256}, kissat 4.0.4 MIT, see THIRD_PARTY_NOTICES.md) "
+      "beside synsat as ${_cfull_kissat_name}; "
+      "set SYNSAT_KISSAT_EXE explicitly or clear it to change this.")
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../THIRD_PARTY_NOTICES.md")
+      add_custom_command(TARGET synsat_cfull POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${_cfull_kissat_resolved}"
+                "$<TARGET_FILE_DIR:synsat_cfull>/${_cfull_kissat_name}"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${CMAKE_CURRENT_SOURCE_DIR}/../THIRD_PARTY_NOTICES.md"
+                "$<TARGET_FILE_DIR:synsat_cfull>/THIRD_PARTY_NOTICES.md"
+        COMMENT "Packaging kissat beside synsat: ${_cfull_kissat_resolved} (sha256 ${_cfull_kissat_sha256}), MIT notices in THIRD_PARTY_NOTICES.md"
+        VERBATIM)
+    else()
+      add_custom_command(TARGET synsat_cfull POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${_cfull_kissat_resolved}"
+                "$<TARGET_FILE_DIR:synsat_cfull>/${_cfull_kissat_name}"
+        COMMENT "Packaging kissat beside synsat: ${_cfull_kissat_resolved} (sha256 ${_cfull_kissat_sha256})"
+        VERBATIM)
+    endif()
+  endif()
+endif()
+endif()  # SYNSAT_BUILD_CLI-gated helper packaging above
+
 include(CTest)
 if(BUILD_TESTING)
   add_executable(test_cf_unit tests/test_cf_unit.c
@@ -257,6 +443,60 @@ if(BUILD_TESTING)
   )
   add_test(NAME test_cf_external COMMAND test_cf_external)
   set_tests_properties(test_cf_external PROPERTIES TIMEOUT 120)
+  # Phase 10b sequential external modes: cf_symmetry (satsuma fix +
+  # dump helpers) and cf_kissat_wrapper (env budgets, strict kissat
+  # output parser). The fake helper child (mode via CF_FAKE_*_MODE
+  # env) makes every case deterministic without a real satsuma/kissat
+  # binary; the CLI spec (external_modes_cli.cmake) drives the same
+  # fake through synsat_cfull.
+  add_executable(cf_fake_helper_child tests/cf_fake_helper_child.c)
+  set_target_properties(cf_fake_helper_child PROPERTIES
+    INTERPROCEDURAL_OPTIMIZATION OFF
+  )
+  add_executable(test_cf_symmetry tests/test_cf_symmetry.c)
+  add_dependencies(test_cf_symmetry cf_fake_helper_child)
+  target_link_libraries(test_cf_symmetry PRIVATE cfull_lib)
+  target_compile_definitions(test_cf_symmetry PRIVATE
+    CF_FAKE_HELPER_EXE="$<TARGET_FILE:cf_fake_helper_child>")
+  set_target_properties(test_cf_symmetry PROPERTIES
+    INTERPROCEDURAL_OPTIMIZATION OFF
+  )
+  add_test(NAME test_cf_symmetry COMMAND test_cf_symmetry)
+  set_tests_properties(test_cf_symmetry PROPERTIES TIMEOUT 120)
+  add_executable(test_cf_kissat_wrapper tests/test_cf_kissat_wrapper.c)
+  add_dependencies(test_cf_kissat_wrapper cf_fake_helper_child)
+  target_link_libraries(test_cf_kissat_wrapper PRIVATE cfull_lib)
+  target_compile_definitions(test_cf_kissat_wrapper PRIVATE
+    CF_FAKE_HELPER_EXE="$<TARGET_FILE:cf_fake_helper_child>")
+  if(NOT MSVC)
+    find_package(Threads REQUIRED)
+    target_link_libraries(test_cf_kissat_wrapper PRIVATE Threads::Threads)
+  endif()
+  set_target_properties(test_cf_kissat_wrapper PROPERTIES
+    INTERPROCEDURAL_OPTIMIZATION OFF
+  )
+  add_test(NAME test_cf_kissat_wrapper COMMAND test_cf_kissat_wrapper)
+  set_tests_properties(test_cf_kissat_wrapper PROPERTIES TIMEOUT 120)
+  # CLI spec for --symmetry/--dump-transformed-cnf/--kissat-wrapper
+  # against synsat_cfull + the fake helper. The LRUP checker sub-case
+  # runs only in the root build (lrup_check_cf lives in cfcert/).
+  if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
+    add_test(NAME test_cf_external_modes_cli
+      COMMAND ${CMAKE_COMMAND}
+              -DEXE=$<TARGET_FILE:synsat_cfull>
+              -DFAKE_HELPER=$<TARGET_FILE:cf_fake_helper_child>
+              -DLRUP_CHECK=$<TARGET_FILE:lrup_check_cf>
+              -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}
+              -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/external_modes_cli.cmake)
+  else()
+    add_test(NAME test_cf_external_modes_cli
+      COMMAND ${CMAKE_COMMAND}
+              -DEXE=$<TARGET_FILE:synsat_cfull>
+              -DFAKE_HELPER=$<TARGET_FILE:cf_fake_helper_child>
+              -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}
+              -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/external_modes_cli.cmake)
+  endif()
+  set_tests_properties(test_cf_external_modes_cli PROPERTIES TIMEOUT 180)
   add_executable(test_cf_incremental tests/test_cf_incremental.c)
   target_link_libraries(test_cf_incremental PRIVATE cfull_lib)
   set_target_properties(test_cf_incremental PROPERTIES

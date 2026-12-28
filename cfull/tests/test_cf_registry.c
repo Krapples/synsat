@@ -11,7 +11,7 @@
  * 100-column wrap, the three stage-1 flags absent from --help text).
  * Byte-identity of --help against the C++ solver is verified outside
  * CTest (captured oracle diff; see the Phase 2b report). The extra
- * c_status field pins cf_main.c's accepted/deferred split (67/26). */
+ * c_status field pins cf_main.c's accepted/deferred split (73/20). */
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -161,8 +161,8 @@ static void test_name_inventory(void) {
           "registry names differ from the parser inventory at %zu: %s vs %s",
           i, got[i], kExpectedNames[i]);
   /* cf_main.c accepted/deferred split pinned by the registry status. */
-  CHECK(accepted == 67, "accepted count %d != 67", accepted);
-  CHECK(deferred == 26, "deferred count %d != 26", deferred);
+  CHECK(accepted == 73, "accepted count %d != 73", accepted);
+  CHECK(deferred == 20, "deferred count %d != 20", deferred);
   CHECK(cf_registry_find("--inprocess") != NULL &&
             cf_registry_find("--inprocess")->status == CF_OPT_ACCEPTED,
         "--inprocess accepted (Phase 9)");
@@ -199,7 +199,7 @@ static void test_name_inventory(void) {
   CHECK(cf_registry_find("--strategy") != NULL &&
             cf_registry_find("--strategy")->status == CF_OPT_ACCEPTED,
         "--strategy status (accepted for the cdcl/binary-factor/"
-        "feature-transform/xor-gauss values)");
+        "feature-transform/xor-gauss/symmetry values)");
   CHECK(cf_registry_find("--xor-gauss") != NULL &&
             cf_registry_find("--xor-gauss")->status == CF_OPT_ACCEPTED,
         "--xor-gauss accepted (Phase 9)");
@@ -224,6 +224,24 @@ static void test_name_inventory(void) {
   CHECK(cf_registry_find("--lrup-binary") != NULL &&
             cf_registry_find("--lrup-binary")->status == CF_OPT_ACCEPTED,
         "--lrup-binary accepted (Phase 5)");
+  CHECK(cf_registry_find("--symmetry") != NULL &&
+            cf_registry_find("--symmetry")->status == CF_OPT_ACCEPTED,
+        "--symmetry accepted (Phase 10b)");
+  CHECK(cf_registry_find("--satsuma") != NULL &&
+            cf_registry_find("--satsuma")->status == CF_OPT_ACCEPTED,
+        "--satsuma accepted (Phase 10b)");
+  CHECK(cf_registry_find("--symmetry-limit") != NULL &&
+            cf_registry_find("--symmetry-limit")->status == CF_OPT_ACCEPTED,
+        "--symmetry-limit accepted (Phase 10b)");
+  CHECK(cf_registry_find("--dump-transformed-cnf") != NULL &&
+            cf_registry_find("--dump-transformed-cnf")->status == CF_OPT_ACCEPTED,
+        "--dump-transformed-cnf accepted (Phase 10b)");
+  CHECK(cf_registry_find("--kissat") != NULL &&
+            cf_registry_find("--kissat")->status == CF_OPT_ACCEPTED,
+        "--kissat accepted (Phase 10b)");
+  CHECK(cf_registry_find("--kissat-wrapper") != NULL &&
+            cf_registry_find("--kissat-wrapper")->status == CF_OPT_ACCEPTED,
+        "--kissat-wrapper accepted (Phase 10b)");
   CHECK(cf_registry_find("--progress") != NULL &&
             cf_registry_find("--progress")->status == CF_OPT_ACCEPTED,
         "--progress accepted");

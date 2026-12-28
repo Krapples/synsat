@@ -466,10 +466,10 @@ endfunction()
 if(SYNSAT_BUILD_CLI)
 # Legacy C++ solver executable, opt-in only (SYNSAT_CPP_SOLVER, default
 # OFF): target synsat with output name synsat_cpp, so the default
-# synsat.exe is the C solver from cfull/. The satsuma/kissat packaging
-# below attaches POST_BUILD copy commands to this target (the synsat
-# must exist), so it is gated together with the program creation; all
-# other CLI programs (synsat_synth, checkers, tools) stay unconditional.
+# synsat.exe is the C solver from cfull/. The satsuma/kissat helper
+# packaging (Phase 10b) attaches POST_BUILD copy commands to the C exe
+# target synsat_cfull in cfull/CMakeLists.txt instead; all other CLI
+# programs (synsat_synth, checkers, tools) stay unconditional.
 if(SYNSAT_CPP_SOLVER)
 synsat_program(synsat cdcl/main.cpp)
 set_target_properties(synsat PROPERTIES OUTPUT_NAME synsat_cpp)
@@ -482,232 +482,7 @@ target_compile_definitions(synsat PRIVATE
 # target's link graph does not depend on that transitivity.
 target_link_libraries(synsat PRIVATE synsat_certificates)
 
-# --- satsuma packaging: copy the external satsuma helper beside synsat ---
-# The competitive auto-satsuma lane (and --symmetry) run an external
-# `satsuma fix` binary resolved at runtime beside the synsat executable
-# first (see resolve_satsuma in cdcl/main.cpp), then $SYNSAT_SATSUMA, then
-# PATH. A fresh build therefore needs the helper placed next to synsat;
-# copy it post-build so a fresh tree reproduces the measured numbers.
-#
-# Set SYNSAT_SATSUMA_EXE to the helper to package, e.g.
-#   -DSYNSAT_SATSUMA_EXE=<path-to-satsuma.exe>
-# When unset, try (in order):
-#   ${CMAKE_CURRENT_SOURCE_DIR}/../synsat-bench/bin/satsuma.exe
-#   ${CMAKE_CURRENT_SOURCE_DIR}/build/satsuma.exe
-#   ${CMAKE_BINARY_DIR}/satsuma.exe (single-config tree already seeded)
-# An explicit but missing/non-file value is authoritative: warn and do not
-# silently fall back to a different binary. If nothing is found, warn (not
-# fatal): the build succeeds but this tree has no beside-exe satsuma copy,
-# so the auto-satsuma lane is unavailable unless $SYNSAT_SATSUMA/PATH
-# resolves at runtime. The beside-exe copy shadows $SYNSAT_SATSUMA at
-# runtime (beside-exe is resolved first); pass --satsuma PATH to override,
-# or delete the copy. Clear with -DSYNSAT_SATSUMA_EXE= (empty) and
-# reconfigure to return to auto-discovery.
-set(SYNSAT_SATSUMA_EXE "" CACHE FILEPATH
-    "External satsuma helper copied beside synsat after build (empty = auto-discover ../synsat-bench/bin, then build/satsuma.exe)")
-if(WIN32)
-  set(_synsat_satsuma_name "satsuma.exe")
-else()
-  set(_synsat_satsuma_name "satsuma")
-endif()
-set(_synsat_satsuma_resolved "")
-if(SYNSAT_SATSUMA_EXE)
-  get_filename_component(_synsat_satsuma_candidate "${SYNSAT_SATSUMA_EXE}"
-    ABSOLUTE BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
-  if(EXISTS "${_synsat_satsuma_candidate}" AND NOT IS_DIRECTORY "${_synsat_satsuma_candidate}")
-    set(_synsat_satsuma_resolved "${_synsat_satsuma_candidate}")
-  else()
-    message(WARNING
-      "SYNSAT_SATSUMA_EXE is set to '${SYNSAT_SATSUMA_EXE}' but it does not exist "
-      "(or is a directory); no satsuma will be copied beside synsat and the "
-      "competitive auto-satsuma lane will be unavailable in this build tree "
-      "unless $SYNSAT_SATSUMA or PATH resolves satsuma at runtime. "
-      "Build continues without the satsuma lane.")
-  endif()
-else()
-  foreach(_synsat_satsuma_try
-      "${CMAKE_CURRENT_SOURCE_DIR}/../synsat-bench/bin/${_synsat_satsuma_name}"
-      "${CMAKE_CURRENT_SOURCE_DIR}/build/${_synsat_satsuma_name}"
-      "${CMAKE_BINARY_DIR}/${_synsat_satsuma_name}")
-    if(NOT _synsat_satsuma_resolved AND EXISTS "${_synsat_satsuma_try}"
-       AND NOT IS_DIRECTORY "${_synsat_satsuma_try}")
-      get_filename_component(_synsat_satsuma_resolved "${_synsat_satsuma_try}" ABSOLUTE)
-    endif()
-  endforeach()
-  if(NOT _synsat_satsuma_resolved)
-    message(WARNING
-      "No satsuma helper found to copy beside synsat (tried "
-      "../synsat-bench/bin/${_synsat_satsuma_name}, build/${_synsat_satsuma_name}, "
-      "and the build tree); the competitive auto-satsuma lane will be "
-      "unavailable in this build tree unless $SYNSAT_SATSUMA or PATH "
-      "resolves satsuma at runtime. Set SYNSAT_SATSUMA_EXE to a satsuma "
-      "executable to package it. Build continues without the satsuma lane.")
-  endif()
-endif()
-if(_synsat_satsuma_resolved)
-  file(SHA256 "${_synsat_satsuma_resolved}" _synsat_satsuma_sha256)
-  if(NOT CMAKE_CONFIGURATION_TYPES
-     AND _synsat_satsuma_resolved STREQUAL "${CMAKE_BINARY_DIR}/${_synsat_satsuma_name}")
-    message(STATUS
-      "SYNSAT_SATSUMA_EXE: '${_synsat_satsuma_resolved}' (sha256 "
-      "${_synsat_satsuma_sha256}, satsuma 1.4 MIT, see THIRD_PARTY_NOTICES.md) "
-      "is already beside synsat; not copying onto itself.")
-    # The helper is already packaged (pre-seeded build tree): still copy
-    # the MIT notices beside synsat so the bundle is not silently
-    # un-noticed. Guarded on the notices file existing at configure time.
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/THIRD_PARTY_NOTICES.md")
-      add_custom_command(TARGET synsat POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${CMAKE_CURRENT_SOURCE_DIR}/THIRD_PARTY_NOTICES.md"
-                "$<TARGET_FILE_DIR:synsat>/THIRD_PARTY_NOTICES.md"
-        COMMENT "Packaging third-party notices beside synsat (MIT helpers: satsuma)"
-        VERBATIM)
-    endif()
-  else()
-    message(STATUS
-      "SYNSAT_SATSUMA_EXE: packaging '${_synsat_satsuma_resolved}' "
-      "(sha256 ${_synsat_satsuma_sha256}, satsuma 1.4 MIT, see THIRD_PARTY_NOTICES.md) "
-      "beside synsat as ${_synsat_satsuma_name}; "
-      "set SYNSAT_SATSUMA_EXE explicitly or clear it to change this.")
-    # Destination name is forced to the resolver's name, not the source
-    # basename, so a renamed source still lands where resolve_satsuma looks.
-    # THIRD_PARTY_NOTICES.md (MIT texts for satsuma/dejavu/tsl/kissat) is
-    # copied beside synsat alongside the helper, when it exists.
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/THIRD_PARTY_NOTICES.md")
-      add_custom_command(TARGET synsat POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${_synsat_satsuma_resolved}"
-                "$<TARGET_FILE_DIR:synsat>/${_synsat_satsuma_name}"
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${CMAKE_CURRENT_SOURCE_DIR}/THIRD_PARTY_NOTICES.md"
-                "$<TARGET_FILE_DIR:synsat>/THIRD_PARTY_NOTICES.md"
-        COMMENT "Packaging satsuma beside synsat: ${_synsat_satsuma_resolved} (sha256 ${_synsat_satsuma_sha256}), MIT notices in THIRD_PARTY_NOTICES.md"
-        VERBATIM)
-    else()
-      add_custom_command(TARGET synsat POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${_synsat_satsuma_resolved}"
-                "$<TARGET_FILE_DIR:synsat>/${_synsat_satsuma_name}"
-        COMMENT "Packaging satsuma beside synsat: ${_synsat_satsuma_resolved} (sha256 ${_synsat_satsuma_sha256})"
-        VERBATIM)
-    endif()
-  endif()
-endif()
-
-# --- kissat packaging: copy the external kissat helper beside synsat ---
-# The competitive kissat lane (see resolve_kissat in cdcl/main.cpp) runs an
-# external `kissat -q` binary resolved at runtime from an explicit
-# --kissat PATH first, then beside the synsat executable, then
-# $SYNSAT_KISSAT, then PATH. Mirror of the satsuma packaging above: copy
-# the helper post-build so a fresh tree reproduces the lane, sha256 in
-# the STATUS line, and a missing helper is a WARNING only (the build
-# succeeds; the lane is then unavailable in this tree unless resolution
-# succeeds at runtime). The kissat binary itself is NOT in this repo --
-# it is built externally (MinGW cross-build of kissat 4.0.4 with a small
-# #ifdef __MINGW32__ patch set; see third_party/README.md and the vendored
-# recipe third_party/kissat-4.0.4-mingw.patchset/cross6.sh) and passed in, e.g.
-#   -DSYNSAT_KISSAT_EXE=<path-to-kissat.exe>
-# When unset, try (in order):
-#   ${CMAKE_CURRENT_SOURCE_DIR}/../synsat-bench/bin/kissat.exe
-#   ${CMAKE_CURRENT_SOURCE_DIR}/build/kissat.exe
-#   ${CMAKE_BINARY_DIR}/kissat.exe (single-config tree already seeded)
-# An explicit but missing/non-file value is authoritative: warn and do
-# not silently fall back to a different binary. The beside-exe copy
-# shadows $SYNSAT_KISSAT at runtime (explicit --kissat wins over both);
-# pass --kissat PATH to override, or delete the copy. Clear with
-# -DSYNSAT_KISSAT_EXE= (empty) and reconfigure to return to
-# auto-discovery. SYNSAT_NO_KISSAT_LANE=1 disables the lane at runtime.
-set(SYNSAT_KISSAT_EXE "" CACHE FILEPATH
-    "External kissat helper copied beside synsat after build (empty = auto-discover ../synsat-bench/bin, then build/kissat.exe)")
-if(WIN32)
-  set(_synsat_kissat_name "kissat.exe")
-else()
-  set(_synsat_kissat_name "kissat")
-endif()
-set(_synsat_kissat_resolved "")
-if(SYNSAT_KISSAT_EXE)
-  get_filename_component(_synsat_kissat_candidate "${SYNSAT_KISSAT_EXE}"
-    ABSOLUTE BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
-  if(EXISTS "${_synsat_kissat_candidate}" AND NOT IS_DIRECTORY "${_synsat_kissat_candidate}")
-    set(_synsat_kissat_resolved "${_synsat_kissat_candidate}")
-  else()
-    message(WARNING
-      "SYNSAT_KISSAT_EXE is set to '${SYNSAT_KISSAT_EXE}' but it does not exist "
-      "(or is a directory); no kissat will be copied beside synsat and the "
-      "competitive kissat lane will be unavailable in this build tree "
-      "unless $SYNSAT_KISSAT or PATH resolves kissat at runtime. "
-      "Build continues without the kissat lane.")
-  endif()
-else()
-  foreach(_synsat_kissat_try
-      "${CMAKE_CURRENT_SOURCE_DIR}/../synsat-bench/bin/${_synsat_kissat_name}"
-      "${CMAKE_CURRENT_SOURCE_DIR}/build/${_synsat_kissat_name}"
-      "${CMAKE_BINARY_DIR}/${_synsat_kissat_name}")
-    if(NOT _synsat_kissat_resolved AND EXISTS "${_synsat_kissat_try}"
-       AND NOT IS_DIRECTORY "${_synsat_kissat_try}")
-      get_filename_component(_synsat_kissat_resolved "${_synsat_kissat_try}" ABSOLUTE)
-    endif()
-  endforeach()
-  if(NOT _synsat_kissat_resolved)
-    message(WARNING
-      "No kissat helper found to copy beside synsat (tried "
-      "../synsat-bench/bin/${_synsat_kissat_name}, build/${_synsat_kissat_name}, "
-      "and the build tree); the competitive kissat lane will be "
-      "unavailable in this build tree unless $SYNSAT_KISSAT or PATH "
-      "resolves kissat at runtime. Set SYNSAT_KISSAT_EXE to a kissat "
-      "executable to package it. Build continues without the kissat lane.")
-  endif()
-endif()
-if(_synsat_kissat_resolved)
-  file(SHA256 "${_synsat_kissat_resolved}" _synsat_kissat_sha256)
-  if(NOT CMAKE_CONFIGURATION_TYPES
-     AND _synsat_kissat_resolved STREQUAL "${CMAKE_BINARY_DIR}/${_synsat_kissat_name}")
-    message(STATUS
-      "SYNSAT_KISSAT_EXE: '${_synsat_kissat_resolved}' (sha256 "
-      "${_synsat_kissat_sha256}, kissat 4.0.4 MIT, see THIRD_PARTY_NOTICES.md) "
-      "is already beside synsat; not copying onto itself.")
-    # The helper is already packaged (pre-seeded build tree): still copy
-    # the MIT notices beside synsat so the bundle is not silently
-    # un-noticed. Guarded on the notices file existing at configure time.
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/THIRD_PARTY_NOTICES.md")
-      add_custom_command(TARGET synsat POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${CMAKE_CURRENT_SOURCE_DIR}/THIRD_PARTY_NOTICES.md"
-                "$<TARGET_FILE_DIR:synsat>/THIRD_PARTY_NOTICES.md"
-        COMMENT "Packaging third-party notices beside synsat (MIT helpers: kissat)"
-        VERBATIM)
-    endif()
-  else()
-    message(STATUS
-      "SYNSAT_KISSAT_EXE: packaging '${_synsat_kissat_resolved}' "
-      "(sha256 ${_synsat_kissat_sha256}, kissat 4.0.4 MIT, see THIRD_PARTY_NOTICES.md) "
-      "beside synsat as ${_synsat_kissat_name}; "
-      "set SYNSAT_KISSAT_EXE explicitly or clear it to change this.")
-    # Destination name is forced to the resolver's name, not the source
-    # basename, so a renamed source still lands where resolve_kissat looks.
-    # THIRD_PARTY_NOTICES.md (MIT texts for satsuma/dejavu/tsl/kissat) is
-    # copied beside synsat alongside the helper, when it exists.
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/THIRD_PARTY_NOTICES.md")
-      add_custom_command(TARGET synsat POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${_synsat_kissat_resolved}"
-                "$<TARGET_FILE_DIR:synsat>/${_synsat_kissat_name}"
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${CMAKE_CURRENT_SOURCE_DIR}/THIRD_PARTY_NOTICES.md"
-                "$<TARGET_FILE_DIR:synsat>/THIRD_PARTY_NOTICES.md"
-        COMMENT "Packaging kissat beside synsat: ${_synsat_kissat_resolved} (sha256 ${_synsat_kissat_sha256}), MIT notices in THIRD_PARTY_NOTICES.md"
-        VERBATIM)
-    else()
-      add_custom_command(TARGET synsat POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${_synsat_kissat_resolved}"
-                "$<TARGET_FILE_DIR:synsat>/${_synsat_kissat_name}"
-        COMMENT "Packaging kissat beside synsat: ${_synsat_kissat_resolved} (sha256 ${_synsat_kissat_sha256})"
-        VERBATIM)
-    endif()
-  endif()
-endif()
-endif()  # SYNSAT_CPP_SOLVER: synsat program + satsuma/kissat packaging above
+endif()  # SYNSAT_CPP_SOLVER: synsat program above
 
 synsat_program(synsat_synth synthesis/synthesis_cli.cpp)
 synsat_program(drup_check certificates/drup_check_main.cpp)
@@ -811,6 +586,15 @@ if(SYNSAT_CFULL)
   add_subdirectory(cfcert)
   add_subdirectory(csynth)
 endif()
+
+# Phase 10b: the satsuma/kissat helper-packaging blocks that used to
+# attach POST_BUILD copies to the legacy C++ synsat target now live in
+# cfull/CMakeLists.txt beside the synsat_cfull target they copy to
+# (add_custom_command(TARGET ...) must run in the target's own
+# directory; synsat_cfull is created by add_subdirectory(cfull), so a
+# root-scope attach is a configure error). The cache variables
+# (SYNSAT_SATSUMA_EXE/SYNSAT_KISSAT_EXE), auto-discovery, warnings and
+# copy destinations are unchanged.
 
 include(CTest)
 
