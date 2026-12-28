@@ -10,38 +10,64 @@
  * (Phase 9, cf_inprocess.c) are present; xor/competitive transforms
  * live in their own TUs (rejected flags stay rejected in cf_main).
  *
- * CONCURRENCY CONTRACT (cfull-contract item D, 2026-12-27): cfull_lib does
- * NOT support simultaneous independent solves within one process. A single
- * CfSolver must not be driven concurrently from multiple threads, and two
- * CfSolvers must not be solved concurrently in one process. Process-level
- * parallelism (one solver per process) is unaffected and is the supported
- * model; the CLI (synsat_cfull) is single-solver-per-process by
- * construction. Shared mutable state found by audit (file:line as of this
- * contract; re-audit after refactors):
- *   - cf_solver.c:311 g_sort_ctx: the qsort comparator context pointer.
- *     Comparators cf_cmp_stamp (cf_solver.c:312), cf_cmp_int_worse
- *     (cf_solver.c:2226) and cf_cmp_activity_var (cf_solver.c:2242)
- *     read it. Call sites save/restore it around qsort
- *     (cf_solver.c:318-321, 2269-2273, 2488-2491). The save/restore
- *     pattern assumes no interleaving: a concurrent sort on another
- *     solver, or a nested sort, corrupts the context mid-comparison.
+ * CONCURRENCY CONTRACT (cfull-contract item D, 2026-12-27; Phase 11
+ * reentrancy refactor, plan R3 option (a)): independent CfSolvers MAY
+ * be solved concurrently from different threads in one process (one
+ * owning thread per solver at a time; see test_cf_thread). A single
+ * CfSolver must still not be driven concurrently from multiple
+ * threads, with two sanctioned exceptions that touch only its atomic
+ * interrupted flag: cf_solver_interrupt / cf_clear_interrupt may be
+ * called from another thread (the cf_main watchdog pattern), and
+ * allocations behind the cfp_* pointers below must not be repointed
+ * concurrently. The CLI (synsat_cfull) remains single-solver by
+ * construction. Shared process state after the Phase 11 audit
+ * (file:line as of this contract; re-audit after refactors):
+ *   - cf_solver.c:373 g_sort_ctx (comparators cf_cmp_stamp:374,
+ *     cf_cmp_int_worse:2914, cf_cmp_activity_var:2930; save/set/restore
+ *     at 380-383, 2957-2961, 3221-3224) and the four cf_inprocess.c
+ *     sort contexts g_ip_sort_ctx:289, g_ip_occ:298, g_ip_order:313,
+ *     g_ip_elim_cost:942 are thread-local: the save/modify/restore
+ *     nesting is preserved per thread and concurrent sorts on
+ *     different solvers cannot swap contexts. All affected
+ *     comparators are total orders with unique-id tie-breaks, and
+ *     the libc qsort is unchanged, so single-threaded results are
+ *     bit-identical (see the Phase 11 report for the full audit).
  *   - cf_vec.h:30-32 cfp_malloc/cfp_calloc/cfp_realloc: process-global
- *     allocator function pointers (defined cf_solver.c:35-37). Repointing
- *     them (the OOM-injection test does) is process-global and must not
- *     race with any concurrent solve.
- *   - cf_solver.c:1771-1772: cf_dwarf_toggles lazy env caches (function-
- *     local statics state/exact_v/cheap_v), initialized unsynchronized on
- *     first use; concurrent first calls race on the cache writes (values
- *     derive from the same environment, but the race is not sanctioned).
- *   - cf_solver.c:46: cf_now_ns QueryPerformanceFrequency cache
- *     (function-local static, Windows only), same lazy-init pattern.
+ *     allocator function pointers (defined cf_solver.c:38-40).
+ *     Freeze-after-init contract: install any replacement allocator
+ *     before the first concurrent use and never repoint while a
+ *     solve/create is in flight on any thread. The production
+ *     defaults are never repointed; the OOM-injection tests repoint
+ *     single-threaded only (grandfathered, not a supported pattern
+ *     under concurrency).
+ *   - cf_solver.c cf_dwarf_toggles (env caches, now packed bits
+ *     behind an atomic published flag) and cf_now_ns QPF cache
+ *     (Windows, CAS-published): thread-safe lazy init, plus
+ *     pre-initialization on every cf_new. POSIX cf_now_ns is
+ *     stateless (clock_gettime).
  *   - cf_tempfile.c:66/68: temp-file uniqueness counter (Interlocked /
- *     _Atomic fetch-add): thread-safe by construction and shareable, but
- *     still process-global sequence state across solvers.
- *   - cf_main.c:84: CLI-only "dense-cap noted" one-shot flag (function-
- *     local static in cf_on_header); unreachable from library embeds.
- * Immutable after this contract: cf_decompress.c:41 cf_crc32_table is
- * static const (compile-time table; no runtime build or guard remains).
+ *     _Atomic fetch-add): thread-safe by construction and shareable
+ *     across solvers; verified atomic-safe in the Phase 11 audit, no
+ *     change made.
+ *   - cf_main.c:110 "dense-cap noted" flag and the tracked-temp
+ *     paths at cf_main.c:264-266: CLI-exe-only statics, unreachable
+ *     from library embeds; the CLI drives one solver per process.
+ *   - RESIDUAL (cfcert lane, not fixed in Phase 11 because cfcert/
+ *     was out of lane): cfcert/cf_farkas.c, compiled into cfull_lib
+ *     for the --diagnose Farkas scout, keeps process-global sort
+ *     contexts cf_sort_ctx_lits:348 and cf_weighted_sort_adj:2295
+ *     (plus dead cf_group_front_ctx:4296). Concurrent Farkas
+ *     detector/diagnose calls are therefore NOT yet supported;
+ *     plain concurrent solves never reach them. cfcert/cf_util.c
+ *     QPF lazy caches (cfcert_now_ns:187, cfcert_now_ms:208) have the
+ *     old benign-value Windows lazy-init pattern (POSIX stateless):
+ *     concurrent first checker-clock calls on Windows race on the
+ *     cache writes until the cfcert lane applies the same
+ *     CAS/pre-init fix.
+ * Immutable: cf_decompress.c:46 cf_crc32_table and every other
+ * static const table in cfull_lib TUs (cf_mt64, cf_sha256,
+ * cf_lp_guide epsilons, cf_registry in the exe) are compile-time
+ * constants with no runtime writes.
  * Environment variables are read via getenv/_dupenv_s (dwarf toggles,
  * SYNSAT_MAX_DECOMPRESSED_BYTES); mutating the process environment
  * concurrently with solves is the caller's responsibility.
@@ -53,9 +79,7 @@
  * only: the setter is called by the owning thread before solve, the
  * observer runs on the solver thread with a by-value snapshot, and no
  * other thread reads them (the --time-limit watchdog touches only the
- * atomic interrupted flag).
- * No reentrancy refactor is planned; embedders needing parallelism run
- * one process per solver. */
+ * atomic interrupted flag). */
 #ifndef CFULL_CF_SOLVER_H
 #define CFULL_CF_SOLVER_H
 

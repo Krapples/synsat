@@ -60,6 +60,7 @@ add_library(cfull_lib STATIC
   cf_sha256.c
   cf_decompress.c
   cf_tempfile.c
+  cf_thread.c
   cf_mt64.c
   cf_memory_info.c
   cf_external.c
@@ -127,6 +128,19 @@ endif()
 if(NOT MSVC)
   target_link_libraries(cfull_lib PUBLIC m)
 endif()
+# Phase 11 threading shim (cf_thread.c): Threads::Threads PUBLIC so
+# every cfull_lib consumer (synsat_cfull, the tests, standalone
+# embedders) links pthread where needed. The root build already ran
+# find_package(Threads REQUIRED) for synsat_core before this
+# add_subdirectory, so the find is guarded on target existence; a
+# standalone `cmake -S cfull` performs it here. On Windows the
+# imported target is a no-op link-wise (the CRT provides the thread
+# primitives _beginthreadex uses), matching the root synsat_core
+# linkage.
+if(NOT TARGET Threads::Threads)
+  find_package(Threads REQUIRED)
+endif()
+target_link_libraries(cfull_lib PUBLIC Threads::Threads)
 # IPO ON (cfull-diag gated fix, Temp/opencode/cfulldiag/report.md): with
 # IPO OFF the cross-TU helpers cf_literal_index_of/cf_solver_is_interrupted
 # stay real CALLs in cf_propagate's hot loop (asm-verified); IPO-on vs
@@ -141,7 +155,32 @@ else()
   target_compile_options(cfull_lib PRIVATE -std=c17 -Wall -Wextra -Werror)
 endif()
 
-add_executable(synsat_cfull cf_main.c)
+# Phase 12 --check-proof dispatch: the exe compiles the cfcert
+# dispatch helper + DRUP checker + LRUP checker TUs directly
+# (unrenamed), instead of linking cfcert_lib. Co-linking cfull_lib +
+# cfcert_lib in one binary is unsupported (Phase 5 divergence 2:
+# cf_cnf.c defines the cfp_* allocator globals cf_solver.c also
+# defines; cf_util/cf_dimacs objects exist in both archives), and
+# cfcert_lib does not exist yet when this directory is processed
+# (root order cfull -> cfcert), so a forward reference cannot work
+# either. This is the Phase 9 precedent applied to the exe: the
+# cfull_lib copies of cf_lrup.c (renamed cf_xgchk_*), cf_gf2dep.c
+# and cf_farkas.c stay as they are; this unrenamed cf_lrup.c copy
+# provides cf_check_lrup/cf_check_lrup_binary/cf_deadline_poll for
+# cf_check_proof.c + cf_drup.c under their original names (the
+# renamed copy's symbols are cf_xgchk_*, so nothing collides), the
+# cf_cnf_* link symbols come from cf_xor_gauss.c inside cfull_lib,
+# the cfcert_* helpers from the cf_util.c copy in cfull_lib, and
+# the Farkas checkers from the cf_farkas.c copy in cfull_lib.
+# Standalone `cmake -S cfull` keeps working: the sources are the
+# sibling ../cfcert/ files, exactly like the cfull_lib entries
+# above, in both build modes.
+add_executable(synsat_cfull cf_main.c
+  ../cfcert/cf_check_proof.c
+  ../cfcert/cf_drup.c
+  ../cfcert/cf_lrup.c
+)
+target_include_directories(synsat_cfull PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../cfcert)
 target_link_libraries(synsat_cfull PRIVATE cfull_lib)
 # Real --version (Phase 2b): mirror the root C++ synsat target's defines
 # (root CMakeLists.txt SYNSAT_PROJECT_VERSION/SYNSAT_GIT_HASH/
@@ -503,6 +542,15 @@ if(BUILD_TESTING)
     INTERPROCEDURAL_OPTIMIZATION OFF
   )
   add_test(NAME test_cf_incremental COMMAND test_cf_incremental)
+  # Phase 11 threading foundation: cf_thread shim basics + concurrent
+  # independent solves vs sequential oracles (g_sort_ctx TLS).
+  add_executable(test_cf_thread tests/test_cf_thread.c)
+  target_link_libraries(test_cf_thread PRIVATE cfull_lib)
+  set_target_properties(test_cf_thread PROPERTIES
+    INTERPROCEDURAL_OPTIMIZATION OFF
+  )
+  add_test(NAME test_cf_thread COMMAND test_cf_thread)
+  set_tests_properties(test_cf_thread PROPERTIES TIMEOUT 300)
   add_executable(test_cf_registry tests/test_cf_registry.c)
   target_link_libraries(test_cf_registry PRIVATE cfull_lib)
   set_target_properties(test_cf_registry PROPERTIES

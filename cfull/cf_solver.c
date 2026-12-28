@@ -47,11 +47,18 @@ static const uint8_t CF_KMAX_USED = 31;
 
 uint64_t cf_now_ns(void) {
 #if defined(_WIN32)
-  static long long freq = 0;
+  /* Phase 11: thread-safe lazy QPF cache (was an unsynchronized
+   * function-local static). The first caller publishes via CAS;
+   * later callers take one atomic load. cf_new also pre-initializes
+   * (see there), so concurrent first solves never race the init. */
+  static volatile LONG64 freq_cache = 0;
+  LONG64 freq = InterlockedCompareExchange64(&freq_cache, 0, 0);
   if (freq == 0) {
     LARGE_INTEGER f;
+    LONG64 prev;
     QueryPerformanceFrequency(&f);
-    freq = f.QuadPart;
+    prev = InterlockedCompareExchange64(&freq_cache, f.QuadPart, 0);
+    freq = prev != 0 ? prev : f.QuadPart;
   }
   LARGE_INTEGER now;
   QueryPerformanceCounter(&now);
@@ -345,7 +352,25 @@ static void cf_vmtf_note_unassigned(CfSolver* s, int32_t variable) {
       s->vmtf_stamp.data[variable] > s->vmtf_stamp.data[s->vmtf_search])
     s->vmtf_search = variable;
 }
-static CfSolver* g_sort_ctx = NULL;
+/* Phase 11 reentrancy (plan R3 option (a), thread-local variant):
+ * the qsort comparator context is thread-local instead of a plain
+ * process global, keeping the existing save/set/restore call sites
+ * (and their nesting semantics) verbatim per thread. Chosen over a
+ * context-carrying sort portability layer (MSVC _qsort_s vs glibc
+ * qsort_r vs BSD/macOS qsort_r argument-order variants): it keeps
+ * the libc qsort + comparators byte-for-byte, so single-threaded
+ * output is identical by construction (all three comparators are
+ * total orders with unique-id tie-breaks -- cf_cmp_stamp stamps are
+ * unique per ensured variable -- so even the sorted result does not
+ * depend on the sort algorithm), and it costs no comparator
+ * indirection. __declspec(thread) on Windows (MSVC/clang-cl/MinGW),
+ * _Thread_local elsewhere. */
+#if defined(_WIN32)
+#define CF_SOLVER_THREAD_LOCAL __declspec(thread)
+#else
+#define CF_SOLVER_THREAD_LOCAL _Thread_local
+#endif
+static CF_SOLVER_THREAD_LOCAL CfSolver* g_sort_ctx = NULL;
 static int cf_cmp_stamp(const void* a, const void* b) {
   int32_t x = *(const int32_t*)a, y = *(const int32_t*)b;
   uint64_t sx = g_sort_ctx->vmtf_stamp.data[x], sy = g_sort_ctx->vmtf_stamp.data[y];
@@ -2367,44 +2392,90 @@ static bool cf_literal_redundant(CfSolver* s, int32_t root, uint32_t abstract_le
   return true;
 }
 
-static void cf_dwarf_toggles(bool* exact_levels, bool* cheap_first) {
-  static int state = -1;
-  static bool exact_v = false, cheap_v = false;
-  if (state < 0) {
-    const char* names[2] = {"SYNSAT_DWARF_EXACT", "SYNSAT_DWARF_CHEAP_FIRST"};
-    bool* outs[2] = {&exact_v, &cheap_v};
-    for (int k = 0; k < 2; k++) {
-      char* raw = NULL;
+/* Env-derived toggle values, computed into locals (no statics). */
+static void cf_dwarf_compute(bool* exact_out, bool* cheap_out) {
+  const char* names[2] = {"SYNSAT_DWARF_EXACT", "SYNSAT_DWARF_CHEAP_FIRST"};
+  bool* outs[2] = {exact_out, cheap_out};
+  *exact_out = false;
+  *cheap_out = false;
+  for (int k = 0; k < 2; k++) {
+    char* raw = NULL;
 #if defined(_WIN32)
-      size_t sz = 0;
+    size_t sz = 0;
 #endif
-      bool has = false;
+    bool has = false;
 #if defined(_WIN32)
-      has = (_dupenv_s(&raw, &sz, names[k]) == 0 && raw != NULL);
+    has = (_dupenv_s(&raw, &sz, names[k]) == 0 && raw != NULL);
 #else
-      const char* e = getenv(names[k]);
-      has = e != NULL;
-      raw = e ? (char*)e : NULL;
+    const char* e = getenv(names[k]);
+    has = e != NULL;
+    raw = e ? (char*)e : NULL;
 #endif
-      if (has && raw) {
-        char buf[32];
-        size_t i = 0;
-        for (; raw[i] && i < sizeof(buf) - 1; i++) {
-          char c = raw[i];
-          if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
-          buf[i] = c;
-        }
-        buf[i] = '\0';
-        *outs[k] = strcmp(buf, "1") == 0 || strcmp(buf, "on") == 0 || strcmp(buf, "true") == 0;
+    if (has && raw) {
+      char buf[32];
+      size_t i = 0;
+      for (; raw[i] && i < sizeof(buf) - 1; i++) {
+        char c = raw[i];
+        if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+        buf[i] = c;
       }
-#if defined(_WIN32)
-      free(raw);
-#endif
+      buf[i] = '\0';
+      *outs[k] = strcmp(buf, "1") == 0 || strcmp(buf, "on") == 0 || strcmp(buf, "true") == 0;
     }
-    state = 1;
+#if defined(_WIN32)
+    free(raw);
+#endif
   }
-  *exact_levels = exact_v;
-  *cheap_first = cheap_v;
+}
+
+/* Phase 11: thread-safe published cache (was unsynchronized lazy
+ * statics). Concurrent first callers may each compute the same
+ * env-derived values (the environment must not be mutated
+ * concurrently, per the header contract) and publish identical
+ * packed bits through atomics; readers pair an acquire load of the
+ * state with the packed bits stored before the release store. A
+ * racing caller returns its own computed locals, which equal the
+ * published bits under the contract. cf_new pre-initializes too. */
+static void cf_dwarf_toggles(bool* exact_levels, bool* cheap_first) {
+#if defined(_WIN32)
+  static volatile long dwarf_state = 0; /* 0 = unpublished, 1 = published */
+  static volatile long dwarf_packed = 0; /* bit0 exact, bit1 cheap */
+  if (InterlockedCompareExchange(&dwarf_state, 0, 0) == 0) {
+    bool exact_v = false, cheap_v = false;
+    long packed;
+    cf_dwarf_compute(&exact_v, &cheap_v);
+    packed = (exact_v ? 1 : 0) | (cheap_v ? 2 : 0);
+    InterlockedExchange(&dwarf_packed, packed);
+    InterlockedExchange(&dwarf_state, 1);
+    *exact_levels = exact_v;
+    *cheap_first = cheap_v;
+    return;
+  }
+  {
+    long packed = InterlockedCompareExchange(&dwarf_packed, 0, 0);
+    *exact_levels = (packed & 1) != 0;
+    *cheap_first = (packed & 2) != 0;
+  }
+#else
+  static _Atomic int dwarf_state = 0;
+  static _Atomic int dwarf_packed = 0;
+  if (atomic_load_explicit(&dwarf_state, memory_order_acquire) == 0) {
+    bool exact_v = false, cheap_v = false;
+    int packed;
+    cf_dwarf_compute(&exact_v, &cheap_v);
+    packed = (exact_v ? 1 : 0) | (cheap_v ? 2 : 0);
+    atomic_store_explicit(&dwarf_packed, packed, memory_order_relaxed);
+    atomic_store_explicit(&dwarf_state, 1, memory_order_release);
+    *exact_levels = exact_v;
+    *cheap_first = cheap_v;
+    return;
+  }
+  {
+    int packed = atomic_load_explicit(&dwarf_packed, memory_order_acquire);
+    *exact_levels = (packed & 1) != 0;
+    *cheap_first = (packed & 2) != 0;
+  }
+#endif
 }
 
 static bool cf_minimize_learned_clause(CfSolver* s, CfIntVec* learned) {
@@ -4831,6 +4902,18 @@ CfSolver* cf_new(void) {
   s->vivify_ignore_ref = UINT32_MAX;
   s->inprocess_interval = 4000; /* synsat.hpp:1026 */
   s->literal_marks.len = 0;
+  /* Phase 11: pre-initialize the process-lazy caches (QPF frequency,
+   * dwarf env toggles) on the creating thread. Both inits are also
+   * thread-safe under concurrent first use (see cf_now_ns /
+   * cf_dwarf_toggles); this just makes the common embedding pattern
+   * (create on the owner thread, then fan out) take the fast path
+   * from the first concurrent solve. No cfp_* allocation happens
+   * here, so OOM-injection counting is unaffected. */
+  {
+    bool dwarf_exact = false, dwarf_cheap = false;
+    (void)cf_now_ns();
+    cf_dwarf_toggles(&dwarf_exact, &dwarf_cheap);
+  }
   return s;
 }
 

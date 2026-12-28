@@ -30,6 +30,19 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* Phase 11 reentrancy (same decision as cf_solver.c g_sort_ctx):
+ * the vivify/subsume/eliminate qsort comparator contexts below are
+ * thread-local, preserving the save/set/restore nesting per thread
+ * so independent solvers with inprocessing on can run concurrently.
+ * All four comparators are total orders (unique-id tie-breaks), and
+ * the libc qsort is unchanged, so single-threaded output is
+ * identical. */
+#if defined(_WIN32)
+#define CF_IP_THREAD_LOCAL __declspec(thread)
+#else
+#define CF_IP_THREAD_LOCAL _Thread_local
+#endif
+
 enum {
   CF_IP_K_INTERRUPTED = -2,
   CF_IP_ELIM_OCC_LIMIT = 100,
@@ -273,7 +286,7 @@ done:
 }
 
 /* ---------- vivify_clauses (inprocess.cpp:266-479) ---------- */
-static CfSolver* g_ip_sort_ctx = NULL;
+static CF_IP_THREAD_LOCAL CfSolver* g_ip_sort_ctx = NULL;
 static int ip_cmp_vivify_learned(const void* a, const void* b) {
   int32_t x = *(const int32_t*)a, y = *(const int32_t*)b;
   const CfClause* cx = &g_ip_sort_ctx->clauses[x];
@@ -282,7 +295,7 @@ static int ip_cmp_vivify_learned(const void* a, const void* b) {
   if (cx->size != cy->size) return cx->size < cy->size ? -1 : 1;
   return x < y ? -1 : x > y ? 1 : 0;
 }
-static const uint32_t* g_ip_occ = NULL;
+static CF_IP_THREAD_LOCAL const uint32_t* g_ip_occ = NULL;
 static int ip_lit_cmp_occ(int32_t a, int32_t b) {
   uint32_t oa = g_ip_occ[cf_literal_index_of(a)];
   uint32_t ob = g_ip_occ[cf_literal_index_of(b)];
@@ -297,7 +310,7 @@ typedef struct {
   const size_t* starts;
   const uint32_t* occ;
 } IpVivifyOrderCtx;
-static IpVivifyOrderCtx* g_ip_order = NULL;
+static CF_IP_THREAD_LOCAL IpVivifyOrderCtx* g_ip_order = NULL;
 static int ip_cmp_order(const void* a, const void* b) {
   int32_t pa = *(const int32_t*)a, pb = *(const int32_t*)b;
   const IpVivifyOrderCtx* ctx = g_ip_order;
@@ -926,7 +939,7 @@ static int ip_cmp_int_plain_ip(const void* a, const void* b) {
   int32_t x = *(const int32_t*)a, y = *(const int32_t*)b;
   return x < y ? -1 : x > y ? 1 : 0;
 }
-static const uint64_t* g_ip_elim_cost = NULL;
+static CF_IP_THREAD_LOCAL const uint64_t* g_ip_elim_cost = NULL;
 static int ip_cmp_elim_cost(const void* a, const void* b) {
   int32_t x = *(const int32_t*)a, y = *(const int32_t*)b;
   uint64_t cx = g_ip_elim_cost[x], cy = g_ip_elim_cost[y];
