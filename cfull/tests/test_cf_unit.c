@@ -399,7 +399,7 @@ static void test_lazy_storage(void) {
     CHECK(s->core_seen.len == 0 && s->assumption_seen.len == 0,
           "stamps still absent after plain SAT core=%zu assump=%zu",
           s->core_seen.len, s->assumption_seen.len);
-    CHECK(s->level_seen.len < s->variable_count,
+    CHECK(s->level_seen.len < (size_t)s->variable_count,
           "level_seen depth-sized not var-sized len=%zu", s->level_seen.len);
     /* Late scope after a solve allocates the prefix once, gap defaults. */
     CHECK(cf_set_variable_scope(s, 1000, CF_ROLE_AUXILIARY, 9, 3) == CF_OK,
@@ -444,7 +444,7 @@ static void test_lazy_storage(void) {
     /* {-1} opens level 1; {-2} is already false there, so depth is 2. */
     CHECK(s->assumption_by_level.len == 2, "assumption_by_level depth-sized len=%zu",
           s->assumption_by_level.len);
-    CHECK(s->level_seen.len <= 3 && s->level_seen.len < s->variable_count,
+    CHECK(s->level_seen.len <= 3 && s->level_seen.len < (size_t)s->variable_count,
           "level_seen depth-sized len=%zu", s->level_seen.len);
     CHECK(s->assumption_core.len == 2, "core len=%zu", s->assumption_core.len);
     cf_free(s);
