@@ -1,0 +1,418 @@
+# freeze-manifest.txt - Phase 13.0 producer-golden freeze (pre-deletion
+# restore point). Follow-up to cfcert/tests/data/leap-manifest.txt, which
+# is retained verbatim (historical cube-leap freeze record).
+#
+# Recorded 2026-12-28 at HEAD 98b5e0ce468c09175125ba19df80a3678df47896
+# (Phase 12 census, "Add decision census SD0/GE and SOB arms in C").
+# Rollback anchor: branch `legacy/cpp-synsat`; restore-point SHA for the
+# pre-deletion C++ tree is the HEAD above. Reverting this slice deletes
+# this manifest + the NEW artifacts marked NEW below (data/docs only;
+# nothing built depends on it yet).
+#
+# Oracle build (generated before any rename, C++ still builds):
+#   .\build.ps1 -CppSolver -BuildDir build-oracle
+# (VS 2026 Community, MSVC 19.52, Release + Ninja; 112/112 ctest passed.
+# Two configure warnings only: no satsuma/kissat helper found beside the
+# solver in this build tree - the guarded lanes report unavailable.)
+# Generator exes below are the C++ oracle exes from that build unless a
+# row says "hand fixture" (no CLI emitter exists for that shape).
+#
+# Conventions (leap-manifest precedent): per artifact - checked-in path,
+# byte size, SHA-256 of the checked-in bytes, generator command line
+# (repo-relative paths, exe basename), generator exe name + SHA-256,
+# seed/flags. Text files are LF in git (* text=auto eol=lf in
+# .gitattributes); binary artifacts (.lbin/.lratb/.cube-lrupb) are
+# stored byte-exact. All artifacts <=256 KiB are checked in; larger
+# leap packages stay manifest-only (see leap-manifest.txt section).
+# Every hash below was re-computed from the checked-in file after
+# writing this manifest (verify script run 2026-12-28, 26/26 checker
+# expectations as expected - see Verification section).
+#
+# --- oracle exes at freeze time (build-oracle/) ---
+# synsat_cpp.exe bytes=1693696 sha256=a17196fdea27ec688bd8e5646216f88dd250e965592b22c1efa6a2065d164120
+# synsat_synth.exe bytes=1307648 sha256=26370e4bed0dc22a0139c2d6fd5365a084991ec0b2ba935b8b0b66b3cb17246d
+# drup_check.exe bytes=138752 sha256=a84a8b4b8857242efaca0a950b4092568cbe70d0bd2f29b6c555d0ef876367fe
+# lrup_check.exe bytes=129536 sha256=598cb10aebf83b287fd3ea124d34a7d2072f85bfbbb23e8097e9db591fc6bf2d
+# farkas_check.exe bytes=260608 sha256=142033bf11ac2c90c17c0891ff43abd49cca4d12c003cf5d9b800acb2768bc74
+# gf2_dep_check.exe bytes=81408 sha256=aa7f205bf49cb42364383a31675fe751f23da65ef9e0782216ba0f517a4bcad6
+# math_certificate.exe bytes=67584 sha256=129e11f1f9f5144f19d2e6c4a0b725f554f095b1693b34e6f56fcc8c0b317d9e
+# cube_certificate.exe bytes=184320 sha256=65c5996819a932ba76760a131d6a1cfa24f6fd4f791c913c2ec0ecff1c5d668a
+# lrup_binary.exe bytes=59392 sha256=51029f64b32cff8172fe6b4690dbee18355b60398b7c7fa29ca42a4993338a88
+# C exes in the same oracle build (cross-checks, not generators):
+# cfull/synsat_cfull.exe bytes=770048 sha256=3173ef66e3385856a737239ebb1069dac0106b00a11acb42d1d7a7eda70c093a
+# csynth/synsat_synth_c.exe bytes=764416 sha256=9a3ba780b1d3e8bd5308ffe0bca59fa4a9040c89a28448c41b516e7b96d25f91
+# cfcert/lrup_check_cf.exe bytes=42496 sha256=0f36432c1cb37eb7dfa516f3176f50e8875e28647e4a9a88096e6f243650471b
+# cfcert/drup_check_cf.exe bytes=49664 sha256=9c5012c6a9f03a598b902c1fba6caebd71f60f017491e4a3dccc2d01ec67ef30
+# cfcert/farkas_check_cf.exe bytes=130048 sha256=0d427c8d37b1b3104974ba227e2791279ec2b9605a9adca45f51bf3705be6ecf
+# cfcert/gf2_dep_check_cf.exe bytes=31232 sha256=ee003b76d2774445cd13e2fb55df7aed28d0746f866e68c0ef248d2fe3e50ce0
+# cfcert/math_certificate_cf.exe bytes=29184 sha256=fd4dd52250914c638b8c3fe737f4ec9368314e9b1ad15bb027be483f7c5c5460
+# cfcert/cube_certificate_cf.exe bytes=86016 sha256=a064671b764848d34b5bdecaa9503092d8ebf6923718fa4a8b2c3fc097c8f834
+#
+# --- gitignore coverage for NEW artifacts (lead: git add -f at landing) ---
+# .gitignore:32:*.cube-lrupb  tests/data/lrat_isa/xor3.k5.cube-lrupb
+# .gitignore:33:*.lrup       cfcert/tests/data/php65.lrup
+# .gitignore:33:*.lrup       cfcert/tests/data/xor_gauss.lrup
+# Not ignored: php65.drup, php65.lbin, xor_gauss.cnf, this manifest.
+# (.gitignore intentionally NOT edited in this slice.)
+#
+# ======================= DRUP text =======================
+# file=cfcert/tests/data/drup_xor.cnf (input fixture)
+# bytes=38 sha256=bdcfed14408fb3f368fe82437336d283a9dedc953677460e9c7317724c5e1e58
+# generator=hand fixture (2-var XOR CNF: 1 2 / 1 -2 / -1 2 / -1 -2)
+# verified_by=drup_check_cf (below)
+# file=cfcert/tests/data/drup_valid.drup
+# bytes=6 sha256=ed124fbf8ffd811c88b3cc955212778eacce7a20b83ad9c8e79a9729cfb9b0b9
+# generator=hand fixture ("1 0\n0\n"); no emitter exe
+# verified_by=drup_check_cf drup_xor.cnf drup_valid.drup -> rc0 ok/refuted
+# file=cfcert/tests/data/drup_invalid.drup
+# bytes=5 sha256=719aa89d1f2ab3b323fcfd273e78c23b6ec5dddacb479481a63d866666c36051
+# generator=hand negative fixture ("-2 0\n")
+# verified_by=drup_check_cf -> rc1 refuted:false
+# file=cfcert/tests/data/php65.drup  [NEW in 13.0]
+# bytes=2999 sha256=b7fd21d10e9bdce04eb8dcbdcbfe3c78321d9811c48cceab41f722d5e53a01d8
+# generator=synsat_cpp.exe --proof cfcert/tests/data/php65.drup --stats-json tests/data/lrat_isa/php65.cnf
+# generator_exe=synsat_cpp.exe sha256=a17196fdea27ec688bd8e5646216f88dd250e965592b22c1efa6a2065d164120
+# seed/flags=none (default single-thread plain solve; proof_trust_corpus gen-span-drup shape)
+# input=tests/data/lrat_isa/php65.cnf bytes=859 sha256=47153b8b34ca382de952e5148df104593e5578375b1365374e9c68d84733c69c
+# verified_by=drup_check_cf php65.cnf php65.drup -> rc0 ok/refuted (153 lemmas)
+#
+# ======================= LRUP text =======================
+# file=tests/data/lrat_isa/contradictory.cnf (input fixture)
+# bytes=19 sha256=ac42a371b5a124286c410ed5dfa2e3be7ee7d5b1feac6f08e7e1715f0c3669a8
+# generator=hand fixture ("p cnf 1 2 / 1 0 / -1 0")
+# file=tests/data/lrat_isa/valid.lrup
+# bytes=10 sha256=2e9bf73f333fd3624376d1eb676ce8d6240ba39924936c22bc1a522bfb01b8cc
+# generator=hand golden ("3 0 1 2 0\n" LRUP lemma with hint; binary twin valid.lratb;
+#   converter byte-exactness pinned by test_cfcert_lrup)
+# verified_by=lrup_check_cf contradictory.cnf valid.lrup -> rc0
+# file=tests/data/lrat_isa/invalid-hint.lrup
+# bytes=12 sha256=7fccf1b59b89af804ea2913a6e54571d7367014963043c7d400fb74523609b6e
+# generator=hand mutant of valid.lrup (hint slot 999)
+# verified_by=lrup_check_cf -> rc1 ok:false
+# file=cfcert/tests/data/php65.lrup  [NEW in 13.0; gitignore *.lrup, add -f]
+# bytes=9479 sha256=0cd592c173894d2ba82fbfd5418cb0a0eef27271bd5de8a40474cb42f77faab4
+# generator=synsat_cpp.exe --lrup cfcert/tests/data/php65.lrup tests/data/lrat_isa/php65.cnf
+# generator_exe=synsat_cpp.exe sha256=a17196fdea27ec688bd8e5646216f88dd250e965592b22c1efa6a2065d164120
+# seed/flags=none (proof_trust_corpus gen-span-lrup shape)
+# verified_by=lrup_check_cf php65.cnf php65.lrup -> rc0 ok/refuted (168 lemmas)
+# file=cfcert/tests/data/xor_gauss.cnf  [NEW in 13.0]
+# bytes=38 sha256=6f2f4a2d206b362400778206129c08896a5e4a2ba6db32c6fd62e2cddd361027
+# generator=proof_trust_corpus tier-xor CNF literal (1 -2 / -1 2 / 1 2 / -1 -2)
+# file=cfcert/tests/data/xor_gauss.lrup  [NEW in 13.0; gitignore *.lrup, add -f]
+# bytes=35 sha256=46607dc0c5e8a83315082e10ca6e3e2b14928a88b61378ebe22156f51c2b108b
+# generator=synsat_cpp.exe --xor-gauss --lrup cfcert/tests/data/xor_gauss.lrup --stats-json cfcert/tests/data/xor_gauss.cnf
+# generator_exe=synsat_cpp.exe sha256=a17196fdea27ec688bd8e5646216f88dd250e965592b22c1efa6a2065d164120
+# seed/flags=--xor-gauss (DEFINE+GAUSS LRUP builder shape; proof_trust tier-xor-gauss-lrup)
+# verified_by=lrup_check_cf xor_gauss.cnf xor_gauss.lrup -> rc0 ok/refuted
+# NOTE (not frozen as a file): proof_trust_corpus R11 gauss control
+# make_scaled_super(3) CNF+proof is a deterministic in-script Python
+# shape (no solver trajectory), regenerated at runtime by the script
+# itself, which survives deletion unchanged. No exe, no frozen bytes.
+#
+# ======================= LRUP binary =======================
+# file=tests/data/lrat_isa/valid.lratb
+# bytes=6 sha256=8cd7608dabe9d3657bb3270cd5a679a5b006f753f4eaf378ab90e9f7dc279370
+# generator=hand golden (binary encoding of valid.lrup; test_cfcert_lrup converter pin)
+# verified_by=lrup_check_cf --binary contradictory.cnf valid.lratb -> rc0
+# file=tests/data/lrat_isa/invalid-hint.lratb
+# bytes=7 sha256=0d7455bfbfd180021cadca4eade1b3fdf1967159df83a8ce52b5295fc2cf0ba3
+# generator=hand mutant of valid.lratb (corrupt hint)
+# verified_by=lrup_check_cf --binary -> rc1 ok:false
+# file=cfcert/tests/data/lrat_corrupt.lratb
+# bytes=6 sha256=176ff25b4df2dce2dcc416366e4e5decff7d7413c2a8baa3b3d7f34a8dae04a2
+# generator=derived from valid.lratb (byte flips; cfcert/tests/lrat_cli.cmake header)
+# verified_by=lrup_check_cf --binary -> rc1 ok:false
+# file=cfcert/tests/data/lrat_trunc.lratb
+# bytes=2 sha256=be009176304dc3057bc4b3ddfdccf6820bab8cffa98f5d894426920a96b0b25a
+# generator=derived from valid.lratb (first 2 bytes)
+# verified_by=lrup_check_cf --binary -> rc1 ok:false
+# file=cfcert/tests/data/php65.lbin  [NEW in 13.0]
+# bytes=4316 sha256=58ce5719d942d4f4d68d3f9d989a5ce835e16b9cb017cfae7eed0778a575f986
+# generator=synsat_cpp.exe --lrup-binary cfcert/tests/data/php65.lbin tests/data/lrat_isa/php65.cnf
+# generator_exe=synsat_cpp.exe sha256=a17196fdea27ec688bd8e5646216f88dd250e965592b22c1efa6a2065d164120
+# seed/flags=none (proof_trust_corpus gen-span-lbin shape; .lbin extension is not gitignored)
+# verified_by=lrup_check_cf --binary php65.cnf php65.lbin -> rc0 ok/refuted
+#
+# ======================= Cube packages =======================
+# file=tests/data/lrat_isa/cubes-valid.cube-lrup
+# bytes=355 sha256=d66ef40ea322a897a636aa6997697292f6c1e79131d2d7d7df89a88f6b746c25
+# generator=hand text cube-LRUP-1 package (4 cubes, test_cfcert_cube goldens)
+# verified_by=cube_certificate_cf -> rc0 verified covered_cubes=4
+# file=tests/data/lrat_isa/cubes-invalid-hint.cube-lrup
+# bytes=357 sha256=31fe87ce943109cdc03339ca77427115d776f563ab968dfab43127ab377746d4
+# generator=hand mutant of cubes-valid (bad hint)
+# verified_by=cube_certificate_cf -> rc1
+# file=cfcert/tests/data/leap-xor3.k5.cube-lrupb.bin
+# bytes=112320 sha256=6e8b4b8fc820321abffab6fcbce239a4c8b775bd7e562c5632e3b3a02e5b8a6e
+# generator=C++ synsat_synth cube-LRUP output, XOR3 k=5, 335 cubes solved /
+#   333 covered. Exact original synth command not preserved - see
+#   leap-manifest.txt XOR3 section (checked-in bytes are authoritative).
+# verified_by=cube_certificate.exe (C++) rc0 AND cube_certificate_cf.exe rc0,
+#   both {"verified":true,"covered_cubes":333}
+# file=tests/data/lrat_isa/xor3.k5.cube-lrupb  [NEW in 13.0; gitignore *.cube-lrupb, add -f]
+# bytes=106647 sha256=5c5cb62502a41c4a0bdd175fb9461bb4c21f54392ad918422de575b27a850618
+# generator=synsat_synth.exe --n 3 --tt 96 --start 5 --max 5 --cubes 4 --lrup-binary-prefix <prefix>
+#   (output <prefix>.k5.cube-lrupb; exact tests/lrat_isa_cube_roundtrip.cmake command)
+# generator_exe=synsat_synth.exe sha256=26370e4bed0dc22a0139c2d6fd5365a084991ec0b2ba935b8b0b66b3cb17246d
+# seed/flags=--cubes 4 (default depth/seed; cubes_solved=335 covered=333;
+#   bytes differ from leap package above - parallel part scheduling, cf.
+#   leap-manifest regeneration caveat; frozen bytes here are authoritative)
+# verified_by=cube_certificate.exe (C++) rc0 AND cube_certificate_cf.exe rc0,
+#   both {"verified":true,"covered_cubes":333}; lrat_isa.exe --cube-lrup rc0 s VERIFIED UNSAT (333 cubes, build-cgates lrat_isa)
+# Larger leap packages (k7 5956469 B sha a0e7da67..., k8 33747144 B sha
+# e75b61f2..., shallow 20472962 B sha 2293b0f9..., php9 controls) exceed
+# 256 KiB and stay manifest-only in leap-manifest.txt (incorporated by
+# reference; regen commands there). Not duplicated here.
+#
+# ======================= Farkas v1 / staged =======================
+# file=cfcert/tests/data/farkas_php32.cnf (input fixture)
+# bytes=76 sha256=66dc4a4c38ac63a4f7f52e52eeecefded88e9acf7297dffe4048855a932df29b
+# file=cfcert/tests/data/farkas_php32.farkas (v1)
+# bytes=276 sha256=ae4a9fb5064a0ce52e8de58f9598ecb5bd6a5d9647d4daeabcf9d60a94060a65
+# generator=farkas_check.exe --cert-out <out> cfcert/tests/data/farkas_php32.cnf
+#   AND (byte-identical, verified 2026-12-28) synsat_cpp.exe --specialists
+#   --lrup <out> --stats-json cfcert/tests/data/farkas_php32.cnf
+#   (proof_trust_corpus gen-span-farkas-v1-tier shape)
+# generator_exe=farkas_check.exe sha256=142033bf11ac2c90c17c0891ff43abd49cca4d12c003cf5d9b800acb2768bc74
+#   / synsat_cpp.exe sha256=a17196fdea27ec688bd8e5646216f88dd250e965592b22c1efa6a2065d164120
+# verified_by=farkas_check_cf --verify -> rc0 ok/refuted rows=5
+# file=cfcert/tests/data/farkas_gc.cnf (input fixture)
+# bytes=265 sha256=b5f23e7b820b6185f20e16db6b584641b70cedc38f1aaf288f0320ca62ef3138
+# file=cfcert/tests/data/farkas_gc.farkas (v1, weighted flavor)
+# bytes=353 sha256=b805a601317554eabc5944f2aa5f2d8de9c5e55b0cfb6b632c8b795dbe7e7ab3
+# generator=farkas_check.exe --weighted --cert-out <out> cfcert/tests/data/farkas_gc.cnf
+# generator_exe=farkas_check.exe sha256=142033bf11ac2c90c17c0891ff43abd49cca4d12c003cf5d9b800acb2768bc74
+# verified_by=farkas_check_cf --verify -> rc0 ok/refuted rows=7
+# file=cfcert/tests/data/farkas_rphp32.cnf (input fixture)
+# bytes=324 sha256=65e7c8ffe9c0fb1c96a83ba427ad0722cb4cfae606506d137e76aebf5811dbf2
+# file=cfcert/tests/data/farkas_rphp32.farkas (v2-staged)
+# bytes=854 sha256=049be9ab067dbb56569c9954ea2d6ee958022e074241fe9868622cb215dd63f5
+# generator=farkas_check.exe --staged --cert-out <out> cfcert/tests/data/farkas_rphp32.cnf
+#   AND (byte-identical, verified 2026-12-28) synsat_cpp.exe --specialists
+#   --lrup <out> --stats-json cfcert/tests/data/farkas_rphp32.cnf
+#   (proof_trust_corpus gen-span-farkas-staged-tier shape)
+# generator_exe=farkas_check.exe sha256=142033bf11ac2c90c17c0891ff43abd49cca4d12c003cf5d9b800acb2768bc74 / synsat_cpp.exe sha256=a17196fdea27ec688bd8e5646216f88dd250e965592b22c1efa6a2065d164120
+# verified_by=farkas_check_cf --staged --verify -> rc0 ok/refuted rows=17
+# FINDING: the proof_trust specialists artifacts are byte-identical to
+# the pre-existing farkas_php32/rphp32 goldens, so NO new Farkas files
+# were needed in 13.0 (plan lines 151-152 resolved by regen equality).
+#
+# ======================= GF(2) prim / super / Tier-C =======================
+# file=cfcert/tests/data/gf2_prim.cnf
+# bytes=38 sha256=228f2b5bdb4102949571c5c103917ef852b52786e15988b80ba0c07f3d22b5a8
+# file=cfcert/tests/data/gf2_prim.cert
+# bytes=86 sha256=bbb1faa1fbf7bba2388432381633f092a113cdd90385270fb646b349642edf54
+# generator=hand shapes (tests/test_gf2_dep_check.cpp literals; identical
+#   literals in proof_trust_corpus.py). No CLI emits GF2DEP files - no
+#   generator exe exists for this family (corpus header states this).
+# verified_by=gf2_dep_check_cf gf2_prim.cnf gf2_prim.cert -> rc0 system=prim
+# file=cfcert/tests/data/gf2_super.cnf
+# bytes=40 sha256=2703d94bface22a038d5ab23d8304dfdbe89406c4962720181a8fc1271d13bae
+# file=cfcert/tests/data/gf2_super.cert
+# bytes=107 sha256=14abd08f2d45037d84ec38fc2145052e60204d72c6a21292b48a8134bfcd2562
+# generator=hand shapes (same sources as prim)
+# verified_by=gf2_dep_check_cf gf2_super.cnf gf2_super.cert -> rc0 system=super
+# Tier-C: NO checked-in file artifact exists. The Tier-C producer
+# (cf_build_gf2_tierc_certificate in cfull/cf_xor_gauss.c) builds a
+# GF2DEP1 certificate in-process, self-checks it, and the CLI prints
+# "c xor-gauss tierc ..." lines - there is no --cert-out file emission
+# in either solver. Coverage after deletion: test_cf_xor_gauss
+# (prim/super/Tier-C sections with linked checker), solver_cli gf2
+# section, proof_trust tier abstain/proof-backed cases. The GF2DEP1
+# file format Tier-C renders is the prim/super format frozen above.
+#
+# ======================= Math certificates =======================
+# NOTE on bytes: synsat_synth writes CRLF on Windows (text ofstream);
+# checked-in .math files are LF (.gitattributes eol=lf). Regen equality
+# below is content equality after CRLF->LF normalization (verified
+# byte-for-byte normalized 2026-12-28). Hashes are of checked-in LF bytes.
+# file=cfcert/tests/data/math_parity4.math
+# bytes=101 sha256=02329dd187050559dd0093454c6a7b0c0a0974d5131c6f22a67540496ece85dc
+# generator=synsat_synth.exe --n 4 --tt 6996 --bound-only --math-certificate <out>
+#   (--tt is hex; bundle route --table-file examples/synthesis_bundle/parity4.table gives identical content)
+# generator_exe=synsat_synth.exe sha256=26370e4bed0dc22a0139c2d6fd5365a084991ec0b2ba935b8b0b66b3cb17246d
+# verified_by=math_certificate_cf -> rc0 lower_bound=8 truth=6996
+# file=cfcert/tests/data/math_parity3.math
+# bytes=44 sha256=f2249c2a3d2270ac0ffcfe798b244f3d634cc08cfa14292b9c855fe649f4c381
+# generator=synsat_synth.exe --n 3 --tt 96 --bound-only --math-certificate <out>
+# generator_exe=synsat_synth.exe sha256=26370e4bed0dc22a0139c2d6fd5365a084991ec0b2ba935b8b0b66b3cb17246d
+# verified_by=math_certificate_cf -> rc0 lower_bound=6 truth=96
+# file=cfcert/tests/data/math_ba3f.math
+# bytes=234 sha256=735be76d9a4235ef936d74cdd2eb9c161a9f0edbad3c0fc7716233dab543259c
+# generator=synsat_synth.exe --n 4 --tt ba3f --bound-only --math-certificate <out>
+# generator_exe=synsat_synth.exe sha256=26370e4bed0dc22a0139c2d6fd5365a084991ec0b2ba935b8b0b66b3cb17246d
+# verified_by=math_certificate_cf -> rc0 lower_bound=4 truth=ba3f
+# file=cfcert/tests/data/math_ba3f_enum4.math
+# bytes=223 sha256=2643bdff2be4c0e8ba486c2b5bceeef17f61f2d7f8604c993dd60ebacc4d6293
+# generator=synsat_synth.exe --n 4 --tt ba3f --bound-only --certified-enum4 --math-certificate <out>
+# generator_exe=synsat_synth.exe sha256=26370e4bed0dc22a0139c2d6fd5365a084991ec0b2ba935b8b0b66b3cb17246d
+# verified_by=math_certificate_cf -> rc0 lower_bound=5 truth=ba3f
+# file=cfcert/tests/data/math_parity4_tampered.math
+# bytes=101 sha256=5ab3873cea04225fe6b21e8f663611bfac13c871f42320e04358b7b33e1ef5c7
+# generator=derived tamper of math_parity4.math (small 6 -> small 7)
+# verified_by=math_certificate_cf -> rc1 invalid
+#
+# ======================= Verification (2026-12-28) =======================
+# All hashes above recomputed from checked-in files; checker sweep with
+# build-oracle CF exes: 26/26 expectations (accepts rc0 / rejects rc1)
+# as listed per-artifact. Oracle ctest simultaneously 112/112 green.
+# This manifest + leap-manifest.txt are the only freeze records; the
+# .ll hash record is in the trailer (D3).
+#
+# ======================= DECISION RECORDS (trailer) =======================
+# (Plan phase13-plan.md section 3 lines 160-171 + section 2 updated by
+# today's landed state; every adjustment vs the plan text is noted.)
+#
+# D4 = KEEP archived bounds (150 pairs) + supplemental witnesses (147)
+# in csynth/cs_data.c, with explicit trust exception: consulted only
+# under --trust-archived-bounds; source JSONL SHA d3e18e14... is absent
+# from the repo (cs_data.h provenance), supplemental has no generator.
+# SAT search stays complete either way; dropping would change
+# bound-tier claims (archived_bounds_enabled) for zero safety gain.
+#
+# SYNTH ACCEPTED GAPS - refusal is shipped behaviour (pins in
+# csynth/tests/cs_synthesis_cli.cmake refusal table, exit 2 exact
+# stderr): --portfolio>1 (+diversify), fence flags
+# (--fence-topology/--filter-fences/--fence-workers), --auto /
+# --auto-conflicts, cube-proof emission (--cubes>0 with
+# --proof-prefix/--cube-lrup), --cardinality native, synth --inprocess.
+# ADJUSTMENT vs plan section 2 stale row: solver competitive lanes and
+# solver cubes HAVE landed in C (e3cd777/bc1dcb4/1311440) and the synth
+# static cube split has landed non-proof (cs pins cubes_solved 588/28);
+# only synth cube-PROOF emission remains refused. Frozen xor3 package
+# above keeps checker-side coverage after 13A3 ungating.
+#
+# NATIVE AMO = feature dropped (no library API, cf_amo_reason stub
+# unreachable; use pairwise CNF expansion). Recorded in LIBRARY_API
+# trust-tier section at 13D.
+#
+# FUZZ = port in 13B (tools/fuzz/synsat_fuzz.cpp -> .c onto cfull/
+# cfcert in-memory checkers). Fallback: drop SYNSAT_BUILD_FUZZ target
+# with this record (hostile-parser coverage then only test_cf_io +
+# cfcert malformed suites - strictly weaker, hence port preferred).
+#
+# DIFFERENTIAL_FUZZ oracle modes = RETIRED at cutover (no C++ oracle
+# remains; test_cf_differential_fuzz* registrations die in 13A2/13A3).
+# Script kept manual-only for legacy builds. Golden coverage via
+# cfcert suites + proof_trust_corpus (this manifest's frozen artifacts).
+#
+# D6 census = MET (landed 98b5e0c, this freeze HEAD): SD0/SOB in
+# cfull/cf_solver.{c,h}, env knobs in csynth/cs_synthesis.c, SD0/GE
+# JSON in cs_main.c; pins test_cf_census + cs_synthesis_cli census
+# cases. ADJUSTMENT: plan section 2 recorded D6 OPEN-at-then-HEAD /
+# MET-iff-census-lands (section 9 branch 1) - branch 1 is what landed.
+#
+# D3 lrat hash = MET: cfcert/lrat_isa/lrat_isa_export.ll and
+# certificates/lrat_isa/lrat_isa_export.ll both SHA-256
+# AA7C8637968EAA749024B4CB85E59637FE4F0B7D2A00D4047EAE4FEA5BC8BCD1
+# (re-measured identical 2026-12-28); prior 6af98ec2 claim stale
+# (README provenance). Remaining work only: delete duplicate copy (13C).
+#
+# Solver --synthesis-branching: still the sole deferred flag at HEAD
+# (92 accepted / 1 deferred, test_cf_registry pin) despite
+# cf_set_synthesis_branching existing in cfull_lib. NOT silently
+# dropped: 13A3-6a pre-fix implements it (plan preferred path);
+# fallback is an accepted-gap record there.
+#
+# Stats ABI: decision MET (docs/LIBRARY_API.md: legacy 114 frozen,
+# Core 176 B frozen at 1.x, Diag evolvable); tooling repoint is 13A1
+# (check_stats_mirrors/check_flag_parity still read C++ sources today).
+#
+# Not decided in 13.0 (plan section 13, lands later): build.ps1
+# -CppSolver/-NoCfull deprecated-stub shape (decision in 13A4);
+# release version bump 0.10.0->0.11.0 (with 13D or separate).
+# frozen30 baselines remain historical C++ 0.9.0 evidence (label in
+# 13D; C gates are counter_budgets + differential audit).
+#
+# Accepted-gap table (summary; detail above):
+# | Gap | C behaviour at 98b5e0c | Pin/evidence | Disposition |
+# | synth --portfolio>1, fences, --auto | exit 2 refusal | cs_synthesis_cli refusal table | accepted gap, refusal shipped |
+# | synth cube-proof emission | exit 2 (non-proof static cubes OK) | cs pins + frozen xor3 package | accepted gap; checker coverage frozen |
+# | synth --cardinality native, --inprocess | exit 2 refusal | cs pins | accepted gap |
+# | native AMO (lib+synth) | no API | pairwise expansion guidance | feature dropped |
+# | solver --synthesis-branching | deferred exit 2 (92/1) | test_cf_registry | 13A3-6a pre-fix (plan) |
+# | fuzz harness | C++ only, opt-in OFF | none in C | port 13B (fallback drop) |
+# | differential_fuzz oracle | C-vs-C++ gate | cfcert+proof_trust goldens | retired at cutover |
+# | SD0/GE census | implemented in C | test_cf_census, cs pins | D6 MET (98b5e0c) |
+# | lrat_isa .ll hash | AA7C8637 both copies | re-measured 2026-12-28 | D3 MET |
+# | D4 archived/supplemental | kept, trust-flag only | cs_data.h provenance | KEEP with trust exception |
+#
+# ======================= GATES APPENDIX =======================
+# Gates appendix - every CPP-gated section run against the C exe
+# (2026-12-28, evidence for honest 13A3 ungating; plan lines 173-182).
+# C build: build-cgates/ (default C build + SYNSAT_BUILD_LRAT_ISA=ON via
+# clang at C:\Program Files\LLVM\bin\clang.exe + SYNSAT_BUILD_SHARED_C_API=ON;
+# build green, no ctest run in this dir - oracle ctest above is the
+# tree-green evidence). C exes: cfull/synsat.exe, cfcert/*_cf.exe,
+# csynth/synsat_synth_c.exe, lrat_isa.exe, synsat_c_api_shared.dll.
+# Staging dir for dir-based python suites (Temp, canonical names):
+# phase13-gates/c_staging_bin (canonical-name copies of the C exes).
+# Runner scratch bug note: first pass python gates ran clean; cmake
+# gates needed a runner fix (PowerShell -DVAR=$var non-expansion) and
+# were rerun - results below are the rerun (v2) for cmake suites.
+#
+# solver_cli (cmake -P tests/solver_cli.cmake -DSOLVER=<C synsat>
+#   -DLRUP_CHECK=<lrup_check_cf> -DSYNSAT_WITH_XZ=OFF -DSUBTEST=<s>):
+#   basic     FAIL 0.2s - solver_cli.cmake:93 expect_usage_error
+#             (--proof <input> <input> same-path): C solver exits 20 and
+#             OVERWRITES the input CNF with the proof (probe: file left
+#             as "0\n"); C++ exits 2 "proof output would overwrite the
+#             input CNF" and preserves input. Rest of basic unexecuted
+#             (script FATAL_ERROR aborts). -> 13A3 PRE-FIX PF1.
+#   fence     PASS 0.5s
+#   verdict   PASS 0.3s
+#   lanes     PASS 0.8s (beside-solver kissat smoke guarded-skipped: no
+#             kissat helper in either build tree, by script design)
+#   conflicts PASS 0.3s (already-ungated control section)
+#   phases    PASS 0.3s (already-ungated control section)
+#   kwrapper  PASS 0.4s
+#   diagnose  PASS 0.1s
+#   retain    PASS 0.2s; rerun vs staged dir (farkas_check beside
+#             solver) PASS with dispatch cases run (cgates layout skips
+#             them by script design - note for 13A3 staging shape)
+#   gf2       PASS 12.4s
+#   dense     FAIL 0.4s - solver_cli.cmake:2165 competitive over-cap:
+#             C exits 20 (UNVERIFIED UNSAT, solves with cap + diagnostic);
+#             C++ exits 2 "variable count exceeds the dense storage
+#             budget (cap 16777216)". Plain/at-cap cases before it
+#             passed; remainder unexecuted. -> 13A3 PRE-FIX PF2.
+# detector_prologue (cmake -DSOLVER=<C synsat>): PASS 0.1s
+# differential_audit (python tests/differential_audit.py <staging>):
+#   PASS 7.7s - 384 solver runs, 51 SAT / 45 UNSAT, 180 proofs checked,
+#   incl. cube_certificate + lrat_isa cube checks on staged C exes.
+# proof_trust_corpus (python tests/proof_trust_corpus.py <staging>):
+#   PASS 1.5s - all 56 expectations (valid accepted, mutants rejected,
+#   tiers consistent) against C solver + C checkers.
+# python_parity (bindings/python/test_parity.py --lib
+#   synsat_c_api_shared.dll --cli <C synsat>): PASS - PARITY PASS,
+#   all ctypes/CLI checks including sized stats and F15 DLL test.
+# synthesis_cli root (cmake -DSYNTH=<synsat_synth_c>): PASS 0.3s
+#   (behaviour parity today; progname strings still say
+#   synsat_synth_c - 13A3-6b rename sweep unchanged by this gate)
+# synthesis_bundle bound/k9/k8 (vs synsat_synth_c + lrup_check_cf +
+#   math_certificate_cf): PASS 0.1s / 6.7s / 4.0s
+# lrat_isa_checks_solver_proof (C solver --lrup-binary -> lrat_isa):
+#   PASS. lrat_isa_checks_shrunk_proof (--shrink): PASS.
+# lrat cube live emission vs C synth: FAIL-as-expected (accepted gap):
+#   synsat_synth_c exit 2, exact refusal "--cubes with a positive worker
+#   count is not implemented with proof output in this build". 13A3
+#   converts this test to checker-only vs the frozen package, which
+#   verifies TODAY: cube_certificate.exe (C++) rc0, cube_certificate_cf
+#   rc0, lrat_isa.exe --cube-lrup rc0 "s VERIFIED UNSAT" (333 cubes).
+#
+# 13A3 PRE-FIX list (from failures above; NOT fixed in 13.0 by scope):
+#   PF1 cf_main: refuse proof output path == input CNF path for
+#       --proof/--lrup/--lrup-binary (CPP message/exit2 parity), then
+#       rerun full solver_cli_basic. Behaviour bug (input destruction).
+#   PF2 cf competitive: over-cap (>1<<24 declared) refusal parity
+#       (exit2 + dense storage budget message) OR explicit script trim
+#       with accepted-gap rationale in-script; then rerun dense
+#       remainder. Recommend parity (safety bound).
+#   PF3 (planned disposition, no code fix): lrat cube test ->
+#       checker-only vs tests/data/lrat_isa/xor3.k5.cube-lrupb (above).
+# Everything else ungates honestly as-is. Ungated-today tally:
+# 7/9 CPP-gated solver_cli sections PASS (fence/verdict/lanes/
+# kwrapper/diagnose/retain/gf2 PASS; basic FAIL PF1, dense FAIL PF2),
+# detector PASS,
+# differential PASS, proof_trust PASS, parity PASS, root synth PASS,
+# bundle PASS, lrat solver proofs PASS.
