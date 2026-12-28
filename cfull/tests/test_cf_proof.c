@@ -19,8 +19,12 @@
  * and by the CF checker executables) is gated outside CTest; see the
  * Phase 5 report. Zero-hint LRUP additions (import_clause) are
  * externally-derived by contract and are appended without a check.
+ * The PHP(8,7) GC case additionally verifies its text proof with the
+ * cf_xgchk_* renamed checker copy compiled into cfull_lib (13B #18b;
+ * same pattern as test_cf_inprocess.c).
  *
- * Coverage: DRUP/LRUP roundtrips on php(4,3) (also shrink-on), root
+ * Coverage: DRUP/LRUP roundtrips on php(4,3) (also shrink-on),
+ * deterministic PHP(8,7) GC-through-LRUP (13B #18b), root
  * unit derivations, assumption lemmas + last_core_reference (DRUP and
  * LRUP), poison-guard enablement, weakening + import_clause APIs and
  * their refusals, SAT/UNKNOWN write behavior, recording-off stats
@@ -40,6 +44,16 @@
 #include "cf_solver.h"
 #include "cf_lrup_log.h"
 #include "cf_symmetry.h" /* cf_dump_guard_overwrite (Phase 13 PF1) */
+
+/* Renamed LRUP checker copy in cfull_lib (cf_xgchk_*; see
+ * cfull/CMakeLists.txt): declared here directly because cf_lrup.h
+ * was already included (unrenamed) via cf_lrup_log.h above. Used by
+ * the PHP(8,7) GC-through-LRUP case (13B follow-up #18b), mirroring
+ * test_cf_inprocess.c's checker usage. */
+extern CfLrupResult cf_xgchk_check_lrup(const CfCnf* cnf, FILE* proof,
+                                        const CfClauseRef* required,
+                                        size_t n_required, CfDeadline deadline);
+extern void cf_xgchk_lrup_result_init(CfLrupResult* result);
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -634,6 +648,105 @@ static void test_lrup_php(bool shrink) {
     fclose(bin_out);
     remove("cf_proof_lrup.lratb");
   }
+  cf_lrup_log_free(&log);
+  cf_free(s);
+  db_free(&db);
+}
+
+/* Deterministic garbage-collection fixture (13B follow-up #18b,
+ * transliterated from the deleted C++ tests/test_solver_options.cpp
+ * GC section at cea7a27): PHP(8,7) has only 204 base clauses, so the
+ * thousands of learned clauses deleted during search inevitably push
+ * the dead payload past the collection threshold (collection is
+ * threshold-driven: dead payload >= total/4). The LRUP proof must
+ * still check and refute: collection remaps clause IDs/LRUP
+ * references, so a valid proof here proves references survive
+ * compaction, not just deletion. Options deliberately differ from
+ * make_solver: the library-default LBD reduce policy honors
+ * reduce_interval=4 (cf_configure ignores the interval for
+ * Cadical/Kissat), matching the C++ Solver{} fixture. */
+static void test_lrup_php87_gc(void) {
+  printf("test_lrup_php87_gc (PHP(8,7) GC through LRUP)\n");
+  TFormula f;
+  TDb db;
+  CfOptions o;
+  CfSolver* s;
+  uint64_t conflicts, learned, gc;
+  int r;
+  char err[256] = "";
+  FILE* out;
+  CfCnf cnf;
+  const int32_t* ptrs[512];
+  size_t lens[512];
+  size_t i;
+  CfLrupResult check;
+  CfLrupLog log;
+
+  tf_php(&f, 8, 7);
+  db_init(&db);
+  o = cf_options_library_default();
+  o.reduce_interval = 4;
+  s = cf_new();
+  CHECK(s != NULL, "php87-gc cf_new");
+  if (s == NULL) return;
+  if (cf_configure(s, &o) != CF_OK) {
+    CHECK(0, "php87-gc configure");
+    cf_free(s);
+    db_free(&db);
+    return;
+  }
+  if (cf_enable_lrup(s) != CF_OK) {
+    CHECK(0, "php87-gc enable_lrup (before clauses)");
+    cf_free(s);
+    db_free(&db);
+    return;
+  }
+  add_formula(s, &f, &db);
+  r = cf_solve(s);
+  conflicts = s->stats.conflicts;
+  learned = s->stats.learned;
+  gc = s->stats.garbage_collections;
+  printf("  php87-gc: conflicts=%llu learned=%llu garbage_collections=%llu\n",
+         (unsigned long long)conflicts, (unsigned long long)learned,
+         (unsigned long long)gc);
+  CHECK(r == CF_RESULT_UNSAT, "php87-gc verdict %d", r);
+  CHECK(gc > 0, "php87-gc fixture should compact the solver (garbage collection) "
+                "gc=%llu",
+        (unsigned long long)gc);
+
+  /* Text proof checked by the renamed cf_xgchk_* checker copy
+   * (ok + refuted + deletions > 0, mirroring the C++ check_lrup). */
+  cf_cnf_init(&cnf);
+  for (i = 0; i < f.n; i++) {
+    ptrs[i] = f.c[i].lits;
+    lens[i] = (size_t)f.c[i].n;
+  }
+  CHECK(cf_cnf_from_clauses(ptrs, lens, f.n, -1, &cnf), "php87-gc checker CNF build");
+  out = test_tmpfile("cf_proof_lrup_gc.tmp");
+  CHECK(out != NULL, "php87-gc tmpfile");
+  cf_xgchk_lrup_result_init(&check);
+  if (out != NULL) {
+    CHECK(cf_write_lrup(out, s, err, sizeof(err)), "php87-gc write_lrup %s", err);
+    rewind(out);
+    check = cf_xgchk_check_lrup(&cnf, out, NULL, 0, CF_NO_DEADLINE);
+    printf("  php87-gc checker: ok=%d refuted=%d lemmas=%zu deletions=%zu\n",
+           check.ok ? 1 : 0, check.refuted ? 1 : 0, check.lemmas, check.deletions);
+    CHECK(check.ok && check.refuted && check.deletions > 0,
+          "php87-gc LRUP must preserve references through garbage collection "
+          "ok=%d refuted=%d deletions=%zu (%s)",
+          check.ok ? 1 : 0, check.refuted ? 1 : 0, check.deletions, check.message);
+    fclose(out);
+    remove("cf_proof_lrup_gc.tmp");
+  }
+  cf_cnf_free(&cnf);
+
+  /* Taken log re-verified by this file's independent hint replay
+   * (deletion references must resolve through compaction). */
+  cf_lrup_log_init(&log);
+  CHECK(cf_take_lrup_refutation(s, &log, err, sizeof(err)), "php87-gc take %s", err);
+  CHECK(cf_lrup_log_size(&log) > 0, "php87-gc log nonempty");
+  CHECK(!cf_lrup_log_last_is_deletion(&log), "php87-gc log ends in addition");
+  CHECK(replay_lrup_log(&db, &log, NULL), "php87-gc LRUP hint replay");
   cf_lrup_log_free(&log);
   cf_free(s);
   db_free(&db);
@@ -1374,6 +1487,7 @@ int main(void) {
   test_drup_php(true);
   test_lrup_php(false);
   test_lrup_php(true);
+  test_lrup_php87_gc();
   test_root_units();
   test_sat_unknown_writes();
   test_poison();

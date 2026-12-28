@@ -18,7 +18,10 @@
  *     differs from std::mt19937 as in the other cf tests).
  * Not ported from C++: competitive_paths/cube sections of
  * test_incremental_solver.cpp (Phase 11), exchange_reapplies_
- * assumptions (no clause-exchange API in cfull), and the
+ * assumptions (the clause-exchange API exists for competitive
+ * sharing; this unit scenario is unported),
+ * cube_recovers_from_worker_startup_failure (process-startup
+ * timing; cf_cube_search has no equivalent case), and the
  * solver_cli.cmake fence/lanes sections (gated externally against
  * synsat_cpp in the Phase 9 oracle battery, see phase9 report).
  *

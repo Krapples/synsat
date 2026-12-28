@@ -679,6 +679,19 @@ endif()
 # 13A3: the C++ test registrations are deleted (the 22-test foreach,
 # the bespoke hash-collision test, and the cport scenario tests;
 # C replacements live in cfull/cfcert/csynth test suites).
+# 13B follow-up: C replacement for the deleted test_c_api.cpp
+# (transliterated from cea7a27). Links synsat_c_api only: the in-memory
+# LRUP checker is the cf_xgchk_* renamed copy inside cfull_lib
+# (reached via synsat_c_api's PUBLIC cfull_lib link), so cfcert_lib is
+# NOT co-linked (cfull_lib+cfcert_lib co-link is unsupported; see
+# cfull/CMakeLists.txt). The cfcert include dir supplies cf_lrup.h /
+# cf_cnf.h declarations for that renamed copy.
+add_executable(test_c_api tests/test_c_api.c)
+target_include_directories(test_c_api PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/cfcert)
+target_link_libraries(test_c_api PRIVATE synsat_c_api)
+target_compile_features(test_c_api PRIVATE c_std_17)
+add_test(NAME test_c_api COMMAND test_c_api)
+set_tests_properties(test_c_api PROPERTIES TIMEOUT 120 LABELS synsat)
 if(SYNSAT_BUILD_LRAT_ISA AND SYNSAT_BUILD_CLI)
   set(_lrat_isa_data "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/lrat_isa")
   add_test(NAME lrat_isa_valid
@@ -716,9 +729,52 @@ if(SYNSAT_BUILD_LRAT_ISA AND SYNSAT_BUILD_CLI)
 endif()  # SYNSAT_BUILD_LRAT_ISA AND SYNSAT_BUILD_CLI
 endif()  # BUILD_TESTING
 
-# 13A3: the opt-in C++ examples and parser-fuzz blocks are deleted
-# with their sources (C examples/fuzz conversion is 13B territory;
-# the fuzz block drops per the plan fallback).
+# --- Wave-40 Q4: opt-in C API examples (default OFF) ---
+# 13B follow-up: the C++ example sources were deleted in 13A3; the two
+# pure C-API consumers return as C17 programs transliterated from
+# cea7a27 (examples/basic_solve.c, examples/incremental.c), relinked
+# against synsat_c_api. The native C++ example (cpp_solver.cpp) stays
+# deleted; its replacement shape is basic_solve.c plus the consumer
+# cf_solver.c (tests/consumer/). Block shape mirrors the pre-13A3
+# original (header staging + *_run registrations), with add_executable
+# + synsat_c_api in place of the deleted synsat_program helper.
+option(SYNSAT_BUILD_EXAMPLES "Build the synsat_c_api examples in examples/" OFF)
+if(SYNSAT_BUILD_EXAMPLES)
+  # Stage the installed header layout (include/synsat/*.h) in the build
+  # tree so example sources use <synsat/...> exactly as installed-package
+  # consumers do. Copies are custom-command outputs (always fresh).
+  set(_synsat_example_include_dir "${CMAKE_CURRENT_BINARY_DIR}/synsat_example_include")
+  set(_synsat_example_staged_headers "")
+  foreach(_synsat_hdr IN LISTS SYNSAT_PUBLIC_HEADER_FILES SYNSAT_COMPONENT_HEADER_FILES)
+    get_filename_component(_synsat_hdr_name "${_synsat_hdr}" NAME)
+    set(_synsat_staged "${_synsat_example_include_dir}/synsat/${_synsat_hdr_name}")
+    list(APPEND _synsat_example_staged_headers "${_synsat_staged}")
+    add_custom_command(
+      OUTPUT "${_synsat_staged}"
+      COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${_synsat_hdr}" "${_synsat_staged}"
+      DEPENDS "${_synsat_hdr}"
+      COMMENT "Staging <synsat/${_synsat_hdr_name}> for examples"
+      VERBATIM)
+  endforeach()
+  add_custom_target(synsat_example_headers DEPENDS ${_synsat_example_staged_headers})
+  add_executable(synsat_example_basic examples/basic_solve.c)
+  add_executable(synsat_example_incremental examples/incremental.c)
+  target_link_libraries(synsat_example_basic PRIVATE synsat_c_api)
+  target_link_libraries(synsat_example_incremental PRIVATE synsat_c_api)
+  foreach(synsat_example synsat_example_basic synsat_example_incremental)
+    target_include_directories(${synsat_example} BEFORE PRIVATE "${_synsat_example_include_dir}")
+    target_compile_features(${synsat_example} PRIVATE c_std_17)
+    add_dependencies(${synsat_example} synsat_example_headers)
+  endforeach()
+  if(BUILD_TESTING)
+    foreach(synsat_example synsat_example_basic synsat_example_incremental)
+      add_test(NAME ${synsat_example}_run COMMAND ${synsat_example})
+      set_tests_properties(${synsat_example}_run PROPERTIES TIMEOUT 60 LABELS synsat)
+    endforeach()
+  endif()
+endif()
+# --- End wave-40 Q4 examples block ---
+# (The parser-fuzz block stays deleted per the SS8b fallback.)
 
 # Installation and packaging (wave-40 QoL)
 #

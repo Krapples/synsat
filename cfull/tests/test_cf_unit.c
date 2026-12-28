@@ -568,6 +568,216 @@ static void test_progress_observer(void) {
   cf_free(s);
 }
 
+/* Mode-switching lifecycle (13B follow-up #18a): transliterated from
+ * the deleted C++ tests/test_solver_options.cpp
+ * mode_switching_lifecycle() (cea7a27) onto CfOptions +
+ * CfStats.mode_switches. PHP(8,7) is UNSAT and, with mode switching
+ * on, takes ~6.8k conflicts (default 1000-conflict first phase),
+ * far past the default first phase while still solving in well
+ * under a second. The bounded runs make the mechanism assertions
+ * trajectory-robust rather than dependent on the exact total
+ * conflict count:
+ *   - tiny first phase (1 conflict): the switch condition is checked
+ *     at focused-mode restarts, which fire every few conflicts on
+ *     PHP, so at least one switch occurs well inside a
+ *     5000-conflict budget;
+ *   - huge first phase (10^6 conflicts) under the same
+ *     5000-conflict budget: the switch condition (conflicts since
+ *     phase start >= 10^6) is unreachable whatever the trajectory,
+ *     so exactly zero switches occur and the run stops UNKNOWN at
+ *     the budget (the unbounded huge-phase solve needs >5000
+ *     conflicts).
+ * counter_budgets cases are all mode_switches:0 and do not cover
+ * the switching branch. */
+static CfSolver* make_mode_php87(const CfOptions* o, int* bad_add) {
+  CfSolver* s = cf_new();
+  int32_t clause[16];
+  int p, h, q, n;
+  *bad_add = 0;
+  if (s == NULL) return NULL;
+  if (cf_configure(s, o) != CF_OK) {
+    cf_free(s);
+    return NULL;
+  }
+  for (p = 0; p < 8; p++) {
+    n = 0;
+    for (h = 0; h < 7; h++) clause[n++] = p * 7 + h + 1;
+    if (cf_add_clause(s, clause, (size_t)n) < 0) *bad_add = 1;
+  }
+  for (h = 0; h < 7; h++)
+    for (p = 0; p < 8; p++)
+      for (q = p + 1; q < 8; q++) {
+        clause[0] = -(p * 7 + h + 1);
+        clause[1] = -(q * 7 + h + 1);
+        if (cf_add_clause(s, clause, 2) < 0) *bad_add = 1;
+      }
+  return s;
+}
+
+static void test_mode_switching_lifecycle(void) {
+  uint64_t tiny_switches = 0;
+  printf("test_mode_switching_lifecycle\n");
+  /* Library-default variant (focused VMTF): every focused conflict
+   * is VMTF-searched, across switches. */
+  {
+    CfOptions o = cf_options_library_default();
+    int bad_add = 0;
+    CfSolver* s;
+    uint64_t conflicts, stable, focused_vmtf, switches;
+    int r;
+    o.mode_switching = 1; /* library default first phase: 1000 */
+    s = make_mode_php87(&o, &bad_add);
+    CHECK(s != NULL, "mode-switch default cf_new/configure");
+    if (s == NULL) return;
+    CHECK(!bad_add, "mode-switch default php87 adds");
+    r = cf_solve(s);
+    conflicts = s->stats.conflicts;
+    stable = s->stats.stable_conflicts;
+    focused_vmtf = s->stats.focused_vmtf_conflicts;
+    switches = s->stats.mode_switches;
+    printf("  mode-switch default: conflicts=%llu switches=%llu stable=%llu "
+           "focused_vmtf=%llu\n",
+           (unsigned long long)conflicts, (unsigned long long)switches,
+           (unsigned long long)stable, (unsigned long long)focused_vmtf);
+    CHECK(r == CF_RESULT_UNSAT, "mode-switch default PHP(8,7) UNSAT r=%d", r);
+    CHECK(conflicts > 1000,
+          "mode-switch default must pass the default first phase conflicts=%llu",
+          (unsigned long long)conflicts);
+    CHECK(switches >= 1, "mode-switch default first phase must switch switches=%llu",
+          (unsigned long long)switches);
+    CHECK(focused_vmtf == conflicts - stable - 1 || focused_vmtf == conflicts - stable,
+          "mode-switch default VMTF must cover every focused conflict "
+          "focused=%llu conflicts=%llu stable=%llu",
+          (unsigned long long)focused_vmtf, (unsigned long long)conflicts,
+          (unsigned long long)stable);
+    cf_free(s);
+  }
+  /* VSIDS-focused variant (the CLI default): no focused conflict is
+   * VMTF. */
+  {
+    CfOptions o = cf_options_library_default();
+    int bad_add = 0;
+    CfSolver* s;
+    int r;
+    o.mode_focused_vmtf = 0;
+    o.mode_stable_only = 0;
+    o.mode_switching = 1;
+    s = make_mode_php87(&o, &bad_add);
+    CHECK(s != NULL, "mode-switch VSIDS cf_new/configure");
+    if (s == NULL) return;
+    CHECK(!bad_add, "mode-switch VSIDS php87 adds");
+    r = cf_solve(s);
+    printf("  mode-switch VSIDS: conflicts=%llu switches=%llu focused_vmtf=%llu\n",
+           (unsigned long long)s->stats.conflicts,
+           (unsigned long long)s->stats.mode_switches,
+           (unsigned long long)s->stats.focused_vmtf_conflicts);
+    CHECK(r == CF_RESULT_UNSAT, "mode-switch VSIDS PHP(8,7) UNSAT r=%d", r);
+    CHECK(s->stats.focused_vmtf_conflicts == 0 && s->stats.mode_switches >= 1,
+          "mode-switch VSIDS must not count VMTF across switches focused=%llu "
+          "switches=%llu",
+          (unsigned long long)s->stats.focused_vmtf_conflicts,
+          (unsigned long long)s->stats.mode_switches);
+    cf_free(s);
+  }
+  /* VMTF-focused variant: every focused (non-stable) conflict is
+   * searched with the VMTF queue, across mode switches. */
+  {
+    CfOptions o = cf_options_library_default();
+    int bad_add = 0;
+    CfSolver* s;
+    uint64_t conflicts, stable, focused_vmtf, switches;
+    int r;
+    o.mode_focused_vmtf = 1;
+    o.mode_stable_only = 0;
+    o.mode_switching = 1;
+    s = make_mode_php87(&o, &bad_add);
+    CHECK(s != NULL, "mode-switch VMTF cf_new/configure");
+    if (s == NULL) return;
+    CHECK(!bad_add, "mode-switch VMTF php87 adds");
+    r = cf_solve(s);
+    conflicts = s->stats.conflicts;
+    stable = s->stats.stable_conflicts;
+    focused_vmtf = s->stats.focused_vmtf_conflicts;
+    switches = s->stats.mode_switches;
+    printf("  mode-switch VMTF: conflicts=%llu switches=%llu stable=%llu "
+           "focused_vmtf=%llu\n",
+           (unsigned long long)conflicts, (unsigned long long)switches,
+           (unsigned long long)stable, (unsigned long long)focused_vmtf);
+    CHECK(r == CF_RESULT_UNSAT, "mode-switch VMTF PHP(8,7) UNSAT r=%d", r);
+    CHECK(switches >= 1, "mode-switch VMTF run must switch switches=%llu",
+          (unsigned long long)switches);
+    CHECK(focused_vmtf > 0 && conflicts - stable - focused_vmtf <= 1,
+          "mode-switch VMTF must cover every focused conflict focused=%llu "
+          "conflicts=%llu stable=%llu",
+          (unsigned long long)focused_vmtf, (unsigned long long)conflicts,
+          (unsigned long long)stable);
+    cf_free(s);
+  }
+  /* Tiny first phase. The C++ fixture calls
+   * set_first_mode_phase_conflicts() on the library-default (VMTF)
+   * variant; the C port has no such setter -- cf_configure forwards
+   * first_mode_phase_conflicts only on the VSIDS path (cf_solver.c
+   * guard !mode_focused_vmtf), and the VSIDS trajectory solves
+   * PHP(8,7) inside the 5000 budget, which would break the bounded
+   * pair's UNKNOWN premise. Assign the mode_conflicts field directly
+   * (the exact field the C++ setter writes; this test already
+   * inspects solver internals) to keep the default-variant
+   * trajectory. */
+  {
+    CfOptions o = cf_options_library_default();
+    int bad_add = 0;
+    CfSolver* s;
+    o.mode_focused_vmtf = 1;
+    o.mode_switching = 1;
+    s = make_mode_php87(&o, &bad_add);
+    CHECK(s != NULL, "mode-switch tiny cf_new/configure");
+    if (s == NULL) return;
+    CHECK(!bad_add, "mode-switch tiny php87 adds");
+    s->mode_conflicts = 1; /* set_first_mode_phase_conflicts(1) */
+    cf_set_limits(s, 5000, 0);
+    (void)cf_solve(s); /* UNSAT within budget, or UNKNOWN at the cap */
+    tiny_switches = s->stats.mode_switches;
+    printf("  mode-switch tiny: conflicts=%llu switches=%llu\n",
+           (unsigned long long)s->stats.conflicts,
+           (unsigned long long)tiny_switches);
+    CHECK(tiny_switches >= 1,
+          "mode-switch tiny first phase must switch almost immediately switches=%llu",
+          (unsigned long long)tiny_switches);
+    cf_free(s);
+  }
+  {
+    CfOptions o = cf_options_library_default();
+    int bad_add = 0;
+    CfSolver* s;
+    int r;
+    o.mode_focused_vmtf = 1;
+    o.mode_switching = 1;
+    s = make_mode_php87(&o, &bad_add);
+    CHECK(s != NULL, "mode-switch huge cf_new/configure");
+    if (s == NULL) return;
+    CHECK(!bad_add, "mode-switch huge php87 adds");
+    s->mode_conflicts = 1000000; /* set_first_mode_phase_conflicts(10^6) */
+    cf_set_limits(s, 5000, 0);
+    r = cf_solve(s);
+    printf("  mode-switch huge: conflicts=%llu switches=%llu r=%d\n",
+           (unsigned long long)s->stats.conflicts,
+           (unsigned long long)s->stats.mode_switches, r);
+    CHECK(r == CF_RESULT_UNKNOWN,
+          "mode-switch huge first phase must still be running at the 5000 budget r=%d",
+          r);
+    CHECK(s->stats.mode_switches == 0,
+          "mode-switch huge first phase cannot switch within 5000 conflicts "
+          "switches=%llu",
+          (unsigned long long)s->stats.mode_switches);
+    CHECK(s->stats.conflicts == 5000,
+          "mode-switch bounded run must stop exactly at the conflict budget "
+          "conflicts=%llu",
+          (unsigned long long)s->stats.conflicts);
+    cf_free(s);
+  }
+  CHECK(tiny_switches > 0, "mode-switch tiny phase switches strictly earlier than huge");
+}
+
 /* F1 regression (team audit r1-correctness): GC under the scope reduce
  * policy swapped scope_meta to the compact buffer without syncing
  * scope_meta_cap, so the next learned clause wrote one entry past the
@@ -632,6 +842,7 @@ int main(void) {
   test_solve_smoke();
   test_lazy_storage();
   test_progress_observer();
+  test_mode_switching_lifecycle();
   test_scope_gc_regression();
   printf("unit checks=%d failures=%d\n", checks, fails);
   int rc1 = oracle_main();
