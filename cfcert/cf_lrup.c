@@ -136,6 +136,74 @@ static bool cf_intset_remove(CfIntSet* set, int32_t value) {
   return true;
 }
 
+/* Variable membership for the original-CNF set and the seen set.
+ * Insert-only: neither set ever loses a variable (clause deletions do
+ * not shrink either set, matching the sorted-set semantics exactly).
+ * Variables below CF_VAR_BITMAP_LIMIT live in a grow-on-demand bitmap
+ * (one bit per variable, at most 128 KiB per set at the limit);
+ * variables at or above the limit fall back to the sorted sparse set,
+ * so sparse/large IDs keep working without a huge allocation. The
+ * ordered GAUSS working set does not use this type. */
+#define CF_VAR_BITMAP_LIMIT (1 << 20)
+
+typedef struct {
+  uint64_t* bits;     /* bit v set <=> variable v present; bits_len is capacity in words */
+  size_t bits_len;
+  CfIntSet sparse;    /* variables >= CF_VAR_BITMAP_LIMIT (sorted) */
+} CfVarSet;
+
+static bool cf_varset_contains(const CfVarSet* set, int32_t value) {
+  if (value > 0 && value < CF_VAR_BITMAP_LIMIT) {
+    size_t word = (size_t)value >> 6;
+    return word < set->bits_len &&
+           ((set->bits[word] >> ((unsigned)value & 63u)) & 1u) != 0;
+  }
+  return cf_intset_contains(&set->sparse, value);
+}
+
+static bool cf_varset_insert(CfVarSet* set, int32_t value) {
+  if (value > 0 && value < CF_VAR_BITMAP_LIMIT) {
+    size_t word = (size_t)value >> 6;
+    if (word >= set->bits_len) {
+      size_t old_len = set->bits_len;
+      if (!cfcert_grow((void**)&set->bits, &set->bits_len, word + 1, sizeof(uint64_t)))
+        return false;
+      memset(set->bits + old_len, 0, (set->bits_len - old_len) * sizeof(uint64_t));
+    }
+    set->bits[word] |= (uint64_t)1 << ((unsigned)value & 63u);
+    return true;
+  }
+  return cf_intset_insert(&set->sparse, value);
+}
+
+static bool cf_varset_clone(CfVarSet* dst, const CfVarSet* src) {
+  memset(dst, 0, sizeof(*dst));
+  if (src->bits_len != 0) {
+    dst->bits = (uint64_t*)malloc(src->bits_len * sizeof(uint64_t));
+    if (dst->bits == NULL) return false;
+    memcpy(dst->bits, src->bits, src->bits_len * sizeof(uint64_t));
+    dst->bits_len = src->bits_len;
+  }
+  if (src->sparse.len != 0) {
+    dst->sparse.data = (int32_t*)malloc(src->sparse.len * sizeof(int32_t));
+    if (dst->sparse.data == NULL) {
+      free(dst->bits);
+      memset(dst, 0, sizeof(*dst));
+      return false;
+    }
+    memcpy(dst->sparse.data, src->sparse.data, src->sparse.len * sizeof(int32_t));
+    dst->sparse.len = src->sparse.len;
+    dst->sparse.cap = src->sparse.len;
+  }
+  return true;
+}
+
+static void cf_varset_free(CfVarSet* set) {
+  free(set->bits);
+  free(set->sparse.data);
+  memset(set, 0, sizeof(*set));
+}
+
 static size_t cf_lower_bound_i32(const int32_t* data, size_t len, int32_t value) {
   size_t lo = 0;
   size_t hi = len;
@@ -225,8 +293,8 @@ typedef struct {
   CfSparseAssign* values_sparse;
   size_t values_sparse_len;
   size_t values_sparse_cap;
-  CfIntSet cnf_vars;
-  CfIntSet seen_vars;
+  CfVarSet cnf_vars;
+  CfVarSet seen_vars;
   CfDefine* defines;
   size_t defines_len;
   size_t defines_cap;
@@ -423,8 +491,8 @@ static void cf_replay_free(CfReplay* r) {
   free(r->sparse);
   free(r->values_dense);
   free(r->values_sparse);
-  free(r->cnf_vars.data);
-  free(r->seen_vars.data);
+  cf_varset_free(&r->cnf_vars);
+  cf_varset_free(&r->seen_vars);
   free(r->defines);
   for (size_t i = 0; i < r->missing_len; i++) free(r->missing[i].lits);
   free(r->missing);
@@ -493,7 +561,7 @@ static bool cf_replay_init(CfReplay* r, const CfCnf* cnf, const CfClauseRef* req
       return false;
     }
     for (size_t j = 0; j < owned.len; j++) {
-      if (!cf_intset_insert(&r->cnf_vars, cfcert_lit_var(owned.lits[j]))) {
+      if (!cf_varset_insert(&r->cnf_vars, cfcert_lit_var(owned.lits[j]))) {
         free(owned.lits);
         cf_fail(r, "out of memory");
         return false;
@@ -510,16 +578,9 @@ static bool cf_replay_init(CfReplay* r, const CfCnf* cnf, const CfClauseRef* req
     }
     r->last_id++;
   }
-  if (r->cnf_vars.len != 0) {
-    r->seen_vars.data =
-        (int32_t*)malloc(r->cnf_vars.len * sizeof(int32_t));
-    if (r->seen_vars.data == NULL) {
-      cf_fail(r, "out of memory");
-      return false;
-    }
-    memcpy(r->seen_vars.data, r->cnf_vars.data, r->cnf_vars.len * sizeof(int32_t));
-    r->seen_vars.len = r->cnf_vars.len;
-    r->seen_vars.cap = r->cnf_vars.len;
+  if (!cf_varset_clone(&r->seen_vars, &r->cnf_vars)) {
+    cf_fail(r, "out of memory");
+    return false;
   }
   return true;
 }
@@ -591,7 +652,7 @@ static bool cf_replay_add(CfReplay* r, uint64_t id, const int32_t* lemma, size_t
     r->result.refuted = true;
   } else {
     for (size_t i = 0; i < nlemma; i++) {
-      if (!cf_intset_insert(&r->seen_vars, cfcert_lit_var(lemma[i])))
+      if (!cf_varset_insert(&r->seen_vars, cfcert_lit_var(lemma[i])))
         return cf_fail(r, "out of memory");
     }
     CfOwnedClause owned;
@@ -610,11 +671,12 @@ static bool cf_replay_add(CfReplay* r, uint64_t id, const int32_t* lemma, size_t
     record.work = step_hint_work;
     record.empty_lemma = empty_lemma && phi_lits == 0;
     record.hint_begin = r->phi_hints_len;
-    for (size_t h = 0; h < nhints; h++) {
-      if (!cfcert_grow((void**)&r->phi_hints, &r->phi_hints_cap, r->phi_hints_len + 1,
+    if (nhints != 0) {
+      if (!cfcert_grow((void**)&r->phi_hints, &r->phi_hints_cap, r->phi_hints_len + nhints,
                         sizeof(uint64_t)))
         return cf_fail(r, "out of memory");
-      r->phi_hints[r->phi_hints_len++] = hints[h];
+      memcpy(r->phi_hints + r->phi_hints_len, hints, nhints * sizeof(uint64_t));
+      r->phi_hints_len += nhints;
     }
     record.hint_end = r->phi_hints_len;
     if (!cfcert_grow((void**)&r->phi_records, &r->phi_records_cap, r->phi_records_len + 1,
@@ -637,9 +699,9 @@ static bool cf_replay_add_define(CfReplay* r, int32_t aux, int op, int32_t a, in
   if (aux <= 0 || a <= 0 || b <= 0) return cf_fail(r, "invalid define variable");
   if (a == b) return cf_fail(r, "define operands must differ");
   if (op < 0 || op > 2) return cf_fail(r, "invalid define operator");
-  if (!cf_intset_contains(&r->cnf_vars, a) || !cf_intset_contains(&r->cnf_vars, b))
+  if (!cf_varset_contains(&r->cnf_vars, a) || !cf_varset_contains(&r->cnf_vars, b))
     return cf_fail(r, "define operand is not an original CNF variable");
-  if (cf_intset_contains(&r->cnf_vars, aux) || cf_intset_contains(&r->seen_vars, aux) ||
+  if (cf_varset_contains(&r->cnf_vars, aux) || cf_varset_contains(&r->seen_vars, aux) ||
       cf_find_define(r, aux) != NULL)
     return cf_fail(r, "define aux is not fresh");
   if ((uint64_t)r->defines_len >= CF_MAX_DEFINES) return cf_fail(r, "define cap exceeded");
@@ -674,7 +736,7 @@ static bool cf_replay_add_define(CfReplay* r, int32_t aux, int op, int32_t a, in
   r->defines[r->defines_len].a = a;
   r->defines[r->defines_len].b = b;
   r->defines_len++;
-  if (!cf_intset_insert(&r->seen_vars, aux)) return cf_fail(r, "out of memory");
+  if (!cf_varset_insert(&r->seen_vars, aux)) return cf_fail(r, "out of memory");
   return true;
 }
 
@@ -1015,6 +1077,19 @@ static bool cf_replay_add_gauss(CfReplay* r, const CfGaussEq* equations, size_t 
 /* ---------------- finish / phi cone ---------------- */
 
 static size_t cf_find_phi_record(const CfReplay* r, uint64_t id) {
+  /* Checked dense-ID fast path: records are appended in increasing ID
+   * order, so when IDs are dense (no holes from definitional additions
+   * or sparse jumps) the record sits at id - first_id. The ID equality
+   * check makes holes fall through to the binary search unchanged. */
+  if (r->phi_records_len != 0) {
+    uint64_t first_id = r->phi_records[0].id;
+    if (id >= first_id) {
+      uint64_t offset = id - first_id;
+      if (offset < (uint64_t)r->phi_records_len &&
+          r->phi_records[(size_t)offset].id == id)
+        return (size_t)offset;
+    }
+  }
   size_t lo = 0;
   size_t hi = r->phi_records_len;
   while (lo < hi) {
@@ -1053,7 +1128,8 @@ static void cf_mark_phi_cone(CfReplay* r) {
     if (at == r->phi_records_len || marked[at]) continue;
     marked[at] = 1;
     for (size_t h = r->phi_records[at].hint_begin; h < r->phi_records[at].hint_end; h++) {
-      if (!cfcert_grow((void**)&stack, &stack_cap, stack_len + 1, sizeof(uint64_t))) {
+      if (stack_len >= stack_cap &&
+          !cfcert_grow((void**)&stack, &stack_cap, stack_len + 1, sizeof(uint64_t))) {
         free(stack);
         free(marked);
         return;

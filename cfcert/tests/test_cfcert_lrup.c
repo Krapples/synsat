@@ -410,6 +410,87 @@ static void test_steps_and_writers(void) {
   cf_cnf_free(&cnf);
 }
 
+/* Bitmap membership semantics: the CNF/seen variable sets are
+ * insert-only, so a clause deletion must not make a seen variable
+ * fresh again; variables at/above the bitmap limit use the sparse
+ * fallback; gaps inside the bitmap range read as absent. The phi
+ * cases pin cone accounting when definitional IDs leave holes
+ * between phi records and when proof IDs jump sparsely (both must
+ * resolve to the same records as the dense/binary-search path). */
+static void test_varset_membership(void) {
+  bool loaded = false;
+  CfCnf cnf = load_cnf_from_string("p cnf 2 3\n1 0\n-1 0\n2 0\n", &loaded);
+  CHECK(loaded, "varset cnf load");
+
+  /* lemma (3) is RUP-valid via clauses 1,2; deleting it must not
+   * clear variable 3 from the seen set */
+  CfLrupResult r =
+      check_text_string(&cnf, "4 3 0 1 2 0\n4 d 4 0\ndefine 3 xor 1 2\n");
+  CHECK(!r.ok && r.failed_line == 3 &&
+            strcmp(r.message, "define aux is not fresh") == 0,
+        "seen survives deletion msg=%s line=%zu", r.message, r.failed_line);
+  r = check_text_string(&cnf, "4 3 0 1 2 0\ndefine 3 xor 1 2\n");
+  CHECK(!r.ok && r.failed_line == 2 &&
+            strcmp(r.message, "define aux is not fresh") == 0,
+        "seen without deletion msg=%s line=%zu", r.message, r.failed_line);
+
+  /* boundary (2^20 - 1 bitmap, 2^20 sparse) and large sparse vars
+   * introduced by a lemma stay seen */
+  static const int32_t big_vars[3] = {1048575, 1048576, 2000000};
+  for (int i = 0; i < 3; i++) {
+    char proof[256];
+    snprintf(proof, sizeof(proof), "4 %d 0 1 2 0\ndefine %d xor 1 2\n",
+             (int)big_vars[i], (int)big_vars[i]);
+    r = check_text_string(&cnf, proof);
+    CHECK(!r.ok && r.failed_line == 2 &&
+              strcmp(r.message, "define aux is not fresh") == 0,
+          "large seen var %d msg=%s line=%zu", (int)big_vars[i], r.message,
+          r.failed_line);
+  }
+
+  /* phi cone across a definitional hole: phi record IDs are 4, 9, 10
+   * (define consumes 5..8 without a phi record) */
+  r = check_text_string(&cnf,
+                        "4 1 0 1 0\ndefine 5 xor 1 2\n9 -1 0 2 0\n10 0 4 9 0\n");
+  CHECK(r.ok && r.refuted && r.lemmas == 3 && r.deletions == 0,
+        "phi hole proof accepted msg=%s", r.message);
+  CHECK(r.phi_lemmas_total == 3 && r.lemmas_kept == 3, "phi hole lemma counts");
+  CHECK(r.sum_lits_total == 2 && r.sum_lits_kept == 2, "phi hole lits");
+  CHECK(r.sum_bytes_total == 11 && r.sum_bytes_kept == 11, "phi hole bytes=%llu/%llu",
+        (unsigned long long)r.sum_bytes_total, (unsigned long long)r.sum_bytes_kept);
+  CHECK(r.sum_work_total == 4 && r.sum_work_kept == 4, "phi hole work");
+  CHECK(r.encoded_proof_words == 15 && r.phi_P == 1.0 && r.phi_S == 1.0 &&
+            r.phi_c == 1.0,
+        "phi hole words/ratios");
+  /* same cone with sparse proof IDs (4, 100, 101): identical counters */
+  r = check_text_string(&cnf, "4 1 0 1 0\n100 -1 0 2 0\n101 0 4 100 0\n");
+  CHECK(r.ok && r.refuted && r.lemmas == 3, "phi sparse proof accepted msg=%s",
+        r.message);
+  CHECK(r.phi_lemmas_total == 3 && r.lemmas_kept == 3 && r.sum_lits_kept == 2 &&
+            r.sum_bytes_kept == 11 && r.sum_work_kept == 4 &&
+            r.encoded_proof_words == 15,
+        "phi sparse counters kept=%zu bytes=%llu work=%llu",
+        r.lemmas_kept, (unsigned long long)r.sum_bytes_kept,
+        (unsigned long long)r.sum_work_kept);
+  cf_cnf_free(&cnf);
+
+  /* sparse CNF variables: operand membership, gap absence, aux in CNF */
+  CfCnf big = load_cnf_from_string(
+      "p cnf 2000000 4\n1 0\n-1 0\n2000000 0\n-2000000 0\n", &loaded);
+  CHECK(loaded, "varset big cnf load");
+  r = check_text_string(&big, "define 3 xor 2000000 1\n9 0 1 2 0\n");
+  CHECK(r.ok && r.refuted, "sparse cnf operand define accepted msg=%s", r.message);
+  r = check_text_string(&big, "define 3 xor 999999 1\n");
+  CHECK(!r.ok && r.failed_line == 1 &&
+            strcmp(r.message, "define operand is not an original CNF variable") == 0,
+        "bitmap gap operand rejected msg=%s", r.message);
+  r = check_text_string(&big, "define 2000000 xor 1 2000000\n");
+  CHECK(!r.ok && r.failed_line == 1 &&
+            strcmp(r.message, "define aux is not fresh") == 0,
+        "sparse cnf aux rejected msg=%s", r.message);
+  cf_cnf_free(&big);
+}
+
 int main(int argc, char** argv) {
   snprintf(golden_dir, sizeof(golden_dir), "%s",
            argc > 1 ? argv[1] : "tests/data/lrat_isa");
@@ -419,6 +500,7 @@ int main(int argc, char** argv) {
   test_malformed_and_edges();
   test_required();
   test_steps_and_writers();
+  test_varset_membership();
   printf("cfcert checks=%d failures=%d\n", checks, fails);
   return fails == 0 ? 0 : 1;
 }
