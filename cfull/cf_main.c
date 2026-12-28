@@ -3035,8 +3035,10 @@ int main(int argc, char** argv) {
                 kwrap_feature_outcome, kwrap_feature_seconds, kwrap_feature_budget);
       }
       /* Main slice: stock kissat on the original CNF path
-       * (main.cpp:3742-3810). Every failure mode falls through to
-       * the plain sequential fallback. */
+       * (main.cpp:3742-3810), or vendored Kissat in-process via
+       * IPASIR when SYNSAT_HAVE_KISSAT_LIB is defined (see below).
+       * Every failure mode falls through to the plain sequential
+       * fallback. */
       if (!kwrap_done && !transform_oom && !transform_error_set) {
         char kissat_buf[1024] = "";
         bool kissat_resolved =
@@ -3045,7 +3047,81 @@ int main(int argc, char** argv) {
             time_limit <= 0
                 ? INFINITY
                 : time_limit - (double)(cf_now_ns() - started_ns) / 1000000000.0;
-        if (!kissat_resolved) {
+        bool inprocess_done = false;
+#if defined(SYNSAT_HAVE_KISSAT_LIB)
+        /* Vendored Kissat (SYNSAT_KISSAT_VENDORED=ON): plain
+         * sequential main slice solved in-process via IPASIR, no
+         * helper binary consulted -- unless the user explicitly
+         * named a helper with --kissat PATH, which stays honored
+         * (subprocess below) exactly as before. Verdict/model
+         * handling mirrors the subprocess branch below
+         * branch-for-branch (model verify, proof_backed_required
+         * discard). Proof-emitting lanes stay subprocess: IPASIR
+         * has no proof sink. */
+        if (remaining_now > 0 &&
+            (kissat_path == NULL || kissat_path[0] == '\0') &&
+            cf_kissat_wrapper_have_inprocess()) {
+          CfIntVec kissat_model;
+          int status = CF_RESULT_UNKNOWN;
+          uint64_t slice_started_ns = cf_now_ns();
+          double budget_seconds = isfinite(remaining_now) ? remaining_now : 0;
+          bool solved_ok;
+          memset(&kissat_model, 0, sizeof(kissat_model));
+          solved_ok = cf_kissat_wrapper_solve_inprocess(
+              &transform_original, declared_variables, budget_seconds, &status,
+              &kissat_model);
+          kwrap_kissat_seconds =
+              (double)(cf_now_ns() - slice_started_ns) / 1000000000.0;
+          snprintf(kissat_buf, sizeof(kissat_buf), "(vendored kissat_lib)");
+          if (!solved_ok) {
+            snprintf(kwrap_kissat_outcome, sizeof(kwrap_kissat_outcome),
+                     "could-not-start");
+          } else if (status == CF_RESULT_UNKNOWN) {
+            /* Deadline expiry reads UNKNOWN here (subprocess: the
+             * timed_out flag); label it timeout to keep the outcome
+             * vocabulary identical when the budget was consumed. */
+            snprintf(kwrap_kissat_outcome, sizeof(kwrap_kissat_outcome), "%s",
+                     isfinite(remaining_now) &&
+                             kwrap_kissat_seconds >= remaining_now
+                         ? "timeout"
+                         : "unknown");
+          } else if (status == CF_RESULT_SAT) {
+            if (cf_kwrap_model_satisfies(&transform_original, kissat_model.data,
+                                         kissat_model.len)) {
+              CfIntVec_free(&transform_assignment);
+              transform_assignment = kissat_model;
+              memset(&kissat_model, 0, sizeof(kissat_model));
+              kwrap_have_model = true;
+              kwrap_result = CF_RESULT_SAT;
+              snprintf(kwrap_kissat_outcome, sizeof(kwrap_kissat_outcome),
+                       "sat-verified");
+              snprintf(kwrap_winning_slice, sizeof(kwrap_winning_slice),
+                       "kissat");
+              kwrap_done = true;
+            } else {
+              snprintf(kwrap_kissat_outcome, sizeof(kwrap_kissat_outcome),
+                       "sat-invalid-discarded");
+            }
+          } else if (!proof_backed_required) {
+            kwrap_kissat_refuted = true;
+            kwrap_result = CF_RESULT_UNSAT;
+            snprintf(kwrap_kissat_outcome, sizeof(kwrap_kissat_outcome),
+                     "refuted");
+            snprintf(kwrap_winning_slice, sizeof(kwrap_winning_slice), "kissat");
+            kwrap_done = true;
+          } else {
+            snprintf(kwrap_kissat_outcome, sizeof(kwrap_kissat_outcome),
+                     "refuted-discarded-proof");
+            fprintf(stderr,
+                    "c kissat-wrapper kissat UNSAT discarded (proof "
+                    "required); re-solving with proof recording\n");
+          }
+          CfIntVec_free(&kissat_model);
+          inprocess_done = true;
+        }
+#endif
+        if (inprocess_done) {
+        } else if (!kissat_resolved) {
           snprintf(kwrap_kissat_outcome, sizeof(kwrap_kissat_outcome), "unavailable");
           fprintf(stderr,
                   "c kissat-wrapper kissat unavailable (not found "

@@ -133,6 +133,38 @@ Nothing in the patch set is WSL-specific; a Windows-native MinGW
 (MSYS2/WinLibs) reproduction needs only the same patches plus that
 toolchain's `sh`/GNU-make.
 
+### Vendored build (`SYNSAT_KISSAT_VENDORED=ON`)
+
+When the root option `SYNSAT_KISSAT_VENDORED` is ON (default OFF),
+Kissat `rel-4.0.4` is built from the vendored sources in
+[`kissat/`](kissat/README.md) instead of needing the MinGW
+cross-build above; this recipe supersedes the MinGW cross-build
+when the option is ON. Provenance: upstream commit
+`8af8e56f174b778aef3aa45af9f739b2a5f492c2`, source tarball (532,688 B)
+sha256
+`9268b6daaf76ea34ea9da503338beddc5539eb783d1a83a37a7af2a028f3b236`,
+vendored `kissat/LICENSE` byte-exact (sha256
+`0dbd8c6478aa03f62d720ed2256cf585cb93eba657201be1df217c4e920f162d`,
+identical to `licenses/kissat/LICENSE`). The vendored `src/` carries
+the 14-file MSVC patchset applied in-tree (recorded at
+`kissat/patches/kissat-4.0.4-msvc.patchset.diff`); following the
+`kissat-4.0.4-mingw.patchset/` precedent, that directory is the
+provenance record for the in-tree build while `cross6.sh` remains
+the record for the external helper binary. Build with
+`cmake -DSYNSAT_KISSAT_VENDORED=ON ...`: it produces `kissat_lib`
+(static, IPASIR; the kissat-wrapper main slice solves in-process
+through it and needs no helper binary) and `kissat_vendored` (the
+upstream executable, output name deliberately not `kissat` so
+build-tree helper auto-discovery cannot silently package it;
+MSVC builds need its `/STACK:8388608` link option). Proof-emitting
+lanes stay on a kissat binary (IPASIR has no proof sink), and the
+default OFF build is unchanged (subprocess discovery as above).
+Caveats: vendored TUs build `/W4` without `/WX` (MSVC) / `-Wall`
+without `-Werror` (GCC) by design — upstream `/W4` noise must not
+be fatal; under MSVC the vendored exe reads plain CNF only
+(upstream compiles the compressed-input pipes out there; synsat
+decompresses before invoking helpers anyway).
+
 ## Unverifiable from available evidence (do not guess)
 
 1. Exact satsuma upstream commit / dejavu commit baked into the shipped

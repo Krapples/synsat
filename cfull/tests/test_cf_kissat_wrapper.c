@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "cf_external.h"
 #include "cf_kissat_wrapper.h"
@@ -396,6 +397,160 @@ static void cf_test_fake_capture(void) {
   cf_cnf_formula_free(&formula);
 }
 
+/* Pigeonhole PHP(pigeons, holes): UNSAT iff pigeons > holes.
+ * var(p,h) = p*holes + h + 1. */
+static bool cf_push_php(CfCnfFormula* formula, int32_t pigeons, int32_t holes) {
+  int32_t p, q, h, i;
+  for (h = 0; h < holes; h++) {
+    for (p = 0; p < pigeons; p++) {
+      for (q = p + 1; q < pigeons; q++) {
+        int32_t clause[2];
+        clause[0] = -(p * holes + h + 1);
+        clause[1] = -(q * holes + h + 1);
+        if (!cf_cnf_formula_push(formula, clause, 2)) return false;
+      }
+    }
+  }
+  for (p = 0; p < pigeons; p++) {
+    int32_t clause[64];
+    if (holes > 64) return false;
+    for (i = 0; i < holes; i++) clause[i] = p * holes + i + 1;
+    if (!cf_cnf_formula_push(formula, clause, (size_t)holes)) return false;
+  }
+  return true;
+}
+
+static void cf_test_vendored_inprocess(void) {
+  static const int32_t c_sat0[] = {1, 2};
+  static const int32_t c_sat1[] = {-1};
+  static const int32_t c_one[] = {1};
+  static const int32_t c_neg_one[] = {-1};
+  char* saved_kissat_env = cf_dup_env_value("SYNSAT_KISSAT");
+  bool have = cf_kissat_wrapper_have_inprocess();
+  CfCnfFormula formula;
+  CfIntVec model;
+  CfIntVec parsed_model;
+  int status = -99;
+  int parsed_status = -99;
+  bool ok;
+
+  printf("test_cf_kissat_wrapper: vendored in-process=%d\n", have ? 1 : 0);
+  /* Helper-absent by construction: the in-process path consults no
+   * helper env/path. Clear them anyway so the cases below also prove
+   * no subprocess discovery is involved. */
+  cf_set_env_test("SYNSAT_KISSAT", NULL);
+
+  cf_cnf_formula_init(&formula);
+  memset(&model, 0, sizeof(model));
+  if (!have) {
+    /* OFF build (SYNSAT_KISSAT_VENDORED default): unavailable, the
+     * caller falls back to the subprocess path. */
+    CHECK(cf_cnf_formula_push(&formula, c_sat0, 2), "push sat clause (off)");
+    ok = cf_kissat_wrapper_solve_inprocess(&formula, 2, 0, &status, &model);
+    CHECK(!ok && status == 0 && model.len == 0,
+          "off build solve unavailable (ok=%d status=%d len=%zu)", ok ? 1 : 0,
+          status, model.len);
+    CfIntVec_free(&model);
+    cf_cnf_formula_free(&formula);
+    cf_restore_env_test("SYNSAT_KISSAT", saved_kissat_env);
+    return;
+  }
+
+  /* SAT with a unique model; parity with the subprocess parser's
+   * dense model for the same formula. */
+  CHECK(cf_cnf_formula_push(&formula, c_sat0, 2), "push sat clause 0");
+  CHECK(cf_cnf_formula_push(&formula, c_sat1, 1), "push sat clause 1");
+  ok = cf_kissat_wrapper_solve_inprocess(&formula, 2, 0, &status, &model);
+  CHECK(ok && status == 10, "vendored sat (ok=%d status=%d)", ok ? 1 : 0, status);
+  CHECK(model.len == 2 && model.data[0] == -1 && model.data[1] == 2,
+        "vendored sat dense model");
+  CHECK(cf_kwrap_model_satisfies(&formula, model.data, model.len),
+        "vendored sat model satisfies");
+  memset(&parsed_model, 0, sizeof(parsed_model));
+  CHECK(cf_parse_kissat_wrapper_output(
+            "s SATISFIABLE\nv -1 2 0\n", strlen("s SATISFIABLE\nv -1 2 0\n"), 2,
+            &parsed_status, &parsed_model) &&
+            parsed_status == status,
+        "subprocess parity status (parsed=%d)", parsed_status);
+  CfIntVec_free(&parsed_model);
+  CfIntVec_free(&model);
+  memset(&model, 0, sizeof(model));
+
+  /* UNSAT, same formula shape as the fake-helper unsat case. */
+  cf_cnf_formula_free(&formula);
+  cf_cnf_formula_init(&formula);
+  CHECK(cf_cnf_formula_push(&formula, c_one, 1), "push unit pos");
+  CHECK(cf_cnf_formula_push(&formula, c_neg_one, 1), "push unit neg");
+  status = -99;
+  ok = cf_kissat_wrapper_solve_inprocess(&formula, 1, 0, &status, &model);
+  CHECK(ok && status == 20 && model.len == 0, "vendored unsat (status=%d)", status);
+  CfIntVec_free(&model);
+  memset(&model, 0, sizeof(model));
+
+  /* Empty clause is UNSAT; empty formula over declared vars is SAT
+   * with a full dense (don't-care = false) model. */
+  cf_cnf_formula_free(&formula);
+  cf_cnf_formula_init(&formula);
+  CHECK(cf_cnf_formula_push(&formula, NULL, 0), "push empty clause");
+  status = -99;
+  ok = cf_kissat_wrapper_solve_inprocess(&formula, 3, 0, &status, &model);
+  CHECK(ok && status == 20, "vendored empty-clause unsat (status=%d)", status);
+  CfIntVec_free(&model);
+  memset(&model, 0, sizeof(model));
+  cf_cnf_formula_free(&formula);
+  cf_cnf_formula_init(&formula);
+  status = -99;
+  ok = cf_kissat_wrapper_solve_inprocess(&formula, 3, 0, &status, &model);
+  CHECK(ok && status == 10 && model.len == 3, "vendored empty sat (status=%d len=%zu)",
+        status, model.len);
+  CHECK(cf_kwrap_model_satisfies(&formula, model.data, model.len),
+        "vendored empty sat model satisfies");
+  CfIntVec_free(&model);
+  memset(&model, 0, sizeof(model));
+
+  /* Declared variables beyond the largest clause variable widen the
+   * dense model; the clause check still passes. */
+  CHECK(cf_cnf_formula_push(&formula, c_one, 1), "push unit for widened model");
+  status = -99;
+  ok = cf_kissat_wrapper_solve_inprocess(&formula, 4, 0, &status, &model);
+  CHECK(ok && status == 10 && model.len == 4 &&
+            cf_kwrap_model_satisfies(&formula, model.data, model.len),
+        "vendored widened declared model (len=%zu)", model.len);
+  CfIntVec_free(&model);
+  memset(&model, 0, sizeof(model));
+
+  /* Pigeonhole parity at slight scale: PHP(4,3) UNSAT, and a tiny
+   * budget on PHP(9,8) reads UNKNOWN promptly (terminate-callback
+   * granularity; a verdict that beats the first poll is also
+   * accepted -- never SAT, and never a hang). */
+  cf_cnf_formula_free(&formula);
+  cf_cnf_formula_init(&formula);
+  CHECK(cf_push_php(&formula, 4, 3), "push php4/3");
+  status = -99;
+  ok = cf_kissat_wrapper_solve_inprocess(&formula, 12, 30, &status, &model);
+  CHECK(ok && status == 20, "vendored php4/3 unsat (status=%d)", status);
+  CfIntVec_free(&model);
+  memset(&model, 0, sizeof(model));
+
+  cf_cnf_formula_free(&formula);
+  cf_cnf_formula_init(&formula);
+  CHECK(cf_push_php(&formula, 9, 8), "push php9/8");
+  {
+    clock_t started = clock();
+    double elapsed;
+    status = -99;
+    ok = cf_kissat_wrapper_solve_inprocess(&formula, 72, 0.000000001, &status,
+                                           &model);
+    elapsed = (double)(clock() - started) / (double)CLOCKS_PER_SEC;
+    CHECK(ok && (status == 0 || status == 20),
+          "vendored tiny-budget php9/8 unknown-or-unsat (status=%d)", status);
+    CHECK(elapsed < 10.0, "vendored tiny-budget prompt (%g s)", elapsed);
+  }
+  CfIntVec_free(&model);
+  cf_cnf_formula_free(&formula);
+  cf_restore_env_test("SYNSAT_KISSAT", saved_kissat_env);
+}
+
 int main(int argc, char** argv) {
   cf_resolve_fake_path(argc > 0 ? argv[0] : NULL);
   cf_test_resolve(argc > 0 ? argv[0] : NULL);
@@ -404,6 +559,7 @@ int main(int argc, char** argv) {
   cf_test_parse_battery();
   cf_test_model_satisfies();
   cf_test_fake_capture();
+  cf_test_vendored_inprocess();
   printf("test_cf_kissat_wrapper: fake=%s (%d checks, %d failures)\n", g_fake,
          g_checks, g_fails);
   return g_fails == 0 ? 0 : 1;

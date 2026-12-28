@@ -1,0 +1,418 @@
+diff --git "a/C:\\Users\\Carson\\AppData\\Local\\Temp\\opencode\\kissat-vendor-exp\\pristine\\kissat-8af8e56f174b778aef3aa45af9f739b2a5f492c2\\src/application.c" "b/C:\\Users\\Carson\\AppData\\Local\\Temp\\opencode\\kissat-vendor-exp\\work\\src/application.c"
+index 21cfa76..66c6463 100644
+--- "a/C:\\Users\\Carson\\AppData\\Local\\Temp\\opencode\\kissat-vendor-exp\\pristine\\kissat-8af8e56f174b778aef3aa45af9f739b2a5f492c2\\src/application.c"
++++ "b/C:\\Users\\Carson\\AppData\\Local\\Temp\\opencode\\kissat-vendor-exp\\work\\src/application.c"
+@@ -14,7 +14,11 @@
+ 
+ #include <inttypes.h>
+ #include <string.h>
++#if !defined(__MINGW32__) && !defined(_WIN32)
+ #include <unistd.h>
++#else
++static unsigned int alarm (unsigned int seconds) { (void) seconds; return 0; }
++#endif
+ 
+ #define SOLVER_NAME "Kissat SAT Solver"
+ 
+@@ -852,7 +856,7 @@ static int run_application (kissat *solver, int argc, char **argv,
+       file = stdout;
+     } else {
+       close_file = true;
+-      file = fopen (path, "w");
++      file = fopen (path, "wb");
+       if (!file)
+         ERROR ("could not write DIMACS file '%s'", path);
+     }
+diff --git "a/C:\\Users\\Carson\\AppData\\Local\\Temp\\opencode\\kissat-vendor-exp\\pristine\\kissat-8af8e56f174b778aef3aa45af9f739b2a5f492c2\\src/attribute.h" "b/C:\\Users\\Carson\\AppData\\Local\\Temp\\opencode\\kissat-vendor-exp\\work\\src/attribute.h"
+index 9ec5f40..23e093a 100644
+--- "a/C:\\Users\\Carson\\AppData\\Local\\Temp\\opencode\\kissat-vendor-exp\\pristine\\kissat-8af8e56f174b778aef3aa45af9f739b2a5f492c2\\src/attribute.h"
++++ "b/C:\\Users\\Carson\\AppData\\Local\\Temp\\opencode\\kissat-vendor-exp\\work\\src/attribute.h"
+@@ -1,10 +1,17 @@
+ #ifndef _attribute_h_INCLUDED
+ #define _attribute_h_INCLUDED
+ 
++#ifdef _MSC_VER
++/* MSVC has no __attribute__; format-checking/inlining hints are
++   diagnostics/performance only, so expand to nothing. */
++#define ATTRIBUTE_FORMAT(FORMAT_POSITION, VARIADIC_ARGUMENT_POSITION)
++#define ATTRIBUTE_ALWAYS_INLINE
++#else
+ #define ATTRIBUTE_FORMAT(FORMAT_POSITION, VARIADIC_ARGUMENT_POSITION) \
+   __attribute__ (( \
+       format (printf, FORMAT_POSITION, VARIADIC_ARGUMENT_POSITION)))
+ 
+ #define ATTRIBUTE_ALWAYS_INLINE __attribute__ ((always_inline))
++#endif
+ 
+ #endif
+diff --git "a/C:\\Users\\Carson\\AppData\\Local\\Temp\\opencode\\kissat-vendor-exp\\pristine\\kissat-8af8e56f174b778aef3aa45af9f739b2a5f492c2\\src/clause.h" "b/C:\\Users\\Carson\\AppData\\Local\\Temp\\opencode\\kissat-vendor-exp\\work\\src/clause.h"
+index d926a6c..52b33de 100644
+--- "a/C:\\Users\\Carson\\AppData\\Local\\Temp\\opencode\\kissat-vendor-exp\\pristine\\kissat-8af8e56f174b778aef3aa45af9f739b2a5f492c2\\src/clause.h"
++++ "b/C:\\Users\\Carson\\AppData\\Local\\Temp\\opencode\\kissat-vendor-exp\\work\\src/clause.h"
+@@ -19,14 +19,14 @@ typedef struct clause clause;
+ struct clause {
+   unsigned glue : LD_MAX_GLUE;
+ 
+-  bool garbage : 1;
+-  bool quotient : 1;
+-  bool reason : 1;
+-  bool redundant : 1;
+-  bool shrunken : 1;
+-  bool subsume : 1;
+-  bool swept : 1;
+-  bool vivify : 1;
++  unsigned garbage : 1;
++  unsigned quotient : 1;
++  unsigned reason : 1;
++  unsigned redundant : 1;
++  unsigned shrunken : 1;
++  unsigned subsume : 1;
++  unsigned swept : 1;
++  unsigned vivify : 1;
+ 
+   unsigned used : LD_MAX_USED;
+ 
+diff --git "a/C:\\Users\\Carson\\AppData\\Local\\Temp\\opencode\\kissat-vendor-exp\\pristine\\kissat-8af8e56f174b778aef3aa45af9f739b2a5f492c2\\src/colors.c" "b/C:\\Users\\Carson\\AppData\\Local\\Temp\\opencode\\kissat-vendor-exp\\work\\src/colors.c"
+index a3f2e6d..fcf15dc 100644
+--- "a/C:\\Users\\Carson\\AppData\\Local\\Temp\\opencode\\kissat-vendor-exp\\pristine\\kissat-8af8e56f174b778aef3aa45af9f739b2a5f492c2\\src/colors.c"
++++ "b/C:\\Users\\Carson\\AppData\\Local\\Temp\\opencode\\kissat-vendor-exp\\work\\src/colors.c"
+@@ -1,6 +1,11 @@
+ #include "colors.h"
+ 
++#ifdef _WIN32
++#include <io.h>
++#define isatty _isatty
++#else
+ #include <unistd.h>
++#endif
+ 
+ int kissat_is_terminal[3] = {0, -1, -1};
+ 
+diff --git "a/C:\\Users\\Carson\\AppData\\Local\\Temp\\opencode\\kissat-vendor-exp\\pristine\\kissat-8af8e56f174b778aef3aa45af9f739b2a5f492c2\\src/configure" "b/C:\\Users\\Carson\\AppData\\Local\\Temp\\opencode\\kissat-vendor-exp\\pristine\\kissat-8af8e56f174b778aef3aa45af9f739b2a5f492c2\\src/configure"
+deleted file mode 120000
+index c9d4efb..0000000
+--- "a/C:\\Users\\Carson\\AppData\\Local\\Temp\\opencode\\kissat-vendor-exp\\pristine\\kissat-8af8e56f174b778aef3aa45af9f739b2a5f492c2\\src/configure"
++++ /dev/null
+@@ -1 +0,0 @@
+-../configure
+\ No newline at end of file
+diff --git "a/C:\\Users\\Carson\\AppData\\Local\\Temp\\opencode\\kissat-vendor-exp\\pristine\\kissat-8af8e56f174b778aef3aa45af9f739b2a5f492c2\\src/file.c" "b/C:\\Users\\Carson\\AppData\\Local\\Temp\\opencode\\kissat-vendor-exp\\work\\src/file.c"
+index b6bda09..ff6857f 100644
+--- "a/C:\\Users\\Carson\\AppData\\Local\\Temp\\opencode\\kissat-vendor-exp\\pristine\\kissat-8af8e56f174b778aef3aa45af9f739b2a5f492c2\\src/file.c"
++++ "b/C:\\Users\\Carson\\AppData\\Local\\Temp\\opencode\\kissat-vendor-exp\\work\\src/file.c"
+@@ -7,7 +7,22 @@
+ #include <string.h>
+ #include <sys/stat.h>
+ #include <sys/types.h>
++#ifdef _WIN32
++#include <io.h>
++/* MSVC <io.h> declares access() but not the POSIX R_OK/W_OK mode macros
++   (nor S_ISDIR in C mode); _access() mode bits are 4=read, 2=write. */
++#ifndef R_OK
++#define R_OK 4
++#endif
++#ifndef W_OK
++#define W_OK 2
++#endif
++#ifndef S_ISDIR
++#define S_ISDIR(mode) (((mode) & _S_IFMT) == _S_IFDIR)
++#endif
++#else
+ #include <unistd.h>
++#endif
+ 
+ bool kissat_file_exists (const char *path) {
+   if (!path)
+@@ -132,7 +147,7 @@ static int Zsig[] = {0x1F, 0x9D, 0x90, EOF};
+ 
+ static bool match_signature (const char *path, const int *sig) {
+   assert (path);
+-  FILE *tmp = fopen (path, "r");
++  FILE *tmp = fopen (path, "rb");
+   if (!tmp)
+     return false;
+   bool res = true;
+@@ -172,13 +187,13 @@ static FILE *read_pipe (const char *fmt, const int *sig, const char *path) {
+     return 0;
+   if (sig && !match_signature (path, sig))
+     return 0;
+-  return open_pipe (fmt, path, "r");
++  return open_pipe (fmt, path, "rb");
+ }
+ 
+ #ifndef SAFE
+ 
+ static FILE *write_pipe (const char *fmt, const char *path) {
+-  return open_pipe (fmt, path, "w");
++  return open_pipe (fmt, path, "wb");
+ }
+ 
+ #endif
+@@ -247,7 +262,7 @@ bool kissat_open_to_read_file (file *file, const char *path) {
+   READ_PIPE (".xz", "xz -c -d %s", xzsig);
+   READ_PIPE (".Z", "gzip -c -d %s", Zsig);
+ #endif
+-  file->file = fopen (path, "r");
++  file->file = fopen (path, "rb");
+   if (!file->file)
+     return false;
+   file->close = true;
+@@ -284,7 +299,7 @@ bool kissat_open_to_write_file (file *file, const char *path) {
+   WRITE_PIPE (".7z", "7z a -si %s 2>/dev/null");
+   WRITE_PIPE (".xz", "xz -c > %s");
+ #endif
+-  file->file = fopen (path, "w");
++  file->file = fopen (path, "wb");
+   if (!file->file)
+     return false;
+   file->close = true;
+diff --git "a/C:\\Users\\Carson\\AppData\\Local\\Temp\\opencode\\kissat-vendor-exp\\pristine\\kissat-8af8e56f174b778aef3aa45af9f739b2a5f492c2\\src/handle.c" "b/C:\\Users\\Carson\\AppData\\Local\\Temp\\opencode\\kissat-vendor-exp\\work\\src/handle.c"
+index cb9288d..003e985 100644
+--- "a/C:\\Users\\Carson\\AppData\\Local\\Temp\\opencode\\kissat-vendor-exp\\pristine\\kissat-8af8e56f174b778aef3aa45af9f739b2a5f492c2\\src/handle.c"
++++ "b/C:\\Users\\Carson\\AppData\\Local\\Temp\\opencode\\kissat-vendor-exp\\work\\src/handle.c"
+@@ -56,7 +56,9 @@ static void (*volatile SIGALRM_handler) (int);
+ static void (*volatile handle_alarm) (void);
+ 
+ static void catch_alarm (int sig) {
++#if !defined(__MINGW32__) && !defined(_WIN32)
+   assert (sig == SIGALRM);
++#endif
+   if (caught_alarm)
+     return;
+   caught_alarm = true;
+@@ -74,7 +76,9 @@ void kissat_init_alarm (void (*handler) (void)) {
+   handle_alarm = handler;
+   alarm_handler_set = true;
+   assert (!SIGALRM_handler);
++#if !defined(__MINGW32__) && !defined(_WIN32)
+   SIGALRM_handler = signal (SIGALRM, catch_alarm);
++#endif
+ }
+ 
+ void kissat_reset_alarm (void) {
+@@ -82,5 +86,7 @@ void kissat_reset_alarm (void) {
+   assert (handle_alarm);
+   alarm_handler_set = false;
+   handle_alarm = 0;
++#if !defined(__MINGW32__) && !defined(_WIN32)
+   (void) signal (SIGALRM, SIGALRM_handler);
++#endif
+ }
+diff --git "a/C:\\Users\\Carson\\AppData\\Local\\Temp\\opencode\\kissat-vendor-exp\\pristine\\kissat-8af8e56f174b778aef3aa45af9f739b2a5f492c2\\src/handle.h" "b/C:\\Users\\Carson\\AppData\\Local\\Temp\\opencode\\kissat-vendor-exp\\work\\src/handle.h"
+index 132fc3b..92da30a 100644
+--- "a/C:\\Users\\Carson\\AppData\\Local\\Temp\\opencode\\kissat-vendor-exp\\pristine\\kissat-8af8e56f174b778aef3aa45af9f739b2a5f492c2\\src/handle.h"
++++ "b/C:\\Users\\Carson\\AppData\\Local\\Temp\\opencode\\kissat-vendor-exp\\work\\src/handle.h"
+@@ -9,7 +9,7 @@ void kissat_reset_signal_handler (void);
+ void kissat_init_alarm (void (*handler) (void));
+ void kissat_reset_alarm (void);
+ 
+-#ifdef __MINGW32__
++#if defined(__MINGW32__) || defined(_WIN32)
+ #define SIGNAL_SIGBUS
+ #else
+ #define SIGNAL_SIGBUS SIGNAL (SIGBUS)
+@@ -31,7 +31,7 @@ kissat_signal_name (int sig)
+   if (sig == SIG) return #SIG;
+   SIGNALS
+ #undef SIGNAL
+-#ifndef __MINGW32__
++#if !defined(__MINGW32__) && !defined(_WIN32)
+   if (sig == SIGALRM)
+     return "SIGALRM";
+ #endif
+diff --git "a/C:\\Users\\Carson\\AppData\\Local\\Temp\\opencode\\kissat-vendor-exp\\pristine\\kissat-8af8e56f174b778aef3aa45af9f739b2a5f492c2\\src/inlineassign.h" "b/C:\\Users\\Carson\\AppData\\Local\\Temp\\opencode\\kissat-vendor-exp\\work\\src/inlineassign.h"
+index b8d3b88..e71aca7 100644
+--- "a/C:\\Users\\Carson\\AppData\\Local\\Temp\\opencode\\kissat-vendor-exp\\pristine\\kissat-8af8e56f174b778aef3aa45af9f739b2a5f492c2\\src/inlineassign.h"
++++ "b/C:\\Users\\Carson\\AppData\\Local\\Temp\\opencode\\kissat-vendor-exp\\work\\src/inlineassign.h"
+@@ -17,7 +17,12 @@ static inline void kissat_assign (kissat *solver, const bool probing,
+   watches watches = WATCHES (not_lit);
+   if (!kissat_empty_vector (&watches)) {
+     watch *w = BEGIN_WATCHES (watches);
++#ifdef _MSC_VER
++    /* no prefetch hint in MSVC C; builtin is performance-only */
++    (void) w;
++#else
+     __builtin_prefetch (w, 0, 1);
++#endif
+   }
+ 
+ #ifndef FAST_ASSIGN
+diff --git "a/C:\\Users\\Carson\\AppData\\Local\\Temp\\opencode\\kissat-vendor-exp\\pristine\\kissat-8af8e56f174b778aef3aa45af9f739b2a5f492c2\\src/keatures.h" "b/C:\\Users\\Carson\\AppData\\Local\\Temp\\opencode\\kissat-vendor-exp\\work\\src/keatures.h"
+index d0652be..9526b7b 100644
+--- "a/C:\\Users\\Carson\\AppData\\Local\\Temp\\opencode\\kissat-vendor-exp\\pristine\\kissat-8af8e56f174b778aef3aa45af9f739b2a5f492c2\\src/keatures.h"
++++ "b/C:\\Users\\Carson\\AppData\\Local\\Temp\\opencode\\kissat-vendor-exp\\work\\src/keatures.h"
+@@ -1,7 +1,8 @@
+ #ifndef _keatures_h_INCLUDED
+ #define _keatures_h_INCLUDED
+ 
+-#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
++#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && \
++    (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+ #define KISSAT_IS_BIG_ENDIAN
+ #endif
+ 
+diff --git "a/C:\\Users\\Carson\\AppData\\Local\\Temp\\opencode\\kissat-vendor-exp\\pristine\\kissat-8af8e56f174b778aef3aa45af9f739b2a5f492c2\\src/main.c" "b/C:\\Users\\Carson\\AppData\\Local\\Temp\\opencode\\kissat-vendor-exp\\work\\src/main.c"
+index 2ff4552..a08ce6f 100644
+--- "a/C:\\Users\\Carson\\AppData\\Local\\Temp\\opencode\\kissat-vendor-exp\\pristine\\kissat-8af8e56f174b778aef3aa45af9f739b2a5f492c2\\src/main.c"
++++ "b/C:\\Users\\Carson\\AppData\\Local\\Temp\\opencode\\kissat-vendor-exp\\work\\src/main.c"
+@@ -39,7 +39,9 @@ extern int kissat_dump (kissat *);
+ 
+ #include "error.h"
+ #include "random.h"
++#ifndef _WIN32
+ #include <strings.h>
++#endif
+ 
+ int main (int argc, char **argv) {
+   int res;
+diff --git "a/C:\\Users\\Carson\\AppData\\Local\\Temp\\opencode\\kissat-vendor-exp\\pristine\\kissat-8af8e56f174b778aef3aa45af9f739b2a5f492c2\\src/rank.h" "b/C:\\Users\\Carson\\AppData\\Local\\Temp\\opencode\\kissat-vendor-exp\\work\\src/rank.h"
+index 2835365..b0ad2ea 100644
+--- "a/C:\\Users\\Carson\\AppData\\Local\\Temp\\opencode\\kissat-vendor-exp\\pristine\\kissat-8af8e56f174b778aef3aa45af9f739b2a5f492c2\\src/rank.h"
++++ "b/C:\\Users\\Carson\\AppData\\Local\\Temp\\opencode\\kissat-vendor-exp\\work\\src/rank.h"
+@@ -29,8 +29,7 @@
+ \
+     VTYPE *V_RADIX = (V); \
+ \
+-    const size_t LENGTH_RADIX = 8; \
+-    const size_t WIDTH_RADIX = (1 << LENGTH_RADIX); \
++    enum { LENGTH_RADIX = 8, WIDTH_RADIX = (1 << LENGTH_RADIX) }; \
+     const RTYPE MASK_RADIX = WIDTH_RADIX - 1; \
+ \
+     size_t COUNT_RADIX[WIDTH_RADIX]; \
+diff --git "a/C:\\Users\\Carson\\AppData\\Local\\Temp\\opencode\\kissat-vendor-exp\\pristine\\kissat-8af8e56f174b778aef3aa45af9f739b2a5f492c2\\src/resources.c" "b/C:\\Users\\Carson\\AppData\\Local\\Temp\\opencode\\kissat-vendor-exp\\work\\src/resources.c"
+index 31c0378..9373c34 100644
+--- "a/C:\\Users\\Carson\\AppData\\Local\\Temp\\opencode\\kissat-vendor-exp\\pristine\\kissat-8af8e56f174b778aef3aa45af9f739b2a5f492c2\\src/resources.c"
++++ "b/C:\\Users\\Carson\\AppData\\Local\\Temp\\opencode\\kissat-vendor-exp\\work\\src/resources.c"
+@@ -1,5 +1,12 @@
+ #include "resources.h"
+ 
++#ifdef _WIN32
++#include <time.h>
++
++double kissat_wall_clock_time (void) {
++  return (double) clock () / (double) CLOCKS_PER_SEC;
++}
++#else
+ #include <sys/time.h>
+ 
+ double kissat_wall_clock_time (void) {
+@@ -8,6 +15,7 @@ double kissat_wall_clock_time (void) {
+     return 0;
+   return 1e-6 * tv.tv_usec + tv.tv_sec;
+ }
++#endif
+ 
+ #ifndef QUIET
+ 
+@@ -18,11 +26,16 @@ double kissat_wall_clock_time (void) {
+ #include <inttypes.h>
+ #include <stdio.h>
+ #include <string.h>
++#ifndef _WIN32
+ #include <sys/resource.h>
+-#include <sys/types.h>
+ #include <unistd.h>
++#endif
++#include <sys/types.h>
+ 
+ double kissat_process_time (void) {
++#ifdef _WIN32
++  return (double) clock () / (double) CLOCKS_PER_SEC;
++#else
+   struct rusage u;
+   double res;
+   if (getrusage (RUSAGE_SELF, &u))
+@@ -30,16 +43,23 @@ double kissat_process_time (void) {
+   res = u.ru_utime.tv_sec + 1e-6 * u.ru_utime.tv_usec;
+   res += u.ru_stime.tv_sec + 1e-6 * u.ru_stime.tv_usec;
+   return res;
++#endif
+ }
+ 
+ uint64_t kissat_maximum_resident_set_size (void) {
++#ifdef _WIN32
++  return 0;
++#else
+   struct rusage u;
+   if (getrusage (RUSAGE_SELF, &u))
+     return 0;
+   return ((uint64_t) u.ru_maxrss) << 10;
++#endif
+ }
+ 
+-#ifdef __APPLE__
++#ifdef _WIN32
++uint64_t kissat_current_resident_set_size (void) { return 0; }
++#elif defined(__APPLE__)
+ 
+ #include <mach/task.h>
+ mach_port_t mach_task_self (void);
+diff --git "a/C:\\Users\\Carson\\AppData\\Local\\Temp\\opencode\\kissat-vendor-exp\\pristine\\kissat-8af8e56f174b778aef3aa45af9f739b2a5f492c2\\src/utilities.h" "b/C:\\Users\\Carson\\AppData\\Local\\Temp\\opencode\\kissat-vendor-exp\\work\\src/utilities.h"
+index 392aaaf..8d6a0e2 100644
+--- "a/C:\\Users\\Carson\\AppData\\Local\\Temp\\opencode\\kissat-vendor-exp\\pristine\\kissat-8af8e56f174b778aef3aa45af9f739b2a5f492c2\\src/utilities.h"
++++ "b/C:\\Users\\Carson\\AppData\\Local\\Temp\\opencode\\kissat-vendor-exp\\work\\src/utilities.h"
+@@ -6,6 +6,34 @@
+ #include <stdint.h>
+ #include <stdlib.h>
+ 
++#ifdef _MSC_VER
++#include <intrin.h>
++static inline unsigned kissat_clz_msvc (unsigned x) {
++  unsigned long index;
++  if (!x)
++    return 32;
++  _BitScanReverse (&index, x);
++  return 31u - (unsigned) index;
++}
++static inline unsigned kissat_clzl_msvc (unsigned long x) {
++  unsigned long index;
++  if (!x)
++    return 32;
++  _BitScanReverse (&index, x);
++  return 31u - (unsigned) index;
++}
++static inline unsigned kissat_clzll_msvc (unsigned long long x) {
++  unsigned long index;
++  if (!x)
++    return 64;
++  _BitScanReverse64 (&index, x);
++  return 63u - (unsigned) index;
++}
++#define __builtin_clz(x) kissat_clz_msvc (x)
++#define __builtin_clzl(x) kissat_clzl_msvc (x)
++#define __builtin_clzll(x) kissat_clzll_msvc (x)
++#endif
++
+ typedef uintptr_t word;
+ typedef uintptr_t w2rd[2];
+ 
+diff --git "a/C:\\Users\\Carson\\AppData\\Local\\Temp\\opencode\\kissat-vendor-exp\\pristine\\kissat-8af8e56f174b778aef3aa45af9f739b2a5f492c2\\src/watch.h" "b/C:\\Users\\Carson\\AppData\\Local\\Temp\\opencode\\kissat-vendor-exp\\work\\src/watch.h"
+index 50afdb0..a42aa12 100644
+--- "a/C:\\Users\\Carson\\AppData\\Local\\Temp\\opencode\\kissat-vendor-exp\\pristine\\kissat-8af8e56f174b778aef3aa45af9f739b2a5f492c2\\src/watch.h"
++++ "b/C:\\Users\\Carson\\AppData\\Local\\Temp\\opencode\\kissat-vendor-exp\\work\\src/watch.h"
+@@ -17,21 +17,21 @@ typedef struct binary_tagged_reference large_watch;
+ 
+ struct binary_tagged_literal {
+ #ifdef KISSAT_IS_BIG_ENDIAN
+-  bool binary : 1;
++  unsigned binary : 1;
+   unsigned lit : 31;
+ #else
+   unsigned lit : 31;
+-  bool binary : 1;
++  unsigned binary : 1;
+ #endif
+ };
+ 
+ struct binary_tagged_reference {
+ #ifdef KISSAT_IS_BIG_ENDIAN
+-  bool binary : 1;
++  unsigned binary : 1;
+   unsigned ref : 31;
+ #else
+   unsigned ref : 31;
+-  bool binary : 1;
++  unsigned binary : 1;
+ #endif
+ };
+ 

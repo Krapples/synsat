@@ -279,6 +279,21 @@ option(SYNSAT_CFULL "Build the cfull C solver (provides synsat.exe by default; s
 # both solver executables are built (synsat_cpp.exe + synsat_cfull.exe)
 # and the C++-only CLI tests are registered against synsat_cpp.
 option(SYNSAT_CPP_SOLVER "Build legacy C++ synsat solver as synsat_cpp" OFF)
+# Vendored Kissat 4.0.4 (third_party/kissat/, rel-4.0.4 @ 8af8e56 with
+# the 14-file MSVC patchset applied in-tree; see
+# third_party/kissat/README.md). Default OFF: the build is then
+# unchanged and the kissat-wrapper main slice resolves the external
+# helper by discovery exactly as today. ON builds kissat_lib +
+# kissat_vendored and enables the in-process IPASIR main slice in
+# cf_kissat_wrapper.c (SYNSAT_HAVE_KISSAT_LIB); proof-emitting lanes
+# stay on the helper binary. Requires SYNSAT_CFULL=ON (the wrapper
+# slice lives in cfull).
+option(SYNSAT_KISSAT_VENDORED "Build vendored Kissat 4.0.4 lib+exe and enable the in-process IPASIR kissat-wrapper main slice (default OFF)" OFF)
+if(SYNSAT_KISSAT_VENDORED AND NOT SYNSAT_CFULL)
+  message(FATAL_ERROR
+    "SYNSAT_KISSAT_VENDORED requires SYNSAT_CFULL=ON: the vendored "
+    "Kissat library is consumed by cfull's cf_kissat_wrapper.c.")
+endif()
 if(SYNSAT_WITH_XZ)
   find_package(LibLZMA 5.2 REQUIRED)
   target_compile_definitions(synsat_core PRIVATE SYNSAT_HAVE_LIBLZMA=1)
@@ -582,7 +597,22 @@ endif()
 endif()  # SYNSAT_BUILD_CLI
 
 if(SYNSAT_CFULL)
+  if(SYNSAT_KISSAT_VENDORED)
+    add_subdirectory(third_party/kissat)
+  endif()
   add_subdirectory(cfull)
+  if(SYNSAT_KISSAT_VENDORED)
+    # After add_subdirectory(cfull): synsat_cfull exists. The IPASIR
+    # slice itself lives in cf_kissat_wrapper.c inside cfull_lib, so
+    # the definition + link must reach cfull_lib as well (its static
+    # consumers, synsat_cfull and the cfull tests, link kissat_lib
+    # transitively); synsat_cfull carries the definition + direct
+    # link too so a cf_main.c call site can use it.
+    target_compile_definitions(synsat_cfull PRIVATE SYNSAT_HAVE_KISSAT_LIB=1)
+    target_link_libraries(synsat_cfull PRIVATE kissat_lib)
+    target_compile_definitions(cfull_lib PRIVATE SYNSAT_HAVE_KISSAT_LIB=1)
+    target_link_libraries(cfull_lib PRIVATE kissat_lib)
+  endif()
   add_subdirectory(cfcert)
   add_subdirectory(csynth)
 endif()

@@ -12,6 +12,11 @@
 
 #include "cf_external.h"
 
+#if defined(SYNSAT_HAVE_KISSAT_LIB)
+#include "kissat.h"      /* vendored IPASIR surface (third_party/kissat/src) */
+#include "cf_solver.h"   /* cf_now_ns + CF_RESULT_* */
+#endif
+
 #if defined(__clang__)
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunsafe-buffer-usage"
@@ -300,6 +305,107 @@ done:
   CfIntVec_free(&parsed_model);
   if (!ok) model_out->len = 0;
   return ok;
+}
+
+/* ---- vendored-Kissat in-process main slice (IPASIR) ---- */
+
+bool cf_kissat_wrapper_have_inprocess(void) {
+#if defined(SYNSAT_HAVE_KISSAT_LIB)
+  return true;
+#else
+  return false;
+#endif
+}
+
+#if defined(SYNSAT_HAVE_KISSAT_LIB)
+typedef struct {
+  uint64_t deadline_ns;
+} CfkwDeadline;
+
+/* kissat terminate callback: nonzero asks the solver to stop, which
+ * reads back as UNKNOWN (10/20/0 are the only kissat_solve results),
+ * mirroring the subprocess path's timeout fall-through. */
+static int cfkw_terminate(void* state) {
+  const CfkwDeadline* deadline = (const CfkwDeadline*)state;
+  return deadline != NULL && cf_now_ns() >= deadline->deadline_ns;
+}
+#endif
+
+bool cf_kissat_wrapper_solve_inprocess(const CfCnfFormula* cnf,
+                                       int32_t declared_variables,
+                                       double timeout_seconds,
+                                       int* status_out, CfIntVec* model_out) {
+  if (status_out != NULL) *status_out = 0; /* CF_RESULT_UNKNOWN (cf_solver.h) */
+  if (model_out != NULL) model_out->len = 0;
+  if (cnf == NULL || model_out == NULL) return false;
+#if !defined(SYNSAT_HAVE_KISSAT_LIB)
+  (void)declared_variables;
+  (void)timeout_seconds;
+  return false;
+#else
+  {
+    int32_t max_var = cf_cnf_max_variable(cnf);
+    int32_t nvars = declared_variables > 0 ? declared_variables : 0;
+    kissat* solver;
+    CfkwDeadline deadline;
+    bool have_deadline = false;
+    size_t ci;
+    int res;
+    int status;
+
+    if (max_var > nvars) nvars = max_var;
+    solver = kissat_init();
+    if (solver == NULL) return false;
+    /* Stdout purity, mirroring the helper's -q: "quiet" (not
+     * "verbose", whose 0 is still a printing level) drives
+     * kissat_verbosity() to -1, suppressing progress reports. */
+    (void)kissat_set_option(solver, "quiet", 1);
+    (void)kissat_set_option(solver, "verbose", 0);
+    if (nvars > 0) kissat_reserve(solver, (int)nvars);
+    if (isfinite(timeout_seconds) && timeout_seconds > 0) {
+      uint64_t budget_ns;
+      uint64_t now_ns = cf_now_ns();
+      if (timeout_seconds >= 1.8e19 / 1000000000.0) {
+        budget_ns = UINT64_MAX / 2;
+      } else {
+        budget_ns = (uint64_t)(timeout_seconds * 1000000000.0);
+      }
+      deadline.deadline_ns =
+          budget_ns > UINT64_MAX - now_ns ? UINT64_MAX : now_ns + budget_ns;
+      have_deadline = true;
+    }
+    if (have_deadline)
+      kissat_set_terminate(solver, &deadline, cfkw_terminate);
+    for (ci = 0; ci < cnf->len; ci++) {
+      size_t j;
+      for (j = 0; j < cnf->clauses[ci].len; j++)
+        kissat_add(solver, (int)cnf->clauses[ci].data[j]);
+      kissat_add(solver, 0);
+    }
+    res = kissat_solve(solver);
+    status = (res == CF_RESULT_SAT || res == CF_RESULT_UNSAT)
+                 ? res
+                 : CF_RESULT_UNKNOWN;
+    if (status == CF_RESULT_SAT) {
+      int32_t var;
+      if (nvars > 0 && !cf_intvec_resize(model_out, (size_t)nvars)) {
+        kissat_release(solver);
+        model_out->len = 0;
+        return false;
+      }
+      /* Dense model over 1..nvars like the strict parser's: entry
+       * var-1 = signed literal. kissat_value 0 (don't-care, e.g. a
+       * declared variable in no clause) reads as false. */
+      for (var = 1; var <= nvars; var++) {
+        model_out->data[var - 1] =
+            kissat_value(solver, (int)var) > 0 ? var : -var;
+      }
+    }
+    kissat_release(solver);
+    if (status_out != NULL) *status_out = status;
+    return true;
+  }
+#endif
 }
 
 #if defined(__clang__)

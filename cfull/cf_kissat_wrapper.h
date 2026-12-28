@@ -81,4 +81,43 @@ bool cf_parse_kissat_wrapper_output(const char* output, size_t output_len,
                                     int32_t variables, int* status_out,
                                     CfIntVec* model_out);
 
+/* ---- vendored-Kissat in-process main slice (IPASIR) ----
+ *
+ * Compiled in only when the vendored library is linked
+ * (SYNSAT_KISSAT_VENDORED=ON, which defines SYNSAT_HAVE_KISSAT_LIB
+ * for cfull_lib; see root CMakeLists.txt). When not compiled in,
+ * cf_kissat_wrapper_have_inprocess() is false and
+ * cf_kissat_wrapper_solve_inprocess() returns false, so callers fall
+ * back to the subprocess helper path above unchanged. Proof-emitting
+ * lanes never use this API: the IPASIR surface has no proof sink, so
+ * they stay on a kissat binary (helper or kissat_vendored exe).
+ *
+ * cf_kissat_wrapper_have_inprocess: true iff the vendored library is
+ * linked into this build.
+ *
+ * cf_kissat_wrapper_solve_inprocess: the plain sequential main-kissat
+ * slice (cf_main.c) solved in-process over a materialized formula.
+ * Verdict/model mapping is identical to the subprocess path:
+ * *status_out receives CF_RESULT_SAT (10) / CF_RESULT_UNSAT (20) /
+ * CF_RESULT_UNKNOWN (0) -- the same values the kissat exit code and
+ * the strict parser produce -- and on SAT *model_out holds the dense
+ * model (entry var-1 = signed literal, kissat don't-care reads as
+ * false, exactly as cf_kwrap_model_satisfies expects; the caller
+ * still verifies it with cf_kwrap_model_satisfies and still applies
+ * the proof_backed_required discard rule). The model spans
+ * max(declared_variables, largest clause variable). A finite
+ * timeout_seconds > 0 installs kissat's terminate callback against a
+ * cf_now_ns() deadline (expiry reads as UNKNOWN, mirroring the
+ * subprocess timeout fall-through); timeout_seconds <= 0 or
+ * non-finite means no deadline, mirroring cf_external_run_capture's
+ * 0 = unbounded. Returns false (model_out emptied, *status_out =
+ * CF_RESULT_UNKNOWN when non-NULL) when the vendored library is not
+ * compiled in, on bad arguments, or on allocation failure.
+ * *model_out must be initialized. */
+bool cf_kissat_wrapper_have_inprocess(void);
+bool cf_kissat_wrapper_solve_inprocess(const CfCnfFormula* cnf,
+                                       int32_t declared_variables,
+                                       double timeout_seconds,
+                                       int* status_out, CfIntVec* model_out);
+
 #endif /* CFULL_CF_KISSAT_WRAPPER_H */
