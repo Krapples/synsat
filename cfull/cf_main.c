@@ -36,6 +36,7 @@
 #include "cf_registry.h"
 #include "cf_binary_factor.h"
 #include "cf_feature_transform.h"
+#include "cf_xor_gauss.h"
 
 /* Injected by CMake for --version (synsat_cfull target only, mirroring
  * cdcl/main.cpp); fallbacks keep cf_main.c buildable standalone. */
@@ -493,11 +494,19 @@ static bool cf_feed_cnf_formula(CfSolver* solver, const CfCnfFormula* f,
 static void cf_transform_state_free(CfCnfFormula* original,
                                     CfBinaryFactorResult* binary_result,
                                     CfIntVec* assignment,
-                                    CfFeatureTransformResult* feature_result) {
+                                    CfFeatureTransformResult* feature_result,
+                                    CfXorGaussResult* xor_result,
+                                    CfXorGaussPrimProofResult* xor_prim_result,
+                                    CfXorGaussSuperProofResult* xor_super_result,
+                                    CfGf2TierCResult* xor_tierc_result) {
   cf_cnf_formula_free(original);
   cf_binary_factor_result_free(binary_result);
   CfIntVec_free(assignment);
   cf_feature_transform_result_free(feature_result);
+  cf_xor_gauss_result_free(xor_result);
+  cf_xor_gauss_prim_proof_result_free(xor_prim_result);
+  cf_xor_gauss_super_proof_result_free(xor_super_result);
+  cf_gf2_tierc_result_free(xor_tierc_result);
 }
 
 /* Sequential-transform model repair (main.cpp binary-factor block
@@ -645,7 +654,7 @@ static void cf_print_config(const char* input_path, const CfOptions* opt,
                             const char* strategy_arg, const char* argv0,
                             const char* proof_path, const char* lrup_path,
                             bool lrup_binary, bool feature_transform_preview,
-                            bool binary_factor_preview,
+                            bool binary_factor_preview, bool xor_gauss,
                             long long binary_factor_bound,
                             double binary_factor_gate) {
   const char* reduce_name =
@@ -734,7 +743,7 @@ static void cf_print_config(const char* input_path, const CfOptions* opt,
   printf("symmetry=false\n");
   printf("satsuma=%s\n", satsuma_path);
   printf("symmetry_limit=0\n");
-  printf("xor_gauss=false\n");
+  printf("xor_gauss=%s\n", cf_bool_str(xor_gauss));
   printf("feature_transform=%s\n", cf_bool_str(feature_transform_preview));
   printf("binary_factor=%s\n", cf_bool_str(binary_factor_preview));
   printf("binary_factor_bound=%lld\n", binary_factor_bound);
@@ -788,8 +797,9 @@ static void cf_print_config(const char* input_path, const CfOptions* opt,
    * competitive stay deferred here, so feature-transform precedes
    * binary-factor exactly as upstream. */
   printf("strategy=%s\n", feature_transform_preview ? "feature-transform"
-                             : binary_factor_preview ? "binary-factor"
-                                                      : "cdcl");
+                              : binary_factor_preview ? "binary-factor"
+                              : xor_gauss                ? "xor-gauss"
+                                                         : "cdcl");
   printf("proof=%s\n", proof_path != NULL ? proof_path : "");
   printf("lrup=%s\n", lrup_path != NULL ? lrup_path : "");
   printf("lrup_binary=%s\n", cf_bool_str(lrup_binary));
@@ -1089,6 +1099,11 @@ int main(int argc, char** argv) {
                                      (or --strategy feature-transform);
                                      fenced off below when a proof file
                                      is requested */
+  bool xor_gauss = false; /* raw --xor-gauss (or --strategy xor-gauss);
+                             never fenced (main.cpp:2595-2604):
+                             --proof/--cube-lrup refuse, --lrup/
+                             --lrup-binary use the self-checked
+                             builders */
   long long binary_factor_bound = 0; /* --binary-factor-bound N */
   double binary_factor_gate = 5; /* --binary-factor-gate PCT (CLI
                                     default 5; competitive lanes only in
@@ -1172,6 +1187,9 @@ int main(int argc, char** argv) {
       }
       lrup_path = v;
       lrup_binary = strcmp(arg, "--lrup-binary") == 0;
+    } else if (strcmp(arg, "--xor-gauss") == 0) {
+      /* main.cpp:1726 */
+      xor_gauss = true;
     } else if (strcmp(arg, "--feature-transform") == 0) {
       /* main.cpp:1728 */
       feature_transform = true;
@@ -1330,6 +1348,9 @@ int main(int argc, char** argv) {
       } else if (strcmp(v, "binary-factor") == 0) {
         /* main.cpp:1940: the sequential binary-factor specialist */
         binary_factor = true;
+      } else if (strcmp(v, "xor-gauss") == 0) {
+        /* main.cpp:1942: the sequential xor-gauss specialist */
+        xor_gauss = true;
       } else {
         fprintf(stderr, "unsupported in cfull prototype: --strategy %s\n", v);
         return 2;
@@ -1367,11 +1388,13 @@ int main(int argc, char** argv) {
    * --initial-phases refuse the sequential transforms outright (a
    * later proof fence does not rescue the combination in cdcl
    * either). */
-  if (opt.conflict_limit != 0 && (binary_factor || feature_transform)) {
+  if (opt.conflict_limit != 0 &&
+      (binary_factor || feature_transform || xor_gauss)) {
     fprintf(stderr, "synsat: --conflicts requires plain CDCL search\n");
     return 2;
   }
-  if (initial_phases_path != NULL && (binary_factor || feature_transform)) {
+  if (initial_phases_path != NULL &&
+      (binary_factor || feature_transform || xor_gauss)) {
     fprintf(stderr, "synsat: --initial-phases requires plain CDCL search\n");
     return 2;
   }
@@ -1405,14 +1428,15 @@ int main(int argc, char** argv) {
     cf_print_config(input_path, &opt, initial_phases_path, time_limit, print_stats,
                     print_stats_json, no_model, progress_override, strategy_arg, argv[0],
                     proof_path, lrup_path, lrup_binary, feature_transform_preview,
-                    binary_factor_preview, binary_factor_bound, binary_factor_gate);
+                    binary_factor_preview, xor_gauss, binary_factor_bound,
+                    binary_factor_gate);
     free(initial_phases);
     return 0;
   }
 
   /* Proof-kind conflict (main.cpp:2524-2527), after --print-config as
    * in cdcl. The refusals cdcl checks here against --cubes /
-   * --competitive / --symmetry / --xor-gauss / --feature-transform /
+   * --competitive / --symmetry / --feature-transform /
    * --kissat-wrapper are unreachable in cfull (deferred exit-2 at
    * parse time above). --shrink, --clause-subsumption,
    * --binary-implication-simplification and the binary-strengthen
@@ -1424,12 +1448,37 @@ int main(int argc, char** argv) {
     return 2;
   }
 
-  /* Transform-conflict refusal (main.cpp:2653-2656), after
-   * --print-config and the proof-kind conflict but before fencing:
-   * the two sequential rewrites are never chained, and a proof fence
-   * does not rescue the combination. (The --cube-lrup/--cubes/
-   * --symmetry/--xor-gauss conflicts cdcl checks around it stay
-   * deferred exit-2 at parse time in cfull.) */
+  /* --xor-gauss proof refusal (main.cpp:2595-2600), before the
+   * transform-conflict refusals and fencing: a prim-affine
+   * refutation is certified by an LRUP resolution proof and a
+   * super-only one by a DEFINE+GAUSS text certificate, so
+   * --lrup/--lrup-binary are allowed while --proof (DRUP) refuses.
+   * (--cube-lrup also refuses upstream; it stays deferred exit-2
+   * at parse time here.) */
+  if (xor_gauss && proof_path != NULL) {
+    fprintf(stderr,
+            "--xor-gauss supports only LRUP proofs (prim-affine, or "
+            "super DEFINE+GAUSS with --lrup); drop --proof/--cube-lrup "
+            "(use --lrup/--lrup-binary)\n");
+    free(initial_phases);
+    return 2;
+  }
+
+  /* Transform-conflict refusals (main.cpp:2649-2656), after
+   * --print-config, the proof-kind conflict and the xor proof
+   * refusal but before fencing: the sequential rewrites are never
+   * chained in these combinations, and a proof fence does not
+   * rescue them. (--xor-gauss + --feature-transform is NOT refused:
+   * xor runs first, feature second if consistent, main.cpp:3857ff.)
+   * The --cube-lrup/--cubes/--symmetry conflicts cdcl checks
+   * around them stay deferred exit-2 at parse time in cfull. */
+  if (binary_factor && xor_gauss) {
+    fprintf(stderr,
+            "--binary-factor and --xor-gauss both rewrite the "
+            "formula; choose one\n");
+    free(initial_phases);
+    return 2;
+  }
   if (binary_factor && feature_transform) {
     fprintf(stderr,
             "--binary-factor and --feature-transform both rewrite the "
@@ -1441,7 +1490,11 @@ int main(int argc, char** argv) {
   /* Proof-backed fencing (main.cpp:2606-2688): --feature-transform
    * and --binary-factor are unverified sequential transforms, so a
    * --proof/--lrup/--lrup-binary request fences each off and
-   * proof-solves the original CNF instead of refusing.
+   * proof-solves the original CNF instead of refusing. --xor-gauss
+   * is deliberately NOT fenced (its builders self-certify; the
+   * --proof refusal above is its only proof fence), so with both
+   * --xor-gauss and --feature-transform under --lrup the feature
+   * stage is fenced while the xor stage still runs.
    * (--cube-lrup and --certified also participate in cdcl; both are
    * deferred exit-2 in cfull.) --shrink on/off does not interact: it
    * applies inside whichever solver runs, exactly as in cdcl. */
@@ -1617,11 +1670,20 @@ int main(int argc, char** argv) {
   CfCnfFormula transform_original;
   CfBinaryFactorResult binary_result;
   CfFeatureTransformResult feature_result;
+  CfXorGaussResult xor_result;
+  CfXorGaussPrimProofResult xor_prim_result;
+  CfXorGaussSuperProofResult xor_super_result;
+  CfGf2TierCResult xor_tierc_result;
   CfIntVec transform_assignment;
   bool binary_applied = false;
   bool feature_applied = false;
   bool binary_transformed_refuted = false;
   bool feature_transformed_refuted = false;
+  bool xor_refuted = false;
+  bool xor_prim_proved = false;
+  bool xor_super_proved = false;
+  bool transform_preset = false;
+  int preset_result = CF_RESULT_UNKNOWN;
   bool transform_oom = false;
   bool transform_load_oom = false;
   bool transform_ids = false;
@@ -1631,6 +1693,10 @@ int main(int argc, char** argv) {
   cf_cnf_formula_init(&transform_original);
   cf_binary_factor_result_init(&binary_result);
   cf_feature_transform_result_init(&feature_result);
+  cf_xor_gauss_result_init(&xor_result);
+  cf_xor_gauss_prim_proof_result_init(&xor_prim_result);
+  cf_xor_gauss_super_proof_result_init(&xor_super_result);
+  cf_gf2_tierc_result_init(&xor_tierc_result);
   memset(&transform_assignment, 0, sizeof(transform_assignment));
 
   CfParseCtx parse_ctx;
@@ -1644,7 +1710,228 @@ int main(int argc, char** argv) {
   callbacks.on_clause = cf_on_clause;
   int32_t declared_variables = 0;
   bool parsed;
-  if (binary_factor) {
+  if (xor_gauss) {
+    /* Sequential xor-gauss branch (main.cpp:3857-3980, with the
+     * feature-transform chain at :3982-4020): materialize the CNF,
+     * run analyze_xor_gauss (no deadline), print the detector line,
+     * then either preset UNSAT from a handled inconsistent system
+     * (prim LRUP builder under --lrup/--lrup-binary, super
+     * DEFINE+GAUSS builder under text --lrup, Tier-C checker PASS
+     * with no proof file, or the unverified accept when Tier-C
+     * abstains) or fall through: binary super-only under
+     * --lrup-binary and builder failures solve the original with
+     * proof recording, consistent systems chain into
+     * --feature-transform when present. --binary-factor combined
+     * with --xor-gauss was refused above; --proof likewise. */
+    int load_rc = cf_cnf_load_dimacs(input, &transform_original, &declared_variables);
+    parsed = load_rc == CF_CNF_LOAD_OK;
+    transform_load_oom = load_rc == CF_CNF_LOAD_OOM;
+    if (parsed) {
+      size_t ci;
+      bool gauss_handled = false;
+      if (declared_variables > CF_KMAX_DENSE_VAR) {
+        fprintf(stderr,
+                "c dense-cap: declared variables %" PRId32
+                " exceeds the dense-variable cap %d (1<<24); dense storage/model "
+                "emission capped at %d, verdict/exit semantics unchanged\n",
+                declared_variables, CF_KMAX_DENSE_VAR, CF_KMAX_DENSE_VAR);
+      }
+      for (ci = 0; ci < transform_original.len; ci++) {
+        size_t n = transform_original.clauses[ci].len;
+        parse_ctx.enc_clauses++;
+        parse_ctx.enc_lits += n;
+        if (n == 1) parse_ctx.enc_len1++;
+        else if (n == 2) parse_ctx.enc_len2++;
+        else if (n == 3) parse_ctx.enc_len3++;
+        else if (n >= 4 && n <= 7) parse_ctx.enc_len4_7++;
+        else if (n >= 8) parse_ctx.enc_len8plus++;
+        if (n > parse_ctx.enc_maxlen) parse_ctx.enc_maxlen = n;
+      }
+      transform_original_maxvar = cf_cnf_max_variable(&transform_original);
+      cf_cnf_formula_id_hex(&transform_original, declared_variables,
+                            transform_id_original);
+      memcpy(transform_id_solved, transform_id_original, sizeof(transform_id_solved));
+      transform_ids = true;
+      {
+        uint64_t gauss_started_ns = cf_now_ns();
+        bool analyzed = cf_analyze_xor_gauss(&transform_original, 0, 6, 200000,
+                                             0, NULL, &xor_result);
+        double gauss_seconds =
+            (double)(cf_now_ns() - gauss_started_ns) / 1000000000.0;
+        if (!analyzed) {
+          transform_oom = true;
+        } else {
+          /* GE harvest merge (main.cpp add_xor_ge): the counters
+           * travel in solver->stats so --stats-json reports them
+           * exactly as the cdcl merge into its Stats does. */
+          solver->stats.ge_rows_touched += xor_result.ge_rows_touched;
+          solver->stats.ge_row_entries_scanned +=
+              xor_result.ge_row_entries_scanned;
+          solver->stats.ge_wordops += xor_result.ge_wordops;
+          solver->stats.ge_det_visits_prim += xor_result.ge_det_visits_prim;
+          solver->stats.ge_det_visits_win += xor_result.ge_det_visits_win;
+          solver->stats.ge_abstain_cap_visits_prim +=
+              xor_result.ge_abstain_cap_visits_prim;
+          solver->stats.ge_abstain_cap_visits_win +=
+              xor_result.ge_abstain_cap_visits_win;
+          solver->stats.ge_abstain_matrix_cap += xor_result.ge_abstain_matrix_cap;
+          printf("c xor-gauss blocks=%zu super_vars=%zu rank=%zu "
+                 "prim_blocks=%zu prim_vars=%zu prim_rank=%zu "
+                 "prim_inconsistent=%d inconsistent=%d seconds=%g\n",
+                 xor_result.blocks, xor_result.super_vars, xor_result.rank,
+                 xor_result.prim_blocks, xor_result.prim_vars,
+                 xor_result.prim_rank, xor_result.prim_inconsistent ? 1 : 0,
+                 xor_result.inconsistent ? 1 : 0, gauss_seconds);
+          fflush(stdout);
+          if (xor_result.inconsistent) {
+            if (lrup_path != NULL && xor_result.prim_inconsistent) {
+              uint64_t proof_started_ns = cf_now_ns();
+              bool built_ok = cf_build_xor_gauss_prim_proof(
+                  &transform_original, NULL, &xor_prim_result);
+              double proof_seconds =
+                  (double)(cf_now_ns() - proof_started_ns) / 1000000000.0;
+              if (!built_ok) {
+                transform_oom = true;
+              } else {
+                printf("c xor-gauss proof available=%d dependency=%zu "
+                       "resolvents=%zu seconds=%g\n",
+                       xor_prim_result.proof_available ? 1 : 0,
+                       xor_prim_result.dependency_size,
+                       xor_prim_result.resolvents, proof_seconds);
+                fflush(stdout);
+                if (xor_prim_result.proof_available) {
+                  xor_prim_proved = true;
+                  gauss_handled = true;
+                } else if (xor_prim_result.failure[0] != '\0') {
+                  printf("c xor-gauss proof unavailable: %s; falling back "
+                         "to proof-recording solve\n",
+                         xor_prim_result.failure);
+                  fflush(stdout);
+                }
+              }
+            } else if (lrup_path != NULL && !xor_result.prim_inconsistent &&
+                       !lrup_binary) {
+              uint64_t proof_started_ns = cf_now_ns();
+              bool built_ok = cf_build_xor_gauss_super_proof(
+                  &transform_original, NULL, declared_variables,
+                  &xor_super_result);
+              double proof_seconds =
+                  (double)(cf_now_ns() - proof_started_ns) / 1000000000.0;
+              if (!built_ok) {
+                transform_oom = true;
+              } else {
+                printf("c xor-gauss super proof available=%d dependency=%zu "
+                       "supers=%zu bytes=%zu seconds=%g\n",
+                       xor_super_result.proof_available ? 1 : 0,
+                       xor_super_result.dependency_size, xor_super_result.supers,
+                       xor_super_result.text_len, proof_seconds);
+                fflush(stdout);
+                if (xor_super_result.proof_available) {
+                  xor_super_proved = true;
+                  gauss_handled = true;
+                } else if (xor_super_result.failure[0] != '\0') {
+                  printf("c xor-gauss super proof unavailable: %s; falling "
+                         "back to proof-recording solve\n",
+                         xor_super_result.failure);
+                  fflush(stdout);
+                }
+              }
+            } else if (lrup_path == NULL) {
+              /* No proof file: Tier-C producer + checker gate
+               * (main.cpp:3928-3972). --certified stays deferred
+               * exit-2, so the certified disjuncts are unreachable
+               * here exactly as in the fenced transforms. */
+              bool tierc_proved = false;
+              uint64_t tierc_started_ns = cf_now_ns();
+              bool built_ok = cf_build_gf2_tierc_certificate(
+                  &transform_original, NULL, &xor_tierc_result);
+              double tierc_seconds =
+                  (double)(cf_now_ns() - tierc_started_ns) / 1000000000.0;
+              printf("c xor-gauss tierc available=%d system=%s dependency=%zu "
+                     "W=%" PRIu64 " seconds=%g\n",
+                     xor_tierc_result.available ? 1 : 0,
+                     xor_tierc_result.system[0] != '\0' ? xor_tierc_result.system
+                                                       : "-",
+                     xor_tierc_result.dependency_size, xor_tierc_result.work,
+                     tierc_seconds);
+              fflush(stdout);
+              if (built_ok && xor_tierc_result.available &&
+                  transform_id_original[0] != '\0') {
+                tierc_proved = true;
+                gauss_handled = true;
+              } else if (xor_tierc_result.failure[0] != '\0') {
+                printf("c xor-gauss tierc unavailable: %s; unverified "
+                       "refutation\n",
+                       xor_tierc_result.failure);
+                fflush(stdout);
+              }
+              if (!tierc_proved) {
+                xor_refuted = true;
+                gauss_handled = true;
+              }
+            }
+            /* Remaining case: --lrup-binary with only the window
+             * (super) system inconsistent falls through to the
+             * proof-recording solve below (gauss_handled stays
+             * false), as in cdcl. */
+          }
+          if (!transform_oom && gauss_handled) {
+            transform_preset = true;
+            preset_result = CF_RESULT_UNSAT;
+          } else if (!transform_oom && feature_transform) {
+            /* xor runs first; feature second when consistent
+             * (main.cpp:3982). A handled inconsistency preset
+             * above skips this stage entirely. */
+            uint64_t feature_started_ns = cf_now_ns();
+            bool fanlz = cf_analyze_feature_transform(
+                &transform_original, declared_variables, 0, NULL,
+                &feature_result);
+            if (!fanlz) {
+              transform_oom = true;
+            } else {
+              double feature_seconds =
+                  (double)(cf_now_ns() - feature_started_ns) / 1000000000.0;
+              int32_t reserve_vars;
+              printf("c feature-transform blocks=%zu supers=%zu feature=%s "
+                     "clauses=%zu->%zu seconds=%g\n",
+                     feature_result.blocks, feature_result.supers,
+                     feature_result.feature[0] != '\0' ? feature_result.feature
+                                                       : "none",
+                     feature_result.clauses_before, feature_result.clauses_after,
+                     feature_seconds);
+              fflush(stdout);
+              if (feature_result.has_transform) {
+                feature_applied = true;
+                cf_cnf_formula_id_hex(&feature_result.transformed,
+                                      feature_result.transformed_vars,
+                                      transform_id_solved);
+                reserve_vars = feature_result.transformed_vars <
+                                       CF_KHEADER_RESERVE_CAP
+                                   ? feature_result.transformed_vars
+                                   : CF_KHEADER_RESERVE_CAP;
+                if (!cf_feed_cnf_formula(solver, &feature_result.transformed,
+                                          reserve_vars))
+                  transform_oom = true;
+              } else {
+                reserve_vars = declared_variables < CF_KHEADER_RESERVE_CAP
+                                   ? declared_variables
+                                   : CF_KHEADER_RESERVE_CAP;
+                if (!cf_feed_cnf_formula(solver, &transform_original,
+                                          reserve_vars))
+                  transform_oom = true;
+              }
+            }
+          } else if (!transform_oom) {
+            int32_t reserve_vars = declared_variables < CF_KHEADER_RESERVE_CAP
+                                       ? declared_variables
+                                       : CF_KHEADER_RESERVE_CAP;
+            if (!cf_feed_cnf_formula(solver, &transform_original, reserve_vars))
+              transform_oom = true;
+          }
+        }
+      }
+    }
+  } else if (binary_factor) {
     int load_rc = cf_cnf_load_dimacs(input, &transform_original, &declared_variables);
     parsed = load_rc == CF_CNF_LOAD_OK;
     transform_load_oom = load_rc == CF_CNF_LOAD_OOM;
@@ -1825,7 +2112,9 @@ int main(int argc, char** argv) {
     }
 #endif
     cf_transform_state_free(&transform_original, &binary_result,
-                              &transform_assignment, &feature_result);
+                              &transform_assignment, &feature_result, &xor_result,
+                               &xor_prim_result, &xor_super_result,
+                               &xor_tierc_result);
     cf_free(solver);
     free(initial_phases);
     return 2;
@@ -1851,7 +2140,9 @@ int main(int argc, char** argv) {
     }
 #endif
     cf_transform_state_free(&transform_original, &binary_result,
-                              &transform_assignment, &feature_result);
+                              &transform_assignment, &feature_result, &xor_result,
+                               &xor_prim_result, &xor_super_result,
+                               &xor_tierc_result);
     cf_free(solver);
     free(initial_phases);
     return 2;
@@ -1887,22 +2178,29 @@ int main(int argc, char** argv) {
     progress.no_color = no_color != NULL;
     free(no_color);
   }
-  if (progress_enabled) cf_set_progress_observer(solver, cf_progress_observer, &progress);
   int result;
   if (transform_oom) {
     /* Materialize/analyze/feed failure: no solve runs; the common
      * terminal-error block below reports it (watchdog stopped there,
      * as on the plain path). */
-    if (progress_enabled) cf_set_progress_observer(solver, NULL, NULL);
     result = CF_PROP_OOM;
+  } else if (transform_preset) {
+    /* Handled xor-gauss inconsistency (proved builder, Tier-C PASS,
+     * or unverified accept): the verdict is preset UNSAT and no
+     * solver run happens, exactly as in cdcl where gauss_inconsistent
+     * skips every solve below. */
+    result = preset_result;
   } else {
+    if (progress_enabled)
+      cf_set_progress_observer(solver, cf_progress_observer, &progress);
     result = cf_solve(solver);
     if (progress_enabled) cf_set_progress_observer(solver, NULL, NULL);
   }
   /* With proof timing on, cf_solve already timed search_ns itself
    * (excluding proof_record_ns, synsat.cpp:3659); otherwise keep the
-   * historical CLI-side accumulation, byte-identical for plain runs. */
-  if (!proof_recording_enabled)
+   * historical CLI-side accumulation, byte-identical for plain runs.
+   * A preset xor verdict ran no solve, so its search_ns stays 0. */
+  if (!proof_recording_enabled && !transform_preset)
     solver->stats.search_ns += cf_now_ns() - search_started_ns;
 #if defined(_WIN32)
   if (watchdog_thread) {
@@ -1922,7 +2220,9 @@ int main(int argc, char** argv) {
     /* terminal error: error exit, NO definitive verdict line */
     fprintf(stderr, "synsat: out of memory\n");
     cf_transform_state_free(&transform_original, &binary_result,
-                              &transform_assignment, &feature_result);
+                              &transform_assignment, &feature_result, &xor_result,
+                               &xor_prim_result, &xor_super_result,
+                               &xor_tierc_result);
     cf_free(solver);
     free(initial_phases);
     return 2;
@@ -1930,7 +2230,9 @@ int main(int argc, char** argv) {
   if (result == CF_PROP_CONFIG) {
     fprintf(stderr, "synsat: solver configuration error\n");
     cf_transform_state_free(&transform_original, &binary_result,
-                              &transform_assignment, &feature_result);
+                              &transform_assignment, &feature_result, &xor_result,
+                               &xor_prim_result, &xor_super_result,
+                               &xor_tierc_result);
     cf_free(solver);
     free(initial_phases);
     return 2;
@@ -1952,7 +2254,9 @@ int main(int argc, char** argv) {
     if (projected < 0) {
       fprintf(stderr, "synsat: out of memory\n");
       cf_transform_state_free(&transform_original, &binary_result,
-                              &transform_assignment, &feature_result);
+                              &transform_assignment, &feature_result, &xor_result,
+                               &xor_prim_result, &xor_super_result,
+                               &xor_tierc_result);
       cf_free(solver);
       free(initial_phases);
       return 2;
@@ -1972,7 +2276,9 @@ int main(int argc, char** argv) {
         CfIntVec_free(&repair_assignment);
         fprintf(stderr, "synsat: out of memory\n");
         cf_transform_state_free(&transform_original, &binary_result,
-                                &transform_assignment, &feature_result);
+                                &transform_assignment, &feature_result, &xor_result,
+                               &xor_prim_result, &xor_super_result,
+                               &xor_tierc_result);
         cf_free(solver);
         free(initial_phases);
         return 2;
@@ -1981,7 +2287,9 @@ int main(int argc, char** argv) {
         CfIntVec_free(&repair_assignment);
         fprintf(stderr, "synsat: cannot start --time-limit watchdog\n");
         cf_transform_state_free(&transform_original, &binary_result,
-                                &transform_assignment, &feature_result);
+                                &transform_assignment, &feature_result, &xor_result,
+                               &xor_prim_result, &xor_super_result,
+                               &xor_tierc_result);
         cf_free(solver);
         free(initial_phases);
         return 2;
@@ -2018,7 +2326,9 @@ int main(int argc, char** argv) {
     if (projected < 0) {
       fprintf(stderr, "synsat: out of memory\n");
       cf_transform_state_free(&transform_original, &binary_result,
-                              &transform_assignment, &feature_result);
+                              &transform_assignment, &feature_result, &xor_result,
+                               &xor_prim_result, &xor_super_result,
+                               &xor_tierc_result);
       cf_free(solver);
       free(initial_phases);
       return 2;
@@ -2038,7 +2348,9 @@ int main(int argc, char** argv) {
         CfIntVec_free(&repair_assignment);
         fprintf(stderr, "synsat: out of memory\n");
         cf_transform_state_free(&transform_original, &binary_result,
-                                &transform_assignment, &feature_result);
+                                &transform_assignment, &feature_result, &xor_result,
+                               &xor_prim_result, &xor_super_result,
+                               &xor_tierc_result);
         cf_free(solver);
         free(initial_phases);
         return 2;
@@ -2047,7 +2359,9 @@ int main(int argc, char** argv) {
         CfIntVec_free(&repair_assignment);
         fprintf(stderr, "synsat: cannot start --time-limit watchdog\n");
         cf_transform_state_free(&transform_original, &binary_result,
-                                &transform_assignment, &feature_result);
+                                &transform_assignment, &feature_result, &xor_result,
+                               &xor_prim_result, &xor_super_result,
+                               &xor_tierc_result);
         cf_free(solver);
         free(initial_phases);
         return 2;
@@ -2090,14 +2404,21 @@ int main(int argc, char** argv) {
   /* sequential_recording_won (main.cpp:4916-4920): recording + UNSAT
    * on the plain/fenced/fall-through paths; a transformed refutation
    * never counts as recorded. */
-  bool proof_recorded = result == CF_RESULT_UNSAT && proof_recording_enabled &&
-                        !binary_transformed_refuted &&
-                        !feature_transformed_refuted;
+  bool proof_recorded = result == CF_RESULT_UNSAT &&
+                        ((proof_recording_enabled && !xor_refuted &&
+                          !binary_transformed_refuted &&
+                          !feature_transformed_refuted) ||
+                         xor_prim_proved || xor_super_proved);
+  /* Tier-C bound (main.cpp:4973-4977 sequential site): proof-backed
+   * only from a checker PASS bound to formula_id_original. */
+  bool xor_tierc_bound = result == CF_RESULT_UNSAT &&
+                         xor_tierc_result.available &&
+                         formula_id_original[0] != '\0';
   const char* trust_tier;
   if (result == CF_RESULT_UNKNOWN) trust_tier = "unknown";
   else if (result == CF_RESULT_SAT)
     trust_tier = (no_model || model_truncated || !model_emitted) ? "unverified" : "proof-backed";
-  else trust_tier = proof_recorded ? "proof-backed" : "unverified";
+  else trust_tier = (proof_recorded || xor_tierc_bound) ? "proof-backed" : "unverified";
 
   /* ---- stdout verdict ---- */
   if (strcmp(trust_tier, "unverified") == 0) {
@@ -2105,6 +2426,8 @@ int main(int argc, char** argv) {
       printf("c UNVERIFIED: SAT model suppressed (--no-model); no witness emitted to check\n");
     } else if (result == CF_RESULT_SAT && model_truncated) {
       printf("c UNVERIFIED: SAT model truncated at var cap; no complete witness emitted to check\n");
+    } else if (result == CF_RESULT_UNSAT && xor_refuted) {
+      printf("c UNVERIFIED: xor-gauss equations have no DRUP proof\n");
     } else if (result == CF_RESULT_UNSAT && feature_transformed_refuted) {
       printf("c UNVERIFIED: feature-transform (pair features) transformed clauses "
              "have no proof against the original formula\n");
@@ -2115,6 +2438,12 @@ int main(int argc, char** argv) {
       printf("c UNVERIFIED: UNSAT without proof recording (no --proof/--lrup certificate "
              "emitted and --certified/--require-proof not given)\n");
     }
+  }
+  if (result == CF_RESULT_UNSAT && xor_tierc_bound) {
+    printf("c xor-gauss tierc verified system=%s dependency=%zu W=%" PRIu64
+           " formula_id_original=%s\n",
+           xor_tierc_result.system, xor_tierc_result.dependency_size,
+           xor_tierc_result.work, formula_id_original);
   }
   if (result == CF_RESULT_SAT && no_model) {
     printf("s SATISFIABLE\n");
@@ -2169,14 +2498,32 @@ int main(int argc, char** argv) {
     if (proof_out == NULL) {
       fprintf(stderr, "cannot open proof output: %s\n", proof_output_path);
       cf_transform_state_free(&transform_original, &binary_result,
-                              &transform_assignment, &feature_result);
+                              &transform_assignment, &feature_result, &xor_result,
+                               &xor_prim_result, &xor_super_result,
+                               &xor_tierc_result);
       cf_free(solver);
       free(initial_phases);
       return 2;
     }
     bool proof_ok;
     char proof_err[256] = "";
-    if (lrup_path != NULL) {
+    if (xor_prim_proved) {
+      /* Prim builder log (main.cpp:5296-5302): text or binary over
+       * the original clause count, never the solver's log. */
+      proof_ok = lrup_binary
+                     ? cf_xor_gauss_prim_proof_write_binary(
+                           proof_out, &xor_prim_result, transform_original.len,
+                           proof_err, sizeof(proof_err))
+                     : cf_xor_gauss_prim_proof_write_text(
+                           proof_out, &xor_prim_result, transform_original.len,
+                           proof_err, sizeof(proof_err));
+    } else if (xor_super_proved) {
+      /* Super DEFINE+GAUSS text certificate (main.cpp:5303-5306);
+       * text-only by construction, reached only under --lrup. */
+      proof_ok = xor_super_result.text_len == 0 ||
+                 fwrite(xor_super_result.text, 1, xor_super_result.text_len,
+                        proof_out) == xor_super_result.text_len;
+    } else if (lrup_path != NULL) {
       proof_ok = lrup_binary
                      ? cf_write_lrup_binary(proof_out, solver, proof_err,
                                             sizeof(proof_err))
@@ -2191,7 +2538,9 @@ int main(int argc, char** argv) {
       else
         fprintf(stderr, "cannot finish proof output: %s\n", proof_output_path);
       cf_transform_state_free(&transform_original, &binary_result,
-                              &transform_assignment, &feature_result);
+                              &transform_assignment, &feature_result, &xor_result,
+                               &xor_prim_result, &xor_super_result,
+                               &xor_tierc_result);
       cf_free(solver);
       free(initial_phases);
       return 2;
@@ -2199,7 +2548,9 @@ int main(int argc, char** argv) {
     if (close_rc != 0) {
       fprintf(stderr, "cannot finish proof output: %s\n", proof_output_path);
       cf_transform_state_free(&transform_original, &binary_result,
-                              &transform_assignment, &feature_result);
+                              &transform_assignment, &feature_result, &xor_result,
+                               &xor_prim_result, &xor_super_result,
+                               &xor_tierc_result);
       cf_free(solver);
       free(initial_phases);
       return 2;
@@ -2349,6 +2700,19 @@ int main(int argc, char** argv) {
       JNUM("mc_learned", s->mc_learned);
       JNUM("sc_learned_lbd_sum", s->sc_learned_lbd_sum);
       JNUM("mc_learned_lbd_sum", s->mc_learned_lbd_sum);
+      if (s->ge_det_visits_prim || s->ge_det_visits_win || s->ge_rows_touched ||
+          s->ge_wordops || s->ge_abstain_matrix_cap ||
+          s->ge_abstain_cap_visits_prim || s->ge_abstain_cap_visits_win ||
+          s->ge_row_entries_scanned) {
+        JNUM("ge_rows_touched", s->ge_rows_touched);
+        JNUM("ge_row_entries_scanned", s->ge_row_entries_scanned);
+        JNUM("ge_wordops", s->ge_wordops);
+        JNUM("ge_det_visits_prim", s->ge_det_visits_prim);
+        JNUM("ge_det_visits_win", s->ge_det_visits_win);
+        JNUM("ge_abstain_cap_visits_prim", s->ge_abstain_cap_visits_prim);
+        JNUM("ge_abstain_cap_visits_win", s->ge_abstain_cap_visits_win);
+        JNUM("ge_abstain_matrix_cap", s->ge_abstain_matrix_cap);
+      }
       if (s->phase_timing_enabled > 0) {
         JNUM("propagate_ns", s->propagate_ns);
         JNUM("minimize_ns", s->minimize_ns);
@@ -2387,7 +2751,9 @@ int main(int argc, char** argv) {
   }
 
   cf_transform_state_free(&transform_original, &binary_result,
-                              &transform_assignment, &feature_result);
+                              &transform_assignment, &feature_result, &xor_result,
+                               &xor_prim_result, &xor_super_result,
+                               &xor_tierc_result);
   cf_free(solver);
   free(initial_phases);
   return result == CF_RESULT_SAT ? 10 : result == CF_RESULT_UNSAT ? 20 : 0;

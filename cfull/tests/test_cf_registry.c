@@ -11,7 +11,7 @@
  * 100-column wrap, the three stage-1 flags absent from --help text).
  * Byte-identity of --help against the C++ solver is verified outside
  * CTest (captured oracle diff; see the Phase 2b report). The extra
- * c_status field pins cf_main.c's accepted/deferred split (55/38). */
+ * c_status field pins cf_main.c's accepted/deferred split (56/37). */
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -161,12 +161,15 @@ static void test_name_inventory(void) {
           "registry names differ from the parser inventory at %zu: %s vs %s",
           i, got[i], kExpectedNames[i]);
   /* cf_main.c accepted/deferred split pinned by the registry status. */
-  CHECK(accepted == 55, "accepted count %d != 55", accepted);
-  CHECK(deferred == 38, "deferred count %d != 38", deferred);
+  CHECK(accepted == 56, "accepted count %d != 56", accepted);
+  CHECK(deferred == 37, "deferred count %d != 37", deferred);
   CHECK(cf_registry_find("--strategy") != NULL &&
             cf_registry_find("--strategy")->status == CF_OPT_ACCEPTED,
         "--strategy status (accepted for the cdcl/binary-factor/"
-        "feature-transform values)");
+        "feature-transform/xor-gauss values)");
+  CHECK(cf_registry_find("--xor-gauss") != NULL &&
+            cf_registry_find("--xor-gauss")->status == CF_OPT_ACCEPTED,
+        "--xor-gauss accepted (Phase 9)");
   CHECK(cf_registry_find("--feature-transform") != NULL &&
             cf_registry_find("--feature-transform")->status == CF_OPT_ACCEPTED,
         "--feature-transform accepted (Phase 9)");

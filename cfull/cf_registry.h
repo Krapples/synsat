@@ -9,11 +9,11 @@
  * mechanically from the C++ registry; the hand-written parser
  * in cf_main.c remains authoritative for parsing, and the
  * extra c_status field records cf_main.c's current
- * accepted/deferred split (55 accepted incl. --strategy for
- * the values "cdcl"/"binary-factor"/"feature-transform" only,
- * --proof/--lrup/--lrup-binary since Phase 5 and
- * --binary-factor flags and --feature-transform since Phase 9,
- * 38 deferred exit-2). "--stats=json"
+ * accepted/deferred split (56 accepted incl. --strategy for
+ * the values "cdcl"/"binary-factor"/"feature-transform"/"xor-gauss"
+ * only, --proof/--lrup/--lrup-binary since Phase 5 and
+ * --binary-factor flags, --feature-transform and --xor-gauss since
+ * Phase 9, 37 deferred exit-2). "--stats=json"
  * is an alias spelling of --stats-json, not a separate entry
  * (same convention as the C++ table).
  *
@@ -609,7 +609,7 @@ static const CfOption cf_registry_table[CF_REGISTRY_COUNT] = {
         "(--proof/--cube-lrup are refused; --lrup-binary super-only and over-cap refu" 
         "tations fall through to a proof-recording solve); consistent systems fall th" 
         "rough to the normal solve",
-        0, CF_OPT_DEFERRED},
+        0, CF_OPT_ACCEPTED},
     {
         "--feature-transform", CF_ARG_NONE,
         "",

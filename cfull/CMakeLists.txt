@@ -53,6 +53,7 @@ add_library(cfull_lib STATIC
   cf_solver.c
   cf_binary_factor.c
   cf_feature_transform.c
+  cf_xor_gauss.c
   cf_dimacs.c
   cf_sha256.c
   cf_decompress.c
@@ -74,7 +75,18 @@ add_library(cfull_lib STATIC
   # see the Phase 5 report.
   ../cfcert/cf_lrup_log.c
   ../cfcert/cf_util.c
+  # Phase 9 xor-gauss producer self-checks (same direct-source
+  # precedent): cf_gf2dep.c under its own names (cf_xor_gauss.c
+  # provides the cf_cnf_* link symbols it needs; cf_cnf.c itself
+  # cannot join cfull_lib - duplicate cfp_* globals) and cf_lrup.c
+  # with every exported symbol renamed (cf_xgchk_*) so this copy
+  # can never collide with csynth's directly-compiled cf_lrup.c in
+  # the root synsat_synth_c binary, which links cfull_lib.
+  ../cfcert/cf_lrup.c
+  ../cfcert/cf_gf2dep.c
 )
+set_source_files_properties(../cfcert/cf_lrup.c PROPERTIES
+  COMPILE_DEFINITIONS "cf_cancel_flag_init=cf_xgchk_cancel_flag_init;cf_cancel_set=cf_xgchk_cancel_set;cf_cancel_is_set=cf_xgchk_cancel_is_set;cf_now_ms=cf_xgchk_now_ms;cf_deadline_from_now_ms=cf_xgchk_deadline_from_now_ms;cf_deadline_poll=cf_xgchk_deadline_poll;cf_lrup_clause_id=cf_xgchk_lrup_clause_id;cf_lrup_result_init=cf_xgchk_lrup_result_init;cf_check_lrup=cf_xgchk_check_lrup;cf_check_lrup_binary=cf_xgchk_check_lrup_binary;cf_check_lrup_steps=cf_xgchk_check_lrup_steps;cf_check_lrup_steps_source=cf_xgchk_check_lrup_steps_source")
 target_include_directories(cfull_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_include_directories(cfull_lib PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../cfcert)
 # Native .xz input (Phase 3 PLT, plan R5): SYNSAT_WITH_XZ retargeted from
@@ -250,6 +262,18 @@ if(BUILD_TESTING)
     INTERPROCEDURAL_OPTIMIZATION OFF
   )
   add_test(NAME test_cf_feature_transform COMMAND test_cf_feature_transform)
+  # Phase 9 xor-gauss detector + GF(2) + Tier-C producer (brute-force
+  # harness transliterated from tests/test_xor_gauss_proof.cpp). The
+  # checker headers come from ../cfcert (cf_lrup_log/cf_gf2dep are in
+  # cfull_lib itself; the renamed cf_xgchk_* LRUP checker declarations
+  # are pulled in by the test via macro-renamed cf_lrup.h).
+  add_executable(test_cf_xor_gauss tests/test_cf_xor_gauss.c)
+  target_include_directories(test_cf_xor_gauss PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../cfcert)
+  target_link_libraries(test_cf_xor_gauss PRIVATE cfull_lib)
+  set_target_properties(test_cf_xor_gauss PROPERTIES
+    INTERPROCEDURAL_OPTIMIZATION OFF
+  )
+  add_test(NAME test_cf_xor_gauss COMMAND test_cf_xor_gauss)
   # CLI proof gate against the CF checker executables. Root build only:
   # drup_check_cf/lrup_check_cf are defined by cfcert/, added after
   # cfull/ in the root build (generator expressions resolve then);
