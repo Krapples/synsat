@@ -56,10 +56,21 @@
  *     (cfull counters stay zero and the C++ tool omits them whenever the
  *     census is disabled, which is the default); enabling either env knob
  *     is refused instead of reporting silent zeros;
- *   - --math-certificate(-db) wiring: Phase 12. The certified
- *     first-gate floors helper (cs_certified_first_gate_floors in
- *     cs_math_store) IS consumed internally by --first-gate-bounds,
- *     exactly where the C++ encoder uses it.
+ *   - --auto Levin interleaving: deferred (SYN-12A evidence in the slice
+ *     report - candidate caps derive from measured wall time of threaded
+ *     cube/portfolio slices, so the schedule is not thread-independent);
+ *     the CLI keeps its exact refusal.
+ *
+ * Math-certificate integration (SYN-12A): CsSearchOptions.math_certificate
+ * mirrors AigOptions.math_certificate; cs_minimum_aig checks it against
+ * the packed target before the zero-gate shortcuts (synthesis.cpp:3682)
+ * and the certified floor then skips budgets exactly as in C++. The CLI
+ * obtains the text via cs_get_math_certificate (--math-certificate-db)
+ * or cs_format_math_certificate (--math-certificate) and, as in C++,
+ * sets produce_proof + check_proofs when either flag is present. The
+ * certified first-gate floors helper (cs_certified_first_gate_floors in
+ * cs_math_store) is consumed internally by --first-gate-bounds, exactly
+ * where the C++ encoder uses it.
  *
  * CEGAR shuffling uses cf_mt64 (the MT19937-64 draw sequence is identical
  * to std::mt19937_64) with Fisher-Yates. std::shuffle's algorithm is
@@ -195,6 +206,12 @@ typedef struct {
    * essential_input_coverage, signed_path_constraints). */
   int elimination_max_slack;
   int max_reader_subset_size;
+  /* Checked math certificate text (AigOptions.math_certificate): borrowed
+   * for the call, may be NULL or "". Consumed only by cs_minimum_aig,
+   * which verifies it against the packed target (cf_math) and records
+   * the certified floor; the single-budget entry ignores it exactly as
+   * C++ solve_aig_minimum_budget does. */
+  const char *math_certificate;
 } CsSearchOptions;
 
 void cs_search_options_init(CsSearchOptions *options);
@@ -289,7 +306,8 @@ typedef struct {
 
 /* Minimum-search result (AigMinimumResult subset). Owned by the caller;
  * release with cs_minimum_result_clear. certified_math_lower_bound is
- * always 0 in this slice (math-certificate wiring is Phase 12). */
+ * the checked floor from options.math_certificate (0 when none was
+ * supplied, SYN-12A). */
 typedef struct {
   int status;
   int steps;

@@ -18,7 +18,11 @@
  * --clause-order original|short-first|long-first|lexicographic/
  * --dynamic-simulation-vars/--preallocate-simulation-vars/
  * --cegar-replay/--reuse-cegar-rows/
- * --portfolio 1/--cubes 0), and (SYN-3) the
+ * --portfolio 1/--cubes 0), the SYN-12A math-certificate wiring
+ * (--math-certificate/--math-certificate-db/--certified-enum4: cert
+ * generation via cs_bounds, check-on-hit DB reuse via
+ * cs_get_math_certificate, cf_math verification, certified floor
+ * skipping proof budgets, proof-backed tiers), and (SYN-3) the
  * single-solver proof modes --proof-prefix/--lrup-prefix/
  * --lrup-binary-prefix (per-budget PREFIX.k<budget>.cnf + .drup/.lrat/
  * .lratb artifacts, retained LRUP steps streamed per budget),
@@ -47,15 +51,19 @@
  * batch 2b --clause-order/--dynamic-simulation-vars/--cegar-replay/
  * --reuse-cegar-rows/--search-profile light|adaptive/
  * --light-conflicts are implemented),
- * --cardinality native (cfull has no native at-most-one yet),
- * --math-certificate/-db/--certified-enum4 (Phase 12 wiring), and
- * --inprocess (Phase 9). The stderr prefix names this executable
+ * --cardinality native (cfull has no native at-most-one yet), and
+ * --inprocess (Phase 9). --auto/--auto-conflicts stay refused: the
+ * Levin schedule sizes candidate caps from measured wall time of
+ * threaded cube/portfolio slices (synthesis_cli.cpp:1074-1210), so it
+ * is not thread-independent and is deferred, not imitated (SYN-12A
+ * report). The stderr prefix names this executable
  * (synsat_synth_c), and --table-file rows are decimal-only (the C++
  * implementation's behavior, despite its docs).
  */
 #include "cs_aiger.h"
 #include "cs_bounds.h"
 #include "cs_constructive.h"
+#include "cs_math_store.h" /* cs_get_math_certificate (SYN-12A) */
 #include "cs_multi.h"
 #include "cs_synth.h"
 #include "cs_synthesis.h"
@@ -65,6 +73,7 @@
  * CfCnf struct only (built in memory below; cf_cnf.o is never linked -
  * see CMakeLists.txt linkage note). */
 #include "cf_cnf.h"
+#include "cf_math.h" /* cf_pack/check_math_certificate (SYN-12A) */
 /* cf_solver.h (above, via cs_synthesis.h consumers) and cf_drup.h both
  * typedef a CfDrupStep with different layouts (the solver's owned
  * step vs the checker's view). Rename the checker's typedef for this
@@ -123,6 +132,8 @@ static void print_usage(FILE *out) {
       "[--binary-implication-simplification] [--synthesis-branching] "
       "[--search-profile standard] [--portfolio 1] [--cubes 0] "
       "[--proof-prefix PATH|--lrup-prefix PATH|--lrup-binary-prefix PATH] "
+      "[--math-certificate PATH|--math-certificate-db DIR] "
+      "[--certified-enum4] "
       "[--check-proofs] [--proof-timing] [--cube-lrup] "
       "[--check-joined-drup] "
       "[--aiger-out FILE] [--witness-cache PATH] [--trust-archived-bounds] "
@@ -326,6 +337,27 @@ static void append_trust_json(int tier, const CsOptions *options) {
       cs_symmetry_options_proved_compatible(options);
   scope.topology_fence = 0;
   append_trust_scope_json(tier, &scope);
+}
+
+/* The report_math_certificate lambda (synthesis_cli.cpp:744-753):
+ * "math_certificate":"<path>" plus, for a DB, the hit flag, or for a
+ * direct file under --proof-timing, the generation/verification
+ * seconds. DB mode never emits timing fields even with --proof-timing. */
+static void print_math_certificate_report(int is_db, const char *path,
+                                          int reused, int proof_timing,
+                                          double generation_seconds,
+                                          double verification_seconds) {
+  fprintf(stdout, "\"math_certificate\":\"");
+  json_escape(stdout, path);
+  fprintf(stdout, "\"");
+  if (is_db) {
+    fprintf(stdout, ",\"math_certificate_db_hit\":%s", reused ? "true" : "false");
+  } else if (proof_timing) {
+    fprintf(stdout,
+            ",\"math_certificate_generation_seconds\":%.8g,"
+            "\"math_certificate_verification_seconds\":%.8g",
+            generation_seconds, verification_seconds);
+  }
 }
 
 static int refuse_not_implemented(const char *flag, const char *phase) {
@@ -1235,6 +1267,20 @@ int main(int argc, char **argv) {
   int opt_check_joined_drup = 0;
   int opt_proof_timing = 0;
   const char *effective_proof_prefix = NULL;
+  /* SYN-12A math-certificate locals (synthesis_cli.cpp parser vars +
+   * derived state). math_certificate_text is owned (generated or the
+   * DB store's copy); report path is the DB file path when a DB is in
+   * use, else the --math-certificate argv path. */
+  const char *opt_math_certificate_path = NULL;
+  const char *opt_math_certificate_db = NULL;
+  int opt_certified_enum4 = 0;
+  char *math_certificate_text = NULL;
+  char *math_certificate_report_path = NULL;
+  int math_certified_lower = 0;
+  int math_reused = 0;
+  int use_math_certificate = 0;
+  double math_generation_seconds = 0.0;
+  double math_verification_seconds = 0.0;
 
   cs_options_init(&options);
 
@@ -1661,19 +1707,21 @@ int main(int argc, char **argv) {
     } else if (strcmp(arg, "--proof-timing") == 0) {
       opt_proof_timing = 1;
     } else if (strcmp(arg, "--math-certificate") == 0) {
+      /* synthesis_cli.cpp:591-596: sets produce_proof + check_proofs. */
       TAKE_VALUE(arg);
       if (!*value)
         return fail2("--math-certificate needs an output path");
-      return refuse_not_implemented(arg,
-                                    "math-certificate wiring is Phase 12");
+      opt_math_certificate_path = value;
+      opt_produce_proof = 1;
+      opt_check_proofs = 1;
     } else if (strcmp(arg, "--math-certificate-db") == 0) {
       TAKE_VALUE(arg);
       if (!*value) return fail2("--math-certificate-db needs a directory");
-      return refuse_not_implemented(arg,
-                                    "math-certificate wiring is Phase 12");
+      opt_math_certificate_db = value;
+      opt_produce_proof = 1;
+      opt_check_proofs = 1;
     } else if (strcmp(arg, "--certified-enum4") == 0) {
-      return refuse_not_implemented(arg,
-                                    "math-certificate wiring is Phase 12");
+      opt_certified_enum4 = 1;
     } else if (strcmp(arg, "--cofactor-reader-caps") == 0) {
       options.cofactor_reader_caps = 1;
     } else if (strcmp(arg, "--residual-frontier") == 0) {
@@ -1955,21 +2003,162 @@ int main(int argc, char **argv) {
   if (opt_check_joined_drup && (opt_lrup_proof || opt_cube_workers <= 0))
     return fail2("--check-joined-drup requires fixed DRUP cube splitting");
 
+  /* Math-certificate phase (synthesis_cli.cpp:700-764, in C++ order):
+   * the fence+proof check (705) is unreachable here (--fence-topology
+   * is refused at parse), then choose-either / enum4 / construct-only
+   * refusals, then DB get-or-generate or direct generate+check+write,
+   * then the search prelude line. Both flags set produce_proof and
+   * check_proofs at parse (591-603), so the certified floor is the only
+   * floor that may skip proof budgets and every tier follows the C++
+   * produce_proof rules below. A corrupt/poisoned DB entry is silently
+   * regenerated by the store check-on-hit (no warning, as in C++). */
+  use_math_certificate =
+      opt_math_certificate_path != NULL || opt_math_certificate_db != NULL;
+  if (opt_math_certificate_path && opt_math_certificate_db)
+    return fail2("choose either --math-certificate or "
+                 "--math-certificate-db");
+  if (opt_certified_enum4 && !use_math_certificate)
+    return fail2("--certified-enum4 requires mathematical certificate "
+                 "output");
+  if (!bound_only && construct_only && use_math_certificate)
+    return fail2("--construct-only does not run certified minimum search");
+  if (use_math_certificate) {
+    CfMathTarget math_target;
+    if (cf_pack_math_target(n, truth, care, (size_t)row_count,
+                            &math_target) != 0)
+      return fail2("mathematical certificates need 0 to 6 inputs and "
+                   "complete table dimensions");
+    if (opt_math_certificate_db) {
+      CsStoredMathCertificate stored;
+      char store_err[512];
+      store_err[0] = '\0';
+      if (cs_get_math_certificate(opt_math_certificate_db, n, truth, care,
+                                  (size_t)row_count, opt_certified_enum4,
+                                  &stored, store_err,
+                                  sizeof(store_err)) != 0) {
+        return fail2(store_err[0] ? store_err
+                                  : "cannot generate mathematical "
+                                    "certificate");
+      }
+      /* Transfer the store's malloc-owned strings to the locals. */
+      math_certificate_text = stored.text;
+      math_certificate_report_path = stored.path;
+      math_certified_lower = stored.lower;
+      math_reused = stored.reused;
+    } else {
+      const uint64_t math_begin = cf_now_ns();
+      CfMathBound math_bound;
+      char math_check_err[256];
+      FILE *math_out;
+      size_t math_len;
+      math_check_err[0] = '\0';
+      math_certificate_text = cs_format_math_certificate(
+          n, truth, care, (size_t)row_count, opt_certified_enum4);
+      if (!math_certificate_text) return fail2("out of memory");
+      {
+        const uint64_t verify_begin = cf_now_ns();
+        if (cf_check_math_certificate_text(math_certificate_text,
+                                           strlen(math_certificate_text),
+                                           &math_target, &math_bound,
+                                           math_check_err,
+                                           sizeof(math_check_err)) != 0) {
+          free(math_certificate_text);
+          math_certificate_text = NULL;
+          return fail2(math_check_err[0] ? math_check_err
+                                         : "invalid mathematical "
+                                           "certificate");
+        }
+        math_certified_lower = math_bound.lower;
+        if (opt_proof_timing) {
+          math_generation_seconds =
+              (double)(verify_begin - math_begin) / 1000000000.0;
+          math_verification_seconds =
+              (double)(cf_now_ns() - verify_begin) / 1000000000.0;
+        }
+      }
+      math_out = cs_fopen(opt_math_certificate_path, "wb");
+      if (!math_out) {
+        snprintf(errbuf, sizeof(errbuf),
+                 "cannot open mathematical certificate: %s",
+                 opt_math_certificate_path);
+        free(math_certificate_text);
+        math_certificate_text = NULL;
+        return fail2(errbuf);
+      }
+      math_len = strlen(math_certificate_text);
+      {
+        int write_ok =
+            math_len == 0 ||
+            fwrite(math_certificate_text, 1, math_len, math_out) == math_len;
+        if (fclose(math_out) != 0) write_ok = 0;
+        if (!write_ok) {
+          snprintf(errbuf, sizeof(errbuf),
+                   "cannot finish mathematical certificate: %s",
+                   opt_math_certificate_path);
+          free(math_certificate_text);
+          math_certificate_text = NULL;
+          return fail2(errbuf);
+        }
+      }
+      math_certificate_report_path = (char *)opt_math_certificate_path;
+    }
+    if (!bound_only) {
+      CsSymmetryScope math_scope;
+      const int proved_through =
+          max_budget < math_certified_lower - 1
+              ? max_budget
+              : math_certified_lower - 1;
+      printf("{");
+      print_math_certificate_report(opt_math_certificate_db != NULL,
+                                    math_certificate_report_path, math_reused,
+                                    opt_proof_timing,
+                                    math_generation_seconds,
+                                    math_verification_seconds);
+      printf(",\"certified_math_lower_bound\":%d,\"proved_through\":%d",
+             math_certified_lower, proved_through);
+      math_scope.symmetric_input_order_applied = 0;
+      math_scope.signed_symmetry_order_applied = 0;
+      math_scope.options_proved_compatible =
+          cs_symmetry_options_proved_compatible(&options);
+      math_scope.topology_fence = 0;
+      append_trust_scope_json(CS_TRUST_PROOF_BACKED, &math_scope);
+      printf("}\n");
+      fflush(stdout);
+    }
+  }
+
   if (bound_only) {
-    const int lower = cs_circuit_lower_bound(
-        n, truth, care, (size_t)row_count, options.trust_archived_bounds,
-        fanout_bound);
+    const int lower =
+        use_math_certificate
+            ? math_certified_lower
+            : cs_circuit_lower_bound(n, truth, care, (size_t)row_count,
+                                     options.trust_archived_bounds,
+                                     fanout_bound);
     if (lower < 0) {
+      free(math_certificate_text);
+      if (opt_math_certificate_db) free(math_certificate_report_path);
       free(truth); free(care);
       return fail2("invalid Boolean tables for complexity bound");
     }
     printf("{\"lower_bound\":%d", lower);
+    if (use_math_certificate) {
+      printf(",");
+      print_math_certificate_report(opt_math_certificate_db != NULL,
+                                    math_certificate_report_path, math_reused,
+                                    opt_proof_timing,
+                                    math_generation_seconds,
+                                    math_verification_seconds);
+    }
     printf(",\"archived_bounds_enabled\":%s",
            options.trust_archived_bounds ? "true" : "false");
     append_trust_json(
-        cs_synth_bound_trust_tier(0, options.trust_archived_bounds), &options);
+        cs_synth_bound_trust_tier(use_math_certificate,
+                                  options.trust_archived_bounds),
+        &options);
     printf("}\n");
     free(opt_cegar_replay_rows);
+    free(math_certificate_text);
+    if (opt_math_certificate_db) free(math_certificate_report_path);
     free(truth); free(care);
     return 0;
   }
@@ -2039,6 +2228,8 @@ int main(int argc, char **argv) {
      * solver's retained steps (portfolio_workers <= 1 here). */
     sopts.lrup_retain_steps = opt_lrup_proof && opt_portfolio <= 1;
     sopts.proof_timing = opt_proof_timing;
+    /* Borrowed: owned by this main() and freed on every exit below. */
+    sopts.math_certificate = math_certificate_text;
     memset(&ctx, 0, sizeof(ctx));
     ctx.proof_prefix = effective_proof_prefix;
     ctx.check_proofs = opt_check_proofs;
@@ -2056,11 +2247,15 @@ int main(int argc, char **argv) {
     free(ctx.unsat_seconds);
     if (ctx.io_error) {
       cs_minimum_result_clear(&result);
+      free(math_certificate_text);
+      if (opt_math_certificate_db) free(math_certificate_report_path);
       free(truth);
       free(care);
       return fail2(ctx.errbuf[0] ? ctx.errbuf : "out of memory");
     }
     if (rc != 0) {
+      free(math_certificate_text);
+      if (opt_math_certificate_db) free(math_certificate_report_path);
       free(truth);
       free(care);
       return fail2(search_err[0] ? search_err : "synthesis search failed");
@@ -2072,6 +2267,8 @@ int main(int argc, char **argv) {
       append_trust_scope_json(CS_TRUST_UNKNOWN, &scope);
       printf("}\n");
       cs_minimum_result_clear(&result);
+      free(math_certificate_text);
+      if (opt_math_certificate_db) free(math_certificate_report_path);
       free(truth);
       free(care);
       return 1;
@@ -2138,6 +2335,8 @@ int main(int argc, char **argv) {
                                        result.output_inverted, &text);
         if (fmt_rc != 0) {
           cs_minimum_result_clear(&result);
+          free(math_certificate_text);
+          if (opt_math_certificate_db) free(math_certificate_report_path);
           free(truth);
           free(care);
           return fail2(fmt_rc == 2 ? "out of memory"
@@ -2150,6 +2349,8 @@ int main(int argc, char **argv) {
             snprintf(errbuf, sizeof(errbuf), "cannot open AAG output: %s",
                      aiger_out);
             cs_minimum_result_clear(&result);
+            free(math_certificate_text);
+            if (opt_math_certificate_db) free(math_certificate_report_path);
             free(truth);
             free(care);
             return fail2(errbuf);
@@ -2181,6 +2382,8 @@ int main(int argc, char **argv) {
             msg = errbuf;
           }
           cs_minimum_result_clear(&result);
+          free(math_certificate_text);
+          if (opt_math_certificate_db) free(math_certificate_report_path);
           free(truth);
           free(care);
           return fail2(msg);
@@ -2229,6 +2432,8 @@ int main(int argc, char **argv) {
       exit_code = 1;
     }
     cs_minimum_result_clear(&result);
+    free(math_certificate_text);
+    if (opt_math_certificate_db) free(math_certificate_report_path);
     free(truth);
     free(care);
     return exit_code;

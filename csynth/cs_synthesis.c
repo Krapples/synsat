@@ -11,6 +11,9 @@
  *   - --cubes auto (-1) runs the single-thread path (Phase 11 threads);
  *   - SD0/GE JSON blocks are omitted (counters are zero; enabling the
  *     census/SOB env knobs is refused, Phase 12 D6);
+ *   - the math-certificate text supplied in CsSearchOptions is checked
+ *     in cs_minimum_aig and its certified floor skips budgets (SYN-12A,
+ *     synthesis.cpp:3682); --auto remains deferred at the CLI;
  *   - topology fences, portfolios, cubes and the remaining encoder
  *     zoo (Phase 8 batches 1, 2a and 2b are implemented) are refused at the
  *     CLI/library boundary (Phases 8/11). Single-solver
@@ -26,6 +29,7 @@
 #include "cs_constructive.h"
 #include "cs_math_store.h"
 
+#include "cf_math.h" /* math-certificate check for cs_minimum_aig (SYN-12A) */
 #include "cf_solver.h"
 #include "cf_mt64.h"
 #include "cf_options.h"
@@ -201,6 +205,7 @@ void cs_search_options_init(CsSearchOptions *options) {
   options->clause_insertion_order = CS_CLAUSE_ORDER_ORIGINAL;
   options->elimination_max_slack = 2;
   options->max_reader_subset_size = 1;
+  options->math_certificate = NULL;
 }
 
 const char *cs_aig_status_name(int status) {
@@ -4193,6 +4198,32 @@ int cs_minimum_aig(int n, const uint8_t *truth, const uint8_t *care,
   normalize_options(&local);
   rc = validate_spec_and_options(n, truth, care, rows, &local, err, err_cap);
   if (rc != 0) return rc;
+  /* Certified math floor (synthesis.cpp:3682-3686): a supplied
+   * certificate is checked against the packed target before the
+   * zero-gate shortcuts, and a check failure is a hard error with the
+   * checker message (the C++ invalid_argument text), never a fallback. */
+  if (local.math_certificate && local.math_certificate[0]) {
+    CfMathTarget target;
+    CfMathBound bound;
+    char check_err[256];
+    check_err[0] = '\0';
+    if (cf_pack_math_target(n, truth, care, rows, &target) != 0) {
+      rc = set_err(err, err_cap,
+                   "mathematical certificates need 0 to 6 inputs and "
+                   "complete table dimensions");
+      goto fail;
+    }
+    if (cf_check_math_certificate_text(local.math_certificate,
+                                       strlen(local.math_certificate),
+                                       &target, &bound, check_err,
+                                       sizeof(check_err)) != 0) {
+      rc = set_err(err, err_cap,
+                   check_err[0] ? check_err
+                                : "invalid mathematical certificate");
+      goto fail;
+    }
+    out->certified_math_lower_bound = bound.lower;
+  }
   for (value = 0; value <= 1; ++value) {
     if (matches_zero_gate(n, truth, care, rows, 1, value, -1, 0)) {
       out->status = CS_AIG_SAT;

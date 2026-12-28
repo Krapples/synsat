@@ -7,6 +7,7 @@
  * artifacts checked with the cfcert checkers, trust tiers, the
  * archived-floor proof bypass, and proof-option refusals.
  * Verdicts and witness semantics are pinned; solver trajectories are not. */
+#include "cs_bounds.h" /* cs_format_math_certificate (SYN-12A) */
 #include "cs_synthesis.h"
 
 /* cfcert checker APIs for the SYN-3 proof sections. The CfCnf input
@@ -82,6 +83,7 @@ typedef struct {
   int light_attempted[16];
   int light_fallback[16];
   uint64_t light_conflicts[16];
+  uint64_t decisions[16];
   char methods[16][64];
 } BudgetCapture;
 
@@ -96,6 +98,7 @@ static int capture_callback(const CsBudgetResult *budget, double seconds,
     capture->light_attempted[i] = budget->light_attempted;
     capture->light_fallback[i] = budget->light_fallback;
     capture->light_conflicts[i] = budget->light_conflicts;
+    capture->decisions[i] = budget->stats.decisions;
     snprintf(capture->methods[i], sizeof(capture->methods[i]), "%s",
              budget->method);
   }
@@ -278,6 +281,32 @@ static int check_lrup_retained(const CsBudgetResult *budget) {
   ok = r.ok && r.refuted;
   cf_cnf_manual_free(&cnf);
   return ok;
+}
+
+/* SYN-12A mixed math+DRUP capture (test_math_certificate.cpp:214-226):
+ * every budget must be >= the certified floor (5), and the single UNSAT
+ * budget (k=5) must carry a DRUP proof that checks forward. */
+typedef struct {
+  int refutations;
+  int drup_ok;
+  int bad;
+  int min_budget;
+} MathMixedCtx;
+
+static int math_mixed_callback(const CsBudgetResult *budget, double seconds,
+                               void *ctx_value) {
+  MathMixedCtx *m = (MathMixedCtx *)ctx_value;
+  (void)seconds;
+  if (budget->budget < m->min_budget) m->min_budget = budget->budget;
+  if (budget->budget < 5) m->bad = 1;
+  if (budget->status == CS_AIG_UNSAT) {
+    if (budget->budget != 5 || !check_drup_buffer(budget))
+      m->bad = 1;
+    else
+      m->drup_ok = 1;
+    ++m->refutations;
+  }
+  return 0;
 }
 
 int main(void) {
@@ -1647,6 +1676,136 @@ int main(void) {
     CHECK(rc == -1 && strstr(err, "monotone combines") != NULL,
           "zoo2b monotone truth-table ops refused");
     cs_budget_result_clear(&budget);
+  }
+
+  /* --- SYN-12A math-certificate minimum_aig integration -------------
+   * Ports tests/test_math_certificate.cpp:201-232 (the three blocks
+   * the Phase 4 math slice explicitly did not port): math-only cover,
+   * constructive meet at the exact floor, weaker-cert + DRUP mixed
+   * budget, and no-certificate budget preservation. Parity3 (tt
+   * 0x96, full care): certified bound 6, optimum 6. */
+  {
+    char *math_text;
+    make_tables(3, 0x96, 0, truth, care);
+    math_text = cs_format_math_certificate(3, truth, care, 8, 0);
+    CHECK(math_text != NULL, "math12a parity3 certificate generates");
+    if (math_text) {
+      BudgetCapture capture;
+      MathMixedCtx mixed;
+      /* Math-only cover: certified floor 6 covers the whole range. */
+      base_options(&opts);
+      opts.produce_proof = 1;
+      opts.math_certificate = math_text;
+      callback_count = 0;
+      rc = cs_minimum_aig(3, truth, care, 8, 0, 5, &opts, counting_callback,
+                          &callback_count, &result, err, sizeof(err));
+      CHECK(rc == 0 && result.status == CS_AIG_UNSAT &&
+                result.budget_count == 0 && callback_count == 0 &&
+                result.certified_math_lower_bound == 6,
+            "math12a math-only cover");
+      cs_minimum_result_clear(&result);
+      /* Constructive meet: only the k=6 budget runs, solver-free. */
+      memset(&capture, 0, sizeof(capture));
+      base_options(&opts);
+      opts.produce_proof = 1;
+      opts.math_certificate = math_text;
+      opts.base.constructive = 1;
+      rc = cs_minimum_aig(3, truth, care, 8, 0, 6, &opts, capture_callback,
+                          &capture, &result, err, sizeof(err));
+      CHECK(rc == 0 && result.status == CS_AIG_SAT && result.steps == 6 &&
+                result.certified_math_lower_bound == 6,
+            "math12a constructive meet");
+      CHECK(capture.count == 1 && capture.budgets[0] == 6 &&
+                strcmp(capture.methods[0], "sat") != 0 &&
+                capture.decisions[0] == 0,
+            "math12a constructive budget avoids SAT call");
+      if (rc == 0)
+        CHECK(satisfies_result(3, truth, care, &result),
+              "math12a constructive witness satisfies");
+      cs_minimum_result_clear(&result);
+      /* Wrong-target certificate is a hard check error, no fallback
+       * (test_math_certificate.cpp:198-199: parity3 cert, wrong target). */
+      make_tables(3, 0x69, 0, truth, care);
+      base_options(&opts);
+      opts.produce_proof = 1;
+      opts.math_certificate = math_text;
+      rc = cs_minimum_aig(3, truth, care, 8, 0, 6, &opts, NULL, NULL, &result,
+                          err, sizeof(err));
+      CHECK(rc == -1 && strstr(err, "does not match") != NULL,
+            "math12a wrong-target certificate refused");
+      cs_minimum_result_clear(&result);
+      make_tables(3, 0x96, 0, truth, care);
+      /* Weaker certificate (floor 5) composed with a DRUP refutation. */
+      memset(&mixed, 0, sizeof(mixed));
+      mixed.min_budget = 1000;
+      base_options(&opts);
+      opts.produce_proof = 1;
+      opts.math_certificate =
+          "SYNSAT-AIG-BOUND-1\n3 150 255 small 5\nroot 0\n";
+      rc = cs_minimum_aig(3, truth, care, 8, 0, 6, &opts, math_mixed_callback,
+                          &mixed, &result, err, sizeof(err));
+      CHECK(rc == 0 && result.status == CS_AIG_SAT && result.steps == 6 &&
+                result.certified_math_lower_bound == 5,
+            "math12a mixed math+DRUP minimum");
+      CHECK(!mixed.bad && mixed.min_budget >= 5 && mixed.drup_ok &&
+                mixed.refutations == 1,
+            "math12a mixed single checked DRUP at k=5");
+      if (rc == 0)
+        CHECK(satisfies_result(3, truth, care, &result),
+              "math12a mixed witness satisfies");
+      cs_minimum_result_clear(&result);
+      /* No certificate (empty string, the C++ clear() case): proof
+       * search preserves individual budgets from k=1. */
+      base_options(&opts);
+      opts.produce_proof = 1;
+      opts.math_certificate = "";
+      rc = cs_minimum_aig(3, truth, care, 8, 0, 2, &opts, NULL, NULL, &result,
+                          err, sizeof(err));
+      CHECK(rc == 0 && result.status == CS_AIG_UNSAT &&
+                result.budget_count == 2 && result.budgets[0].budget == 1 &&
+                result.certified_math_lower_bound == 0,
+            "math12a no-certificate budgets preserved");
+      cs_minimum_result_clear(&result);
+      free(math_text);
+    }
+    /* The single-budget entry ignores math_certificate exactly as C++
+     * solve_aig_minimum_budget does (the check lives in minimum_aig). */
+    base_options(&opts);
+    opts.produce_proof = 1;
+    opts.math_certificate = "not a certificate";
+    rc = cs_solve_aig_minimum_budget(3, truth, care, 8, 1, &opts, NULL, 0,
+                                     &budget, err, sizeof(err));
+    CHECK(rc == 0 && budget.status == CS_AIG_UNSAT,
+          "math12a single-budget ignores certificate field");
+    cs_budget_result_clear(&budget);
+    /* n > 6 pack failure at the library seam (the CLI n=7 cases pin
+     * cs_main's pack; this pins cs_minimum_aig's own). */
+    {
+      uint8_t big_truth[128];
+      uint8_t big_care[128];
+      memset(big_truth, 0, sizeof(big_truth));
+      memset(big_care, 1, sizeof(big_care));
+      base_options(&opts);
+      opts.math_certificate =
+          "SYNSAT-AIG-BOUND-1\n0 0 1 trivial\nroot 0\n";
+      rc = cs_minimum_aig(7, big_truth, big_care, 128, 0, 1, &opts, NULL,
+                          NULL, &result, err, sizeof(err));
+      CHECK(rc == -1 && strstr(err, "0 to 6 inputs") != NULL,
+            "math12a n>6 certificate pack refused");
+      cs_minimum_result_clear(&result);
+    }
+    /* The certificate is checked BEFORE the zero-gate shortcuts
+     * (synthesis.cpp:3682 vs 3688): a constant target with a
+     * wrong-target certificate errors instead of returning SAT 0. */
+    make_tables(2, 0x0, 0, truth, care);
+    base_options(&opts);
+    opts.math_certificate =
+        "SYNSAT-AIG-BOUND-1\n3 150 255 small 5\nroot 0\n";
+    rc = cs_minimum_aig(2, truth, care, 4, 0, 0, &opts, NULL, NULL, &result,
+                        err, sizeof(err));
+    CHECK(rc == -1 && strstr(err, "does not match") != NULL,
+          "math12a cert checked before zero-gate shortcut");
+    cs_minimum_result_clear(&result);
   }
 
   if (failures) {

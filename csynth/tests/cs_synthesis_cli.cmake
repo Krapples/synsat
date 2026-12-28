@@ -698,6 +698,283 @@ if(_trace_count LESS 2)
 endif()
 message(STATUS "trace-cnf smoke: ok")
 
+# --- SYN-12A math-certificate wiring ---
+# Bound-only direct file (C++ test section: checked math certificate
+# is proof-backed): AND2 lower bound 1, header line, no timing fields
+# without --proof-timing.
+set(math_and "${work}/and2.mathcert")
+file(REMOVE "${math_and}")
+expect_ok("math bound and2" math_out
+  --n 2 --tt 8 --bound-only --math-certificate "${math_and}")
+if(NOT math_out MATCHES "\"lower_bound\":1"
+   OR NOT math_out MATCHES "\"trust_tier\":\"proof-backed\""
+   OR NOT math_out MATCHES "\"math_certificate\":\""
+   OR math_out MATCHES "generation_seconds"
+   OR NOT EXISTS "${math_and}")
+  message(FATAL_ERROR "math bound-only AND2 wrong\n${math_out}")
+endif()
+file(STRINGS "${math_and}" math_and_lines)
+list(GET math_and_lines 0 math_and_header)
+if(NOT math_and_header STREQUAL "SYNSAT-AIG-BOUND-1")
+  message(FATAL_ERROR "math AND2 header wrong: ${math_and_header}")
+endif()
+message(STATUS "math bound-only direct: ok")
+
+# Parity4 direct certificates are byte-identical across runs.
+set(math_p4 "${work}/parity4.mathcert")
+expect_ok("math bound parity4" math_out
+  --n 4 --tt 6996 --bound-only --math-certificate "${math_p4}")
+if(NOT math_out MATCHES "\"lower_bound\":8"
+   OR NOT math_out MATCHES "\"math_certificate\":\"[^\"]*parity4.mathcert\"")
+  message(FATAL_ERROR "math bound-only parity4 lower/path wrong\n${math_out}")
+endif()
+file(SHA256 "${math_p4}" math_p4_sha1)
+expect_ok("math bound parity4 rerun" math_out
+  --n 4 --tt 6996 --bound-only --math-certificate "${math_p4}")
+file(SHA256 "${math_p4}" math_p4_sha2)
+if(NOT math_p4_sha1 STREQUAL math_p4_sha2)
+  message(FATAL_ERROR "math direct rerun bytes differ")
+endif()
+message(STATUS "math direct rerun identity: ok")
+
+# DB populate -> reuse -> corrupt/wrong-target regeneration (silent,
+# check-on-hit in the store): hit flags flip false/true/false/false
+# and the published bytes are restored exactly.
+set(math_db "${work}/mathdb")
+file(REMOVE_RECURSE "${math_db}")
+expect_ok("math db populate" math_out
+  --n 4 --tt 6996 --bound-only --math-certificate-db "${math_db}")
+if(NOT math_out MATCHES "\"math_certificate_db_hit\":false"
+   OR NOT math_out MATCHES "\"lower_bound\":8"
+   OR NOT math_out MATCHES "\"math_certificate\":\"[^\"]*aig-bound-1-n4-6996-ffff.math\"")
+  message(FATAL_ERROR "math db populate wrong\n${math_out}")
+endif()
+set(math_db_file "${math_db}/aig-bound-1-n4-6996-ffff.math")
+if(NOT EXISTS "${math_db_file}")
+  message(FATAL_ERROR "math db file missing: ${math_db_file}")
+endif()
+file(SHA256 "${math_db_file}" math_db_sha)
+expect_ok("math db reuse" math_out
+  --n 4 --tt 6996 --bound-only --math-certificate-db "${math_db}")
+if(NOT math_out MATCHES "\"math_certificate_db_hit\":true")
+  message(FATAL_ERROR "math db reuse must hit\n${math_out}")
+endif()
+file(SHA256 "${math_db_file}" math_db_sha2)
+if(NOT math_db_sha STREQUAL math_db_sha2)
+  message(FATAL_ERROR "math db reuse changed bytes")
+endif()
+file(WRITE "${math_db_file}" "garbage\n")
+expect_ok("math db corrupt" math_out
+  --n 4 --tt 6996 --bound-only --math-certificate-db "${math_db}")
+file(SHA256 "${math_db_file}" math_db_sha3)
+if(NOT math_out MATCHES "\"math_certificate_db_hit\":false"
+   OR NOT math_db_sha STREQUAL math_db_sha3)
+  message(FATAL_ERROR "math db corrupt entry not regenerated\n${math_out}")
+endif()
+file(WRITE "${math_db_file}" "SYNSAT-AIG-BOUND-1\n3 150 255 small 6\nroot 0\n")
+expect_ok("math db wrong target" math_out
+  --n 4 --tt 6996 --bound-only --math-certificate-db "${math_db}")
+file(SHA256 "${math_db_file}" math_db_sha4)
+if(NOT math_out MATCHES "\"math_certificate_db_hit\":false"
+   OR NOT math_db_sha STREQUAL math_db_sha4)
+  message(FATAL_ERROR "math db wrong-target entry not regenerated\n${math_out}")
+endif()
+file(GLOB math_db_entries "${math_db}/*.math")
+list(LENGTH math_db_entries math_db_entry_count)
+if(NOT math_db_entry_count EQUAL 1)
+  message(FATAL_ERROR "math db must hold exactly one published file, got: ${math_db_entries}")
+endif()
+message(STATUS "math db populate/reuse/regen: ok")
+
+# --certified-enum4: ba3f strengthens 4 -> 5 via a small4 node; the DB
+# key gains the four- infix (store semantics, math-report pins).
+set(math_ba3f4 "${work}/ba3f4.mathcert")
+expect_ok("math enum4 direct" math_out
+  --n 4 --tt ba3f --bound-only --certified-enum4 --math-certificate "${math_ba3f4}")
+if(NOT math_out MATCHES "\"lower_bound\":5")
+  message(FATAL_ERROR "math enum4 lower wrong\n${math_out}")
+endif()
+file(READ "${math_ba3f4}" math_ba3f4_text)
+string(FIND "${math_ba3f4_text}" "small4 5" math_ba3f4_at)
+if(math_ba3f4_at EQUAL -1)
+  message(FATAL_ERROR "math enum4 file lacks small4 5 node\n${math_ba3f4_text}")
+endif()
+expect_ok("math no enum4" math_out
+  --n 4 --tt ba3f --bound-only --math-certificate "${work}/ba3f.mathcert")
+if(NOT math_out MATCHES "\"lower_bound\":4")
+  message(FATAL_ERROR "math no-enum4 lower wrong\n${math_out}")
+endif()
+set(math_db4 "${work}/mathdb4")
+file(REMOVE_RECURSE "${math_db4}")
+expect_ok("math enum4 db" math_out
+  --n 4 --tt ba3f --bound-only --certified-enum4 --math-certificate-db "${math_db4}")
+if(NOT math_out MATCHES "\"lower_bound\":5"
+   OR NOT EXISTS "${math_db4}/aig-bound-1-four-n4-ba3f-ffff.math")
+  message(FATAL_ERROR "math enum4 db wrong\n${math_out}")
+endif()
+message(STATUS "math certified-enum4: ok")
+
+# --proof-timing: direct mode reports generation+verification seconds;
+# DB mode reports only the hit flag (synthesis_cli.cpp report lambda).
+expect_ok("math timing direct" math_out
+  --n 4 --tt 6996 --bound-only --proof-timing --math-certificate "${work}/pt.mathcert")
+if(NOT math_out MATCHES "\"math_certificate_generation_seconds\":"
+   OR NOT math_out MATCHES "\"math_certificate_verification_seconds\":")
+  message(FATAL_ERROR "math timing direct fields missing\n${math_out}")
+endif()
+expect_ok("math timing db" math_out
+  --n 4 --tt 6996 --bound-only --proof-timing --math-certificate-db "${math_db}")
+if(NOT math_out MATCHES "\"math_certificate_db_hit\":true"
+   OR math_out MATCHES "generation_seconds")
+  message(FATAL_ERROR "math timing db fields wrong\n${math_out}")
+endif()
+message(STATUS "math proof-timing fields: ok")
+
+# Search: math-only cover (parity3 floor 6 over range 0..5: prelude,
+# no budget lines, proof-backed UNSAT - CLI mirror of
+# test_math_certificate.cpp:201-203).
+expect_ok("math cover search" math_out
+  --n 3 --tt 96 --start 0 --max 5 --no-cegar --cubes 0 --seed 0
+  --math-certificate "${work}/cover.mathcert")
+line_with("${math_out}" "\"certified_math_lower_bound\":6" math_prelude)
+if(NOT math_prelude MATCHES "\"proved_through\":5"
+   OR NOT math_prelude MATCHES "\"trust_tier\":\"proof-backed\"")
+  message(FATAL_ERROR "math cover prelude wrong\n${math_prelude}")
+endif()
+if(math_out MATCHES "\"k\":")
+  message(FATAL_ERROR "math cover must search no budgets\n${math_out}")
+endif()
+line_with("${math_out}" "\"final\":\"UNSAT_WITHIN_RANGE\"" math_final)
+if(NOT math_final MATCHES "\"trust_tier\":\"proof-backed\"")
+  message(FATAL_ERROR "math cover final tier wrong\n${math_final}")
+endif()
+message(STATUS "math cover search: ok")
+
+# Search through the DB: the store-owned strings flow through
+# cs_minimum_aig and the search exits (UNSAT-final cover, then a
+# SAT-final XOR2) on both populate and reuse runs.
+set(math_dbsearch "${work}/mathdbsearch")
+file(REMOVE_RECURSE "${math_dbsearch}")
+expect_ok("math db search populate" math_out
+  --n 3 --tt 96 --start 0 --max 5 --no-cegar --cubes 0 --seed 0
+  --math-certificate-db "${math_dbsearch}")
+line_with("${math_out}" "\"certified_math_lower_bound\":6" math_db_prelude)
+if(NOT math_db_prelude MATCHES "\"math_certificate_db_hit\":false"
+   OR NOT math_db_prelude MATCHES "\"proved_through\":5")
+  message(FATAL_ERROR "math db search populate prelude wrong\n${math_db_prelude}")
+endif()
+line_with("${math_out}" "\"final\":\"UNSAT_WITHIN_RANGE\"" math_db_final)
+if(NOT math_db_final MATCHES "\"trust_tier\":\"proof-backed\"")
+  message(FATAL_ERROR "math db search final tier wrong\n${math_db_final}")
+endif()
+expect_ok("math db search reuse" math_out
+  --n 3 --tt 96 --start 0 --max 5 --no-cegar --cubes 0 --seed 0
+  --math-certificate-db "${math_dbsearch}")
+line_with("${math_out}" "\"certified_math_lower_bound\":6" math_db_prelude2)
+if(NOT math_db_prelude2 MATCHES "\"math_certificate_db_hit\":true")
+  message(FATAL_ERROR "math db search reuse prelude wrong\n${math_db_prelude2}")
+endif()
+expect_ok("math db search xor2 sat" math_out
+  --n 2 --tt 6 --start 1 --max 3 --no-cegar --cubes 0 --seed 0
+  --math-certificate-db "${math_dbsearch}")
+line_with("${math_out}" "\"final\":\"SAT\",\"steps\":3" math_db_x2_final)
+if(NOT math_db_x2_final MATCHES "\"trust_tier\":\"proof-backed\"")
+  message(FATAL_ERROR "math db search xor2 final tier wrong\n${math_db_x2_final}")
+endif()
+message(STATUS "math db search modes: ok")
+
+# Search: certified floor meets the constructive witness at k=6 with
+# no solver call (steps 6, method != sat, final proof-backed).
+expect_ok("math constructive meet" math_out
+  --n 3 --tt 96 --start 0 --max 6 --no-cegar --cubes 0 --seed 0
+  --constructive --math-certificate "${work}/meet.mathcert")
+line_with("${math_out}" "\"k\":6,\"status\":\"SAT\"" math_meet_budget)
+if(NOT math_meet_budget MATCHES "\"method\":\""
+   OR math_meet_budget MATCHES "\"method\":\"sat\"")
+  message(FATAL_ERROR "math constructive budget method wrong\n${math_meet_budget}")
+endif()
+if(math_out MATCHES "\"k\":[1-5],")
+  message(FATAL_ERROR "math constructive must skip budgets below 6\n${math_out}")
+endif()
+line_with("${math_out}" "\"final\":\"SAT\",\"steps\":6" math_meet_final)
+if(NOT math_meet_final MATCHES "\"trust_tier\":\"proof-backed\"")
+  message(FATAL_ERROR "math constructive final tier wrong\n${math_meet_final}")
+endif()
+message(STATUS "math constructive meet: ok")
+
+# Search: parity4 floor 8 skips k<8; k8 UNSAT is proof-checked in-CLI
+# (math flags set check_proofs), k9 encoding identity is unchanged.
+expect_ok("math parity4 search" math_out
+  --n 4 --tt 6996 --start 1 --max 9 --no-cegar --cubes 0 --seed 0
+  --math-certificate "${work}/p4search.mathcert")
+line_with("${math_out}" "\"certified_math_lower_bound\":8" math_p4_prelude)
+if(NOT math_p4_prelude MATCHES "\"proved_through\":7")
+  message(FATAL_ERROR "math parity4 prelude wrong\n${math_prelude}")
+endif()
+if(math_out MATCHES "\"k\":[1-7],")
+  message(FATAL_ERROR "math parity4 searched below the certified floor\n${math_out}")
+endif()
+line_with("${math_out}" "\"k\":8,\"status\":\"UNSAT\"" math_p4_k8)
+if(NOT math_p4_k8 MATCHES "\"variables\":995,\"clauses\":21559"
+   OR NOT math_p4_k8 MATCHES "\"proof_checked\":true"
+   OR NOT math_p4_k8 MATCHES "\"trust_tier\":\"proof-backed\"")
+  message(FATAL_ERROR "math parity4 k8 line wrong\n${math_p4_k8}")
+endif()
+line_with("${math_out}" "\"k\":9,\"status\":\"SAT\"" math_p4_k9)
+if(NOT math_p4_k9 MATCHES "\"variables\":1205,\"clauses\":29398")
+  message(FATAL_ERROR "math parity4 k9 encoding pin wrong\n${math_p4_k9}")
+endif()
+line_with("${math_out}" "\"final\":\"SAT\",\"steps\":9" math_p4_final)
+if(NOT math_p4_final MATCHES "\"trust_tier\":\"proof-backed\"")
+  message(FATAL_ERROR "math parity4 final tier wrong\n${math_p4_final}")
+endif()
+message(STATUS "math parity4 search: ok")
+
+# Math refusals (exact C++ messages, exit 2, no stdout, no file).
+expect_fail2("math choose either"
+  "synsat_synth_c: choose either --math-certificate or --math-certificate-db\n"
+  --n 2 --tt 8 --start 1 --max 1 --math-certificate "${work}/x.mathcert"
+  --math-certificate-db "${work}/mathdbx")
+expect_fail2("math enum4 needs output"
+  "synsat_synth_c: --certified-enum4 requires mathematical certificate output\n"
+  --n 2 --tt 8 --bound-only --certified-enum4)
+set(math_co "${work}/construct.mathcert")
+file(REMOVE "${math_co}")
+expect_fail2("math construct-only refused"
+  "synsat_synth_c: --construct-only does not run certified minimum search\n"
+  --n 2 --tt 8 --construct-only --max 2 --math-certificate "${math_co}")
+if(EXISTS "${math_co}")
+  message(FATAL_ERROR "math construct-only refusal must not create the certificate")
+endif()
+expect_fail2("math unwritable path"
+  "synsat_synth_c: cannot open mathematical certificate: ${work}/no_such_dir/x.mathcert\n"
+  --n 2 --tt 8 --bound-only --math-certificate "${work}/no_such_dir/x.mathcert")
+# (CMake drops the empty argv element, so the exact empty-value
+# messages are pinned by direct invocation instead - see the SYN-12A
+# report oracle battery, where both exes match byte-for-byte.)
+expect_fail("math empty path" --n 2 --tt 8 --bound-only --math-certificate "")
+expect_fail("math empty db" --n 2 --tt 8 --bound-only --math-certificate-db "")
+# n > 6 (table-file only): pack dimension refusal before any output.
+set(math_t7 "${work}/math7.table")
+set(_t7_text "")
+foreach(_r RANGE 0 127)
+  string(APPEND _t7_text "${_r} 0\n")
+endforeach()
+file(WRITE "${math_t7}" "${_t7_text}")
+expect_fail2("math n7 dimension"
+  "synsat_synth_c: mathematical certificates need 0 to 6 inputs and complete table dimensions\n"
+  --n 7 --table-file "${math_t7}" --bound-only --math-certificate "${work}/t7.mathcert")
+expect_fail2("math n7 dimension db"
+  "synsat_synth_c: mathematical certificates need 0 to 6 inputs and complete table dimensions\n"
+  --n 7 --table-file "${math_t7}" --bound-only --math-certificate-db "${work}/mathdb7")
+# DB path that is a regular file: store cannot create the directory.
+set(math_dbfile "${work}/mathdbfile")
+file(WRITE "${math_dbfile}" "x\n")
+expect_fail2("math db is a file"
+  "synsat_synth_c: cannot create mathematical certificate directory\n"
+  --n 2 --tt 8 --bound-only --math-certificate-db "${math_dbfile}")
+message(STATUS "math refusals: ok")
+
 # --- refusal table (exact stderr, exit 2, no stdout) ---
 expect_fail2("native cardinality refused"
   "synsat_synth_c: --cardinality native is not implemented in this build: cfull has no native at-most-one constraint (refusing rather than silently falling back to pairwise)\n"
@@ -711,12 +988,12 @@ expect_fail2("portfolio refused"
 expect_fail2("auto refused"
   "synsat_synth_c: --auto is not implemented in this build (Levin auto mode is Phase 11/12)\n"
   --n 2 --tt 8 --start 1 --max 1 --auto)
+expect_fail2("auto-conflicts refused"
+  "synsat_synth_c: --auto-conflicts is not implemented in this build (Levin auto mode is Phase 11/12)\n"
+  --n 2 --tt 8 --start 1 --max 1 --auto-conflicts 100)
 expect_fail2("multi-output late refused"
   "synsat_synth_c: unknown option: --multi-output\n"
   --n 2 --multi-output --target 6 --max 3)
-expect_fail2("math certificate refused"
-  "synsat_synth_c: --math-certificate is not implemented in this build (math-certificate wiring is Phase 12)\n"
-  --n 2 --tt 8 --start 1 --max 1 --math-certificate "${work}/m.math")
 expect_fail2("fence refused"
   "synsat_synth_c: --fence-topology is not implemented in this build (parallel search is Phase 11)\n"
   --n 2 --tt 8 --start 1 --max 1 --fence-topology)
