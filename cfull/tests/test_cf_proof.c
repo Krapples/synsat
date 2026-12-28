@@ -29,6 +29,9 @@
  * malloc in cfcert and are covered by the false-return -> terminal
  * path, not by injection).
  */
+#if !defined(_WIN32)
+#define _POSIX_C_SOURCE 200809L /* link/symlink declarations under -std=c17 */
+#endif
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -36,6 +39,17 @@
 
 #include "cf_solver.h"
 #include "cf_lrup_log.h"
+#include "cf_symmetry.h" /* cf_dump_guard_overwrite (Phase 13 PF1) */
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <Windows.h>
+#else
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 static int g_checks = 0;
 static int g_fails = 0;
@@ -1216,6 +1230,145 @@ static void test_oom_sweep(void) {
   }
 }
 
+/* ---------- Phase 13 PF1 overwrite-guard matrix ---------- */
+/* cf_main's proof-output guard (synsat: proof output would overwrite
+ * the input CNF) is cf_dump_guard_overwrite -- the same identity
+ * check behind --dump-transformed-cnf and the cube-LRUP guard:
+ * Windows GetFileInformationByHandle volume+index, POSIX stat
+ * dev+inode, plus a canonical-path fallback; both paths must exist
+ * (upstream exists()+equivalent()). The CLI wiring (exit 2, exact
+ * message, input preserved) is pinned in proof_cli.cmake; here the
+ * identity matrix is pinned directly, platform cases guarded. */
+static bool write_pf1_file(const char* path, const char* text) {
+  FILE* f = test_tmpfile(path);
+  if (f == NULL) return false;
+  bool ok = fputs(text, f) >= 0;
+  if (fclose(f) != 0) ok = false;
+  return ok;
+}
+static bool read_pf1_file(const char* path, char* buf, size_t cap) {
+  FILE* f = NULL;
+#if defined(_WIN32)
+  if (fopen_s(&f, path, "rb") != 0) return false;
+#else
+  f = fopen(path, "rb");
+  if (f == NULL) return false;
+#endif
+  size_t n = fread(buf, 1, cap - 1, f);
+  bool ok = !ferror(f);
+  fclose(f);
+  buf[n] = '\0';
+  return ok;
+}
+static void test_proof_overwrite_guard(void) {
+  printf("test_proof_overwrite_guard (PF1 identity matrix)\n");
+  const char* in_path = "cf_proof_guard_in.cnf";
+  const char* other_path = "cf_proof_guard_other.cnf";
+  const char* hard_path = "cf_proof_guard_hard.cnf";
+  const char* sym_path = "cf_proof_guard_sym.cnf";
+  const char* content = "p cnf 1 2\n1 0\n-1 0\n";
+  char err[256];
+  char buf[128];
+  int rc;
+  remove(in_path);
+  remove(other_path);
+  remove(hard_path);
+  remove(sym_path);
+  CHECK(write_pf1_file(in_path, content), "guard input written");
+  CHECK(write_pf1_file(other_path, "p cnf 1 1\n1 0\n"), "guard other written");
+
+  /* Identical path string. */
+  err[0] = '\0';
+  rc = cf_dump_guard_overwrite(in_path, in_path, err, sizeof(err));
+  CHECK(rc == CF_DUMP_GUARD, "guard identical rc=%d", rc);
+  CHECK(strcmp(err, "dump_transformed_cnf would overwrite the input CNF") == 0,
+        "guard err text (%s)", err);
+  /* Dotted and dotdot respellings resolving to the same file. */
+#if defined(_WIN32)
+  rc = cf_dump_guard_overwrite(".\\cf_proof_guard_in.cnf", in_path, err, sizeof(err));
+  CHECK(rc == CF_DUMP_GUARD, "guard dotted rc=%d", rc);
+#else
+  rc = cf_dump_guard_overwrite("./cf_proof_guard_in.cnf", in_path, err, sizeof(err));
+  CHECK(rc == CF_DUMP_GUARD, "guard dotted rc=%d", rc);
+#endif
+#if !defined(_WIN32)
+  mkdir("cf_proof_guard_sub", 0777);
+#else
+  CreateDirectoryA("cf_proof_guard_sub", NULL);
+#endif
+  rc = cf_dump_guard_overwrite("cf_proof_guard_sub/../cf_proof_guard_in.cnf",
+                               in_path, err, sizeof(err));
+  CHECK(rc == CF_DUMP_GUARD, "guard dotdot rc=%d", rc);
+  /* Hardlink: different name, same inode/file-index. */
+#if defined(_WIN32)
+  if (CreateHardLinkA(hard_path, in_path, NULL) != 0) {
+    rc = cf_dump_guard_overwrite(in_path, hard_path, err, sizeof(err));
+    CHECK(rc == CF_DUMP_GUARD, "guard hardlink rc=%d", rc);
+  } else {
+    printf("  guard hardlink skipped (CreateHardLinkA failed)\n");
+  }
+#else
+  if (link(in_path, hard_path) == 0) {
+    rc = cf_dump_guard_overwrite(in_path, hard_path, err, sizeof(err));
+    CHECK(rc == CF_DUMP_GUARD, "guard hardlink rc=%d", rc);
+  } else {
+    printf("  guard hardlink skipped (link failed)\n");
+  }
+#endif
+  /* Symlink: different name, same target. */
+#if defined(_WIN32)
+  if (CreateSymbolicLinkA(sym_path, in_path, 0) != 0) {
+    rc = cf_dump_guard_overwrite(in_path, sym_path, err, sizeof(err));
+    CHECK(rc == CF_DUMP_GUARD, "guard symlink rc=%d", rc);
+  } else {
+    printf("  guard symlink skipped (CreateSymbolicLinkA failed)\n");
+  }
+#else
+  if (symlink(in_path, sym_path) == 0) {
+    rc = cf_dump_guard_overwrite(in_path, sym_path, err, sizeof(err));
+    CHECK(rc == CF_DUMP_GUARD, "guard symlink rc=%d", rc);
+  } else {
+    printf("  guard symlink skipped (symlink failed)\n");
+  }
+#endif
+  /* Distinct existing files: no guard. */
+  rc = cf_dump_guard_overwrite(in_path, other_path, err, sizeof(err));
+  CHECK(rc == CF_DUMP_OK, "guard distinct files rc=%d", rc);
+  /* Nonexistent output (upstream exists() false): no guard -- the
+   * later proof-open failure owns that error. */
+  rc = cf_dump_guard_overwrite(in_path, "cf_proof_guard_nodir/out.drup", err,
+                               sizeof(err));
+  CHECK(rc == CF_DUMP_OK, "guard nonexistent output rc=%d", rc);
+  /* Nonexistent input: no guard (upstream open fails first). */
+  rc = cf_dump_guard_overwrite("cf_proof_guard_missing.cnf", other_path, err,
+                               sizeof(err));
+  CHECK(rc == CF_DUMP_OK, "guard nonexistent input rc=%d", rc);
+  rc = cf_dump_guard_overwrite("cf_proof_guard_missing.cnf",
+                               "cf_proof_guard_missing.cnf", err, sizeof(err));
+  CHECK(rc == CF_DUMP_OK, "guard both missing rc=%d", rc);
+  /* NULL/empty sides never guard. */
+  CHECK(cf_dump_guard_overwrite(in_path, NULL, err, sizeof(err)) == CF_DUMP_OK,
+        "guard NULL output");
+  CHECK(cf_dump_guard_overwrite(in_path, "", err, sizeof(err)) == CF_DUMP_OK,
+        "guard empty output");
+  CHECK(cf_dump_guard_overwrite(NULL, in_path, err, sizeof(err)) == CF_DUMP_OK,
+        "guard NULL input");
+  CHECK(cf_dump_guard_overwrite("", in_path, err, sizeof(err)) == CF_DUMP_OK,
+        "guard empty input");
+  /* The guard is read-only: input bytes untouched throughout. */
+  CHECK(read_pf1_file(in_path, buf, sizeof(buf)) && strcmp(buf, content) == 0,
+        "guard left input bytes untouched");
+  remove(in_path);
+  remove(other_path);
+  remove(hard_path);
+  remove(sym_path);
+#if defined(_WIN32)
+  RemoveDirectoryA("cf_proof_guard_sub");
+#else
+  rmdir("cf_proof_guard_sub");
+#endif
+}
+
 int main(void) {
   test_drup_php(false);
   test_drup_php(true);
@@ -1229,6 +1382,7 @@ int main(void) {
   test_recording_off_equivalence();
   test_randomized();
   test_oom_sweep();
+  test_proof_overwrite_guard();
   printf("test_cf_proof: %d checks, %d failures\n", g_checks, g_fails);
   return g_fails == 0 ? 0 : 1;
 }

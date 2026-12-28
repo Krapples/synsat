@@ -111,6 +111,179 @@ run_case(out err rc ${EXE} --proof "${_drup}" --lrup "${_lrup}" "${PHP_CNF}")
 expect_eq("${rc}" "2" "proof+lrup exit code")
 expect_contains("${err}" "choose either --proof or --lrup/--lrup-binary" "proof+lrup message")
 
+# --- Phase 13 PF1: proof output must never overwrite the input CNF ---
+# Upstream (cdcl/main.cpp:3060,3067-3071): after the input opened
+# successfully, a proof output path that exists and denotes the same
+# file as the input (identical spelling, ./ respelling, hardlink,
+# symlinked dir) refuses with exit 2 and
+# "synsat: proof output would overwrite the input CNF", input bytes
+# untouched. Guard fires pre-solve (SAT inputs refuse too).
+set(_pf_cnf "${WORK_DIR}/proof_cli_pf1.cnf")
+set(_pf_content "p cnf 1 2\n1 0\n-1 0\n")
+file(WRITE "${_pf_cnf}" "${_pf_content}")
+file(SHA256 "${_pf_cnf}" _pf_hash0)
+function(expect_pf_preserved what)
+  file(SHA256 "${_pf_cnf}" _pf_hash)
+  expect_eq("${_pf_hash}" "${_pf_hash0}" "${what} (input preserved)")
+endfunction()
+foreach(_flag --proof --lrup --lrup-binary)
+  run_case(out err rc ${EXE} ${_flag} "${_pf_cnf}" "${_pf_cnf}")
+  expect_eq("${rc}" "2" "PF1 identical ${_flag} exit code")
+  expect_eq("${out}" "" "PF1 identical ${_flag} stdout")
+  expect_contains("${err}" "synsat: proof output would overwrite the input CNF"
+                  "PF1 identical ${_flag} message")
+  expect_pf_preserved("PF1 identical ${_flag}")
+endforeach()
+# Dotted spelling of the same file.
+run_case(out err rc ${EXE} --proof "${WORK_DIR}/./proof_cli_pf1.cnf" "${_pf_cnf}")
+expect_eq("${rc}" "2" "PF1 dotted exit code")
+expect_contains("${err}" "synsat: proof output would overwrite the input CNF"
+                "PF1 dotted message")
+expect_pf_preserved("PF1 dotted")
+# Hardlink: different name, same file identity.
+set(_pf_hard "${WORK_DIR}/proof_cli_pf1_hard.drup")
+file(CREATE_LINK "${_pf_cnf}" "${_pf_hard}")
+if(NOT EXISTS "${_pf_hard}")
+  message(FATAL_ERROR "PF1 hardlink setup failed")
+endif()
+run_case(out err rc ${EXE} --proof "${_pf_hard}" "${_pf_cnf}")
+expect_eq("${rc}" "2" "PF1 hardlink exit code")
+expect_contains("${err}" "synsat: proof output would overwrite the input CNF"
+                "PF1 hardlink message")
+expect_pf_preserved("PF1 hardlink")
+# Symlinked directory spelling (POSIX; Windows covered by hardlink).
+if(NOT WIN32)
+  set(_pf_linkdir "${WORK_DIR}/proof_cli_pf1_linkdir")
+  file(CREATE_LINK "${WORK_DIR}" "${_pf_linkdir}" SYMBOLIC)
+  run_case(out err rc ${EXE} --proof "${_pf_linkdir}/proof_cli_pf1.cnf" "${_pf_cnf}")
+  expect_eq("${rc}" "2" "PF1 symlinked-dir exit code")
+  expect_contains("${err}" "synsat: proof output would overwrite the input CNF"
+                  "PF1 symlinked-dir message")
+  expect_pf_preserved("PF1 symlinked-dir")
+  file(REMOVE "${_pf_linkdir}")
+endif()
+# Output in a nonexistent directory: no guard hit; the emission-time
+# open failure owns the error (exit 2, input preserved).
+run_case(out err rc ${EXE} --proof "${WORK_DIR}/proof_cli_pf1_nodir/out.drup" "${_pf_cnf}")
+expect_eq("${rc}" "2" "PF1 nodir-output exit code")
+expect_contains("${err}" "cannot open proof output:" "PF1 nodir-output message")
+expect_pf_preserved("PF1 nodir-output")
+# Nonexistent input == proof path: input open fails first; nothing created.
+set(_pf_missing "${WORK_DIR}/proof_cli_pf1_missing.cnf")
+if(EXISTS "${_pf_missing}")
+  file(REMOVE "${_pf_missing}")
+endif()
+run_case(out err rc ${EXE} --proof "${_pf_missing}" "${_pf_missing}")
+expect_eq("${rc}" "2" "PF1 missing-input exit code")
+expect_contains("${err}" "cannot open input:" "PF1 missing-input message")
+if(EXISTS "${_pf_missing}")
+  message(FATAL_ERROR "PF1 missing-input run created the proof/input file")
+endif()
+# SAT input refuses identically (guard precedes solving).
+set(_pf_sat "${WORK_DIR}/proof_cli_pf1_sat.cnf")
+file(WRITE "${_pf_sat}" "p cnf 2 2\n1 2 0\n-1 0\n")
+run_case(out err rc ${EXE} --proof "${_pf_sat}" "${_pf_sat}")
+expect_eq("${rc}" "2" "PF1 SAT identical exit code")
+expect_contains("${err}" "synsat: proof output would overwrite the input CNF"
+                "PF1 SAT identical message")
+file(READ "${_pf_sat}" _pf_sat_after)
+if(NOT _pf_sat_after STREQUAL "p cnf 2 2\n1 2 0\n-1 0\n")
+  message(FATAL_ERROR "PF1 SAT run overwrote its input")
+endif()
+# Stdin input: no guard (nothing to overwrite); proof is written.
+set(_pf_stdin_proof "${WORK_DIR}/proof_cli_pf1_stdin.drup")
+if(EXISTS "${_pf_stdin_proof}")
+  file(REMOVE "${_pf_stdin_proof}")
+endif()
+execute_process(COMMAND ${EXE} --proof "${_pf_stdin_proof}"
+                INPUT_FILE "${_pf_cnf}"
+                OUTPUT_VARIABLE out ERROR_VARIABLE err RESULT_VARIABLE rc)
+expect_eq("${rc}" "20" "PF1 stdin exit code")
+expect_contains("${out}" "s UNSATISFIABLE" "PF1 stdin verdict")
+if(NOT EXISTS "${_pf_stdin_proof}")
+  message(FATAL_ERROR "PF1 stdin run made no proof file")
+endif()
+# --proof - is a literal file named "-", not stdout (both solvers).
+execute_process(COMMAND ${EXE} --proof - "${_pf_cnf}"
+                WORKING_DIRECTORY "${WORK_DIR}"
+                OUTPUT_VARIABLE out ERROR_VARIABLE err RESULT_VARIABLE rc)
+expect_eq("${rc}" "20" "PF1 dash exit code")
+if(NOT EXISTS "${WORK_DIR}/-")
+  message(FATAL_ERROR "PF1 dash run made no proof file named -")
+endif()
+# --check-proof interplay: the standalone dispatch wins and --proof is
+# inert, so the guard must NOT fire in check-proof mode.
+set(_pf_drup "${WORK_DIR}/proof_cli_pf1.drup")
+file(WRITE "${_pf_drup}" "0\n")
+run_case(out err rc ${EXE} --check-proof "${_pf_cnf}" "${_pf_drup}" --proof "${_pf_cnf}")
+expect_eq("${rc}" "0" "PF1 check-proof interplay exit code")
+expect_contains("${out}" "\"verified\":true" "PF1 check-proof interplay verdict")
+expect_pf_preserved("PF1 check-proof interplay")
+
+# --- Phase 13 PF2: competitive dense-cap refusal parity ---
+# Upstream: competitive lanes scope solvers to the declared count
+# (solve_formula set_variable_scope), so Solver::ensure_variable
+# throws over 1<<24: "synsat: variable count exceeds the dense
+# storage budget (cap 16777216)", exit 2, after the parse-time
+# dense-cap diagnostic. Plain paths clamp and still solve. Sparse
+# detector wins that precede the dense scope (xor-gauss prim stage;
+# sequential farkas stage) keep their verdicts.
+set(_pf_over_unsat "${WORK_DIR}/proof_cli_pf2_over_unsat.cnf")
+set(_pf_over_sat "${WORK_DIR}/proof_cli_pf2_over_sat.cnf")
+set(_pf_at_unsat "${WORK_DIR}/proof_cli_pf2_at_unsat.cnf")
+set(_pf_over_xor "${WORK_DIR}/proof_cli_pf2_over_xor.cnf")
+file(WRITE "${_pf_over_unsat}" "p cnf 16777217 2\n1 0\n-1 0\n")
+file(WRITE "${_pf_over_sat}" "p cnf 16777217 1\n1 0\n")
+file(WRITE "${_pf_at_unsat}" "p cnf 16777216 2\n1 0\n-1 0\n")
+file(WRITE "${_pf_over_xor}" "p cnf 16777217 4\n1 2 0\n1 -2 0\n-1 2 0\n-1 -2 0\n")
+run_case(out err rc ${EXE} --competitive --competitive-threads 1 "${_pf_over_unsat}")
+expect_eq("${rc}" "2" "PF2 over-cap competitive exit code")
+expect_eq("${out}" "" "PF2 over-cap competitive stdout")
+expect_contains("${err}" "dense-cap: declared variables 16777217 exceeds the dense-variable cap 16777216"
+                "PF2 over-cap diagnostic")
+expect_contains("${err}" "synsat: variable count exceeds the dense storage budget (cap 16777216)"
+                "PF2 over-cap refusal message")
+run_case(out err rc ${EXE} --competitive --competitive-threads 1 "${_pf_over_sat}")
+expect_eq("${rc}" "2" "PF2 over-cap SAT competitive exit code")
+expect_contains("${err}" "synsat: variable count exceeds the dense storage budget (cap 16777216)"
+                "PF2 over-cap SAT refusal message")
+# Plain over-cap control: no refusal (clamp + solve, exit 20).
+run_case(out err rc ${EXE} "${_pf_over_unsat}")
+expect_eq("${rc}" "20" "PF2 plain over-cap exit code")
+expect_contains("${out}" "s UNSATISFIABLE" "PF2 plain over-cap verdict")
+# At-cap boundary (== 1<<24, not exceeding): competitive still solves.
+run_case(out err rc ${EXE} --competitive --competitive-threads 1 "${_pf_at_unsat}")
+expect_eq("${rc}" "20" "PF2 at-cap competitive exit code")
+expect_contains("${out}" "s UNSATISFIABLE" "PF2 at-cap competitive verdict")
+string(FIND "${err}" "dense storage budget" _pf_budget_pos)
+if(NOT _pf_budget_pos EQUAL -1)
+  message(FATAL_ERROR "PF2 at-cap run unexpectedly refused\n${err}")
+endif()
+# Stdin over-cap competitive refuses identically.
+execute_process(COMMAND ${EXE} --competitive --competitive-threads 1
+                INPUT_FILE "${_pf_over_unsat}"
+                OUTPUT_VARIABLE out ERROR_VARIABLE err RESULT_VARIABLE rc)
+expect_eq("${rc}" "2" "PF2 stdin over-cap exit code")
+expect_contains("${err}" "synsat: variable count exceeds the dense storage budget (cap 16777216)"
+                "PF2 stdin over-cap refusal message")
+# Sparse-specialist exemptions keep their upstream verdicts.
+run_case(out err rc ${EXE} --competitive --competitive-threads 1 "${_pf_over_xor}")
+expect_eq("${rc}" "20" "PF2 xor-exempt exit code")
+expect_contains("${out}" "c xor-gauss blocks=" "PF2 xor-exempt stdout")
+set(_pf_php32_over "${WORK_DIR}/proof_cli_pf2_php32_over.cnf")
+file(WRITE "${_pf_php32_over}"
+     "p cnf 16777217 9\n1 2 0\n3 4 0\n5 6 0\n-1 -3 0\n-1 -5 0\n-3 -5 0\n-2 -4 0\n-2 -6 0\n-4 -6 0\n")
+run_case(out err rc ${EXE} --specialists --competitive-threads 1 "${_pf_php32_over}")
+expect_eq("${rc}" "20" "PF2 farkas-exempt exit code")
+expect_contains("${out}" "c farkas-lane verified" "PF2 farkas-exempt stdout")
+run_case(out err rc ${EXE} --competitive --competitive-threads 1 "${_pf_php32_over}")
+expect_eq("${rc}" "2" "PF2 php32 race-refusal exit code")
+expect_contains("${err}" "synsat: variable count exceeds the dense storage budget (cap 16777216)"
+                "PF2 php32 race-refusal message")
+
 file(REMOVE "${_drup}" "${_lrup}" "${_lbin}" "${_shrink}" "${_tamper}" "${_tamper_bin}"
             "${_sat_cnf}")
+file(REMOVE "${_pf_cnf}" "${_pf_hard}" "${_pf_sat}" "${_pf_stdin_proof}" "${_pf_drup}"
+            "${_pf_over_unsat}" "${_pf_over_sat}" "${_pf_at_unsat}" "${_pf_over_xor}"
+            "${_pf_php32_over}" "${WORK_DIR}/-")
 message(STATUS "proof_cli: all cases passed")

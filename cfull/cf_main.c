@@ -878,6 +878,64 @@ static bool cf_recheck_lrup_file(const CfCnfFormula* f, int32_t declared,
   return ok;
 }
 
+/* Competitive dense-cap refusal exemption (Phase 13 PF2): upstream,
+ * a competitive race over a header declaring more than
+ * kMaxDenseVariable (1<<24) variables refuses with
+ * "synsat: variable count exceeds the dense storage budget (cap
+ * 16777216)", exit 2. The throw is Solver::ensure_variable
+ * (synsat.cpp:208-210) via set_variable_scope(variables) in
+ * solve_formula (competitive_search.cpp:1422), where `variables` is
+ * the DIMACS declared count handed to competitive_search
+ * (main.cpp:4119; read_dimacs main.cpp:476) -- clause literals are
+ * bounded by the declared count (main.cpp:494), so the declared
+ * count is the whole threshold ("exceeds" is strict: at-cap scopes
+ * are admitted). cfull's lanes clamp their reserve instead of
+ * throwing, so cf_main refuses acceptance of the race result here.
+ *
+ * Exempt are the sparse winners that in cdcl return *before* (or
+ * instead of) the throwing dense scope, so the stored lane error is
+ * never rethrown (competitive_search.cpp:4311 rethrows only when
+ * the winner is still Unknown; the detector early returns at
+ * :3755-3774, :3793-3798, :3821-3825, :3879-3883, :3896-3914):
+ *  - xor-gauss specialist UNSAT (main-thread detector stage, runs
+ *    in race and sequential shapes alike; fenced off under a proof
+ *    request, hence the !proof_backed_required condition), and
+ *  - in the sequential competitive shape only (no cascade/sharing
+ *    race: the detector stages run on the calling thread before
+ *    any dense solve): a verified farkas-lane win (not fenced by
+ *    proof options), feature-transform/binary-factor UNSAT wins
+ *    (transformed-scope solves returning at :1530-1533/:1628-1631),
+ *    and 2-sat/horn specialist wins (specialize(), gated on
+ *    valid_model for SAT at :3896-3897).
+ * Everything else -- dense CDCL lane wins, UNKNOWN, failed and OOM
+ * results alike -- is refused: in cdcl those paths all reach the
+ * same ensure_variable throw (the OOM/failed channels in cfull are
+ * clamp/emulation artifacts cdcl never reaches over-cap). When the
+ * memory guard forces the sequential shape despite cascade/sharing
+ * flags, the sequential exemptions can be missed; that residual is
+ * machine-dependent in cdcl too (its guard admission decides). */
+static bool cf_competitive_dense_cap_exempt(const CfCompetitiveResult* cres,
+                                            bool proof_backed_required,
+                                            bool sequential_shape) {
+  if (cres->oom || cres->failed) return false;
+  if (cres->status == CF_RESULT_UNSAT && !proof_backed_required &&
+      strcmp(cres->method, "xor-gauss") == 0)
+    return true;
+  if (!sequential_shape) return false;
+  if (cres->status == CF_RESULT_UNSAT && cres->farkas_verified &&
+      strcmp(cres->method, "farkas-lane") == 0)
+    return true;
+  if (!proof_backed_required && cres->status == CF_RESULT_UNSAT &&
+      (strcmp(cres->method, "feature-transform") == 0 ||
+       strcmp(cres->method, "binary-factor") == 0))
+    return true;
+  if (!proof_backed_required &&
+      (cres->status == CF_RESULT_SAT || cres->status == CF_RESULT_UNSAT) &&
+      (strcmp(cres->method, "2-sat") == 0 || strcmp(cres->method, "horn") == 0))
+    return true;
+  return false;
+}
+
 /* json_escape (main.cpp:144-168) for the diagnose input display. */
 static char* cf_diag_json_escape(const char* text) {
   static const char hex[] = "0123456789abcdef";
@@ -3078,9 +3136,39 @@ int main(int argc, char** argv) {
      * plain-file parsing under MSVC). cf_dimacs buffers 1 MiB itself. */
   }
 
+  /* Proof-output overwrite guard (main.cpp:3060,3067-3071): after the
+   * input opened successfully (an open failure exits above with the
+   * upstream cannot-open line, matching upstream precedence) and
+   * before any solving or proof emission, refuse a proof output path
+   * that already exists and denotes the same file as the input CNF
+   * (identical spelling, ./-style respellings, symlinks, hardlinks).
+   * Upstream throws std::invalid_argument and its top-level catch
+   * prints "synsat: ..." with exit 2; the input bytes are untouched.
+   * output_path is lrup_path when set, else proof_path (the same
+   * selection as upstream) -- --lrup-binary shares lrup_path. Stdin
+   * input (input_path NULL) needs no guard, exactly as upstream.
+   * --check-proof/--diagnose/--print-config already returned above,
+   * so their inert --proof combinations never reach this guard,
+   * matching upstream dispatch order. The identity check itself is
+   * cf_dump_guard_overwrite (the --dump-transformed-cnf guard):
+   * Windows GetFileInformationByHandle volume+index (UCRT st_ino is
+   * 0 for every file), POSIX stat dev+inode, plus a canonical-path
+   * fallback -- both paths must exist, as upstream's
+   * exists()+equivalent() requires. */
+  if (proof_output_path != NULL && input_path != NULL) {
+    char guard_err[256] = "";
+    if (cf_dump_guard_overwrite(input_path, proof_output_path, guard_err,
+                                sizeof(guard_err)) == CF_DUMP_GUARD) {
+      fprintf(stderr, "synsat: proof output would overwrite the input CNF\n");
+      cf_close_cnf_input(&cnf_input);
+      cf_free(solver);
+      free(initial_phases);
+      return 2;
+    }
+  }
+
   /* Cube-LRUP overwrite guard (main.cpp:3072-3074): the package
-   * output must not truncate the input CNF (the --proof twin guard
-   * upstream also has is a pre-existing cfull divergence). */
+   * output must not truncate the input CNF. */
   if (cube_lrup_path != NULL && input_path != NULL) {
     char guard_err[256] = "";
     if (cf_dump_guard_overwrite(input_path, cube_lrup_path, guard_err,
@@ -4330,7 +4418,28 @@ int main(int argc, char** argv) {
                                         stderr, &cres);
         snprintf(competitive_method, sizeof(competitive_method), "%s",
                  cres.method);
-        if (cres.oom || (!comp_ok && !cres.failed)) {
+        /* Dense-cap refusal (Phase 13 PF2, competitive_search.cpp
+         * solve_formula -> Solver::ensure_variable throw): a race
+         * over a declared count above CF_KMAX_DENSE_VAR refuses in
+         * cdcl with the budget line below (printed by the common
+         * transform-error exit as "synsat: <what>", exit 2), never
+         * reaching verdict emission. The refusal supersedes the
+         * oom/failed channels and any dense-lane verdict; sparse
+         * detector wins that precede the throw upstream are exempt
+         * (see cf_competitive_dense_cap_exempt). The parse-time
+         * dense-cap diagnostic above has already been emitted,
+         * exactly as upstream's read_dimacs note precedes the
+         * throw. Plain (non-competitive) over-cap solves are NOT
+         * refused -- upstream's plain paths clamp and solve. */
+        if (declared_variables > CF_KMAX_DENSE_VAR &&
+            !cf_competitive_dense_cap_exempt(
+                &cres, proof_backed_required_c,
+                !(copts.cascade || copts.sharing_portfolio))) {
+          snprintf(transform_error, sizeof(transform_error),
+                   "variable count exceeds the dense storage budget (cap %d)",
+                   CF_KMAX_DENSE_VAR);
+          transform_error_set = true;
+        } else if (cres.oom || (!comp_ok && !cres.failed)) {
           transform_oom = true;
         } else if (cres.failed) {
           snprintf(transform_error, sizeof(transform_error), "%s", cres.error);
