@@ -43,6 +43,7 @@
 #include "cf_symmetry.h"
 #include "cf_tempfile.h"
 #include "cf_check_proof.h" /* Phase 12 --check-proof dispatch (cf_cnf.h too) */
+#include "cf_competitive.h" /* Phase 11A competitive portfolio */
 
 /* Injected by CMake for --version (synsat_cfull target only, mirroring
  * cdcl/main.cpp); fallbacks keep cf_main.c buildable standalone. */
@@ -968,7 +969,11 @@ static void cf_print_config(const char* input_path, const CfOptions* opt,
                             bool kwrap_gf2_proof, double kwrap_satsuma_slice,
                             double kwrap_feature_slice,
                             const char* dump_transformed_cnf_path,
-                            bool certified_mode, bool require_proof_mode) {
+                            bool certified_mode, bool require_proof_mode,
+                            bool comp_any, bool comp_specialists,
+                            bool comp_iterative, bool comp_cascade,
+                            bool comp_xor, bool comp_feature, bool comp_binary,
+                            int comp_threads, bool router_on) {
   const char* reduce_name =
       opt->reduce_policy == CF_RED_LBD          ? "lbd"
       : opt->reduce_policy == CF_RED_SIZE       ? "size"
@@ -1077,15 +1082,15 @@ static void cf_print_config(const char* input_path, const CfOptions* opt,
   printf("cube_root_worker=true\n");
   printf("cube_inprocess=false\n");
   printf("cube_lrup=\n");
-  printf("competitive=false\n");
-  printf("competitive_specialists=false\n");
-  printf("competitive_iterative_symmetry=false\n");
-  printf("competitive_cascade=false\n");
-  printf("competitive_preprocess_race=false\n");
+  printf("competitive=%s\n", cf_bool_str(comp_any));
+  printf("competitive_specialists=%s\n", cf_bool_str(comp_specialists));
+  printf("competitive_iterative_symmetry=%s\n", cf_bool_str(comp_iterative));
+  printf("competitive_cascade=%s\n", cf_bool_str(comp_cascade));
+  printf("competitive_preprocess_race=%s\n", cf_bool_str(comp_cascade));
   printf("competitive_sharing_portfolio=false\n");
-  printf("competitive_xor_gauss=false\n");
-  printf("competitive_feature_transform=false\n");
-  printf("competitive_binary_factor=false\n");
+  printf("competitive_xor_gauss=%s\n", cf_bool_str(comp_xor));
+  printf("competitive_feature_transform=%s\n", cf_bool_str(comp_feature));
+  printf("competitive_binary_factor=%s\n", cf_bool_str(comp_binary));
   printf("competitive_satsuma_lane=false\n");
   printf("competitive_satsuma_path=%s\n", satsuma_path);
   printf("competitive_kissat_lane=false\n");
@@ -1106,7 +1111,7 @@ static void cf_print_config(const char* input_path, const CfOptions* opt,
   printf("kwrap_satsuma_slice_seconds=%s\n", double_buf);
   snprintf(double_buf, sizeof(double_buf), "%.15g", kwrap_feature_slice);
   printf("kwrap_feature_slice_seconds=%s\n", double_buf);
-  printf("competitive_threads=0\n");
+  printf("competitive_threads=%d\n", comp_threads);
   printf("competitive_combo_lane=%s\n",
          cf_bool_str(cf_env_equals("SYNSAT_EXPERIMENT_COMBO_LANE", "1")));
   printf("competitive_binary_factor_inprocess_lane=%s\n",
@@ -1114,11 +1119,12 @@ static void cf_print_config(const char* input_path, const CfOptions* opt,
   printf("competitive_elimsub_lane=%s\n",
          cf_bool_str(cf_env_equals("SYNSAT_EXPERIMENT_ELIMSUB_LANE", "1")));
   printf("binary_factor_gate=%g\n", binary_factor_gate);
-  printf("router=off\n");
+  printf("router=%s\n", cf_onoff_str(router_on));
   printf("strategy_requested=%s\n",
          (strategy_arg != NULL && strategy_arg[0] != '\0') ? strategy_arg : "none");
   /* Strategy preview chain (main.cpp:2351-2358). */
   printf("strategy=%s\n", kissat_wrapper          ? "kissat-wrapper"
+                              : comp_any           ? "competitive"
                               : symmetry_preview   ? "symmetry"
                               : feature_transform_preview ? "feature-transform"
                               : binary_factor_preview ? "binary-factor"
@@ -1450,6 +1456,19 @@ int main(int argc, char** argv) {
   bool kissat_wrapper = false;       /* --kissat-wrapper (main.cpp:1740) */
   double symmetry_limit = 0;         /* --symmetry-limit S (0: default) */
   const char* dump_transformed_cnf_path = NULL; /* --dump-transformed-cnf FILE */
+  /* Competitive portfolio (main.cpp CompetitiveSearchOptions wiring,
+   * Phase 11A): --sharing-portfolio stays deferred exit-2 (Phase 11B),
+   * so comp_sharing is never set here; --competitive sets every part-A
+   * lane flag (sharing excluded, documented divergence). */
+  bool comp_specialists = false;
+  bool comp_iterative = false;
+  bool comp_cascade = false;
+  bool comp_xor = false;
+  bool comp_feature = false;
+  bool comp_binary = false;
+  int comp_threads_arg = 0; /* --competitive-threads N (0: auto) */
+  bool router_shadow_flag = false; /* --router-shadow */
+  bool comp_router_shadow = false; /* effective after --strategy wiring */
   /* --kissat-wrapper slice budgets (main.cpp:2092-2101 defaults; env
    * parsed after --diagnose dispatch, only when the wrapper is on). */
   double kwrap_gf2_slice = 1.0;
@@ -1721,6 +1740,9 @@ int main(int argc, char** argv) {
       } else if (strcmp(v, "symmetry") == 0) {
         /* main.cpp:1936-1937: the sequential symmetry specialist */
         symmetry = true;
+      } else if (strcmp(v, "competitive") == 0 || strcmp(v, "auto") == 0) {
+        /* main.cpp:1920-1921: resolved by the post-parse strategy
+         * block below (auto = competitive race + router shadow). */
       } else {
         fprintf(stderr, "unsupported in cfull prototype: --strategy %s\n", v);
         return 2;
@@ -1816,6 +1838,38 @@ int main(int argc, char** argv) {
         return 2;
       }
       dump_transformed_cnf_path = v;
+    } else if (strcmp(arg, "--specialists") == 0) {
+      /* main.cpp:1750-1751 */
+      comp_specialists = true;
+    } else if (strcmp(arg, "--preprocess-race") == 0) {
+      /* main.cpp:1754-1755 */
+      comp_cascade = true;
+    } else if (strcmp(arg, "--competitive") == 0) {
+      /* main.cpp:1758-1763 (part A: sharing portfolio excluded --
+       * --sharing-portfolio itself stays deferred, Phase 11B). The
+       * reset also preserves a --competitive-threads seen so far via
+       * comp_threads_arg, exactly as upstream. */
+      comp_specialists = true;
+      comp_iterative = true;
+      comp_cascade = true;
+      comp_xor = true;
+      comp_feature = true;
+      comp_binary = true;
+    } else if (strcmp(arg, "--competitive-threads") == 0) {
+      /* main.cpp:1660-1664: parse_interval + <=1024 range. */
+      uint64_t threads_value;
+      int rc;
+      if (i + 1 >= argc) { fprintf(stderr, "unknown option: %s\n", arg); return 2; }
+      rc = cf_need_value(argc, argv, &i, arg, &threads_value);
+      if (rc) return rc;
+      if (threads_value > 1024) {
+        fprintf(stderr, "synsat: %s is out of range\n", arg);
+        return 2;
+      }
+      comp_threads_arg = (int)threads_value;
+    } else if (strcmp(arg, "--router-shadow") == 0) {
+      /* main.cpp:1673-1674 */
+      router_shadow_flag = true;
     } else if (cf_is_deferred_flag(arg)) {
       fprintf(stderr, "unsupported in cfull prototype: %s\n", arg);
       return 2;
@@ -1860,6 +1914,48 @@ int main(int argc, char** argv) {
     return cf_run_diagnose(input_path, print_stats_json);
   }
 
+  /* --strategy / --router-shadow wiring (main.cpp:1900-1953, part-A
+   * subset): auto = competitive race + router shadow ON; competitive
+   * = same race with shadow OFF; cdcl clears the competitive fields.
+   * Explicit specialist flags force the router off (upstream:
+   * explicit_specialist covers cubes too, deferred here). Only the
+   * shadow label exists: tiers are logged, never acted on. */
+  bool any_competitive = comp_specialists || comp_iterative || comp_cascade;
+  if (strategy_arg != NULL) {
+    if (strcmp(strategy_arg, "auto") == 0 ||
+        strcmp(strategy_arg, "competitive") == 0) {
+      comp_specialists = true;
+      comp_iterative = true;
+      comp_cascade = true;
+      comp_xor = true;
+      comp_feature = true;
+      comp_binary = true;
+    } else if (strcmp(strategy_arg, "cdcl") == 0) {
+      comp_specialists = false;
+      comp_iterative = false;
+      comp_cascade = false;
+      comp_xor = false;
+      comp_feature = false;
+      comp_binary = false;
+    }
+    any_competitive = comp_specialists || comp_iterative || comp_cascade;
+  }
+  {
+    bool explicit_specialist =
+        symmetry || xor_gauss || feature_transform || binary_factor;
+    bool strategy_blocks_router =
+        strategy_arg != NULL &&
+        (strcmp(strategy_arg, "cdcl") == 0 ||
+         strcmp(strategy_arg, "symmetry") == 0 ||
+         strcmp(strategy_arg, "feature-transform") == 0 ||
+         strcmp(strategy_arg, "binary-factor") == 0 ||
+         strcmp(strategy_arg, "xor-gauss") == 0);
+    comp_router_shadow =
+        (router_shadow_flag ||
+         (strategy_arg != NULL && strcmp(strategy_arg, "auto") == 0)) &&
+        !explicit_specialist && !strategy_blocks_router;
+  }
+
   /* --check-proof standalone dispatch (main.cpp:2142-2301): runs
    * after --diagnose and before --print-config / proof-conflict /
    * fence wiring (upstream returns from the same point, so a
@@ -1899,12 +1995,15 @@ int main(int argc, char** argv) {
    * later proof fence does not rescue the combination in cdcl
    * either). */
   if (opt.conflict_limit != 0 &&
-      (kissat_wrapper || symmetry || binary_factor || feature_transform || xor_gauss)) {
+      (kissat_wrapper || symmetry || binary_factor || feature_transform ||
+       xor_gauss || any_competitive)) {
     fprintf(stderr, "synsat: --conflicts requires plain CDCL search\n");
     return 2;
   }
   if (initial_phases_path != NULL &&
-      (kissat_wrapper || symmetry || binary_factor || feature_transform || xor_gauss)) {
+      (kissat_wrapper || symmetry || binary_factor || feature_transform ||
+       xor_gauss || any_competitive ||
+       (strategy_arg != NULL && strcmp(strategy_arg, "cdcl") != 0))) {
     fprintf(stderr, "synsat: --initial-phases requires plain CDCL search\n");
     return 2;
   }
@@ -1931,8 +2030,13 @@ int main(int argc, char** argv) {
      * request or --certified fences the sequential transform off
      * (--cube-lrup stays deferred exit-2 in cfull, so it cannot
      * contribute here). */
+    /* Upstream preview (main.cpp:2344-2346): the competitive
+     * satsuma-lane shape of --symmetry is not fenced here (part A
+     * refuses that combination after --print-config; the preview
+     * still mirrors upstream). */
     bool symmetry_preview =
-        symmetry && proof_path == NULL && lrup_path == NULL && !certified;
+        symmetry &&
+        !((proof_path != NULL || lrup_path != NULL || certified) && !comp_cascade);
     bool feature_transform_preview =
         feature_transform && proof_path == NULL && lrup_path == NULL && !certified;
     bool binary_factor_preview =
@@ -1944,7 +2048,10 @@ int main(int argc, char** argv) {
                     binary_factor_gate, diagnose, symmetry_preview, satsuma_path,
                     kissat_path, symmetry_limit, kissat_wrapper, kwrap_gf2_slice,
                     kwrap_gf2_proof, kwrap_satsuma_slice, kwrap_feature_slice,
-                    dump_transformed_cnf_path, certified, require_proof);
+                    dump_transformed_cnf_path, certified, require_proof,
+                    any_competitive, comp_specialists, comp_iterative,
+                    comp_cascade, comp_xor, comp_feature, comp_binary,
+                    comp_threads_arg, comp_router_shadow);
     free(initial_phases);
     return 0;
   }
@@ -1963,12 +2070,36 @@ int main(int argc, char** argv) {
     return 2;
   }
 
+  /* Competitive + explicit sequential transforms (main.cpp:2529-2535):
+   * --competitive already runs them as lanes; the explicit sequential
+   * flags are refused (a proof fence does not rescue the combination). */
+  if (any_competitive && (xor_gauss || feature_transform || binary_factor)) {
+    fprintf(stderr,
+            "--competitive already runs --xor-gauss/--feature-transform/"
+            "--binary-factor as lanes; drop the explicit sequential flag(s)\n");
+    free(initial_phases);
+    return 2;
+  }
+
+  /* --symmetry with a competitive race is the satsuma-LANE shape
+   * upstream (concurrent lane, proof-ineligible). That lane is Phase
+   * 11B; part A refuses the combination explicitly instead of silently
+   * dropping the lane (upstream has no refusal text here -- this
+   * deferred message is a part-A divergence, documented). */
+  if (symmetry && any_competitive) {
+    fprintf(stderr,
+            "synsat: --symmetry with a competitive race needs the satsuma "
+            "lane (Phase 11B, unsupported in cfull prototype)\n");
+    free(initial_phases);
+    return 2;
+  }
+
   /* --kissat-wrapper fencing (main.cpp:2551-2585): sequential
    * one-core mode; competing selectors refused up front. The
    * competitive/cubes disjuncts stay deferred exit-2 at parse time
    * in cfull; strategy_arg covers the accepted strategy values
    * (upstream refuses any non-empty --strategy with the wrapper). */
-  if (kissat_wrapper && strategy_arg != NULL) {
+  if (kissat_wrapper && (any_competitive || strategy_arg != NULL)) {
     fprintf(stderr,
             "--kissat-wrapper is a sequential one-core mode; drop "
             "--competitive/--specialists/--preprocess-race/"
@@ -2362,6 +2493,14 @@ int main(int argc, char** argv) {
   bool xor_super_proved = false;
   bool transform_preset = false;
   int preset_result = CF_RESULT_UNKNOWN;
+  /* Competitive branch outcome (Phase 11A): copied out of the race
+   * result inside the branch (the result struct is freed there), then
+   * consumed by verdict/proof/stats emission below -- mirroring
+   * used_candidate in cdcl/main.cpp. */
+  bool competitive_have_model = false;
+  bool competitive_used = false;
+  bool competitive_unproved_refuted = false;
+  char competitive_method[40] = "";
   bool transform_oom = false;
   bool transform_load_oom = false;
   bool transform_ids = false;
@@ -3245,6 +3384,145 @@ int main(int argc, char** argv) {
                                                 : "unknown");
       transform_preset = true;
       preset_result = kwrap_result;
+    }
+  } else if (any_competitive) {
+    /* Competitive branch (main.cpp:4096-4436, part-A surface):
+     * materialize the CNF, race it via cf_competitive_search, apply
+     * the method-agnostic discard (a competitive UNSAT under a proof
+     * request is discarded and re-solved sequentially with proof
+     * recording on the main solver, exactly as upstream -- verified
+     * kissat/farkas/GF2 exceptions are Phase 11B lanes), else preset
+     * the candidate verdict/stats/model for emission below. */
+    int load_rc = cf_cnf_load_dimacs(input, &transform_original, &declared_variables);
+    parsed = load_rc == CF_CNF_LOAD_OK;
+    transform_load_oom = load_rc == CF_CNF_LOAD_OOM;
+    if (parsed) {
+      size_t ci;
+      if (declared_variables > CF_KMAX_DENSE_VAR) {
+        fprintf(stderr,
+                "c dense-cap: declared variables %" PRId32
+                " exceeds the dense-variable cap %d (1<<24); dense storage/model "
+                "emission capped at %d, verdict/exit semantics unchanged\n",
+                declared_variables, CF_KMAX_DENSE_VAR, CF_KMAX_DENSE_VAR);
+      }
+      for (ci = 0; ci < transform_original.len; ci++) {
+        size_t n = transform_original.clauses[ci].len;
+        parse_ctx.enc_clauses++;
+        parse_ctx.enc_lits += n;
+        if (n == 1) parse_ctx.enc_len1++;
+        else if (n == 2) parse_ctx.enc_len2++;
+        else if (n == 3) parse_ctx.enc_len3++;
+        else if (n >= 4 && n <= 7) parse_ctx.enc_len4_7++;
+        else if (n >= 8) parse_ctx.enc_len8plus++;
+        if (n > parse_ctx.enc_maxlen) parse_ctx.enc_maxlen = n;
+      }
+      transform_original_maxvar = cf_cnf_max_variable(&transform_original);
+      cf_cnf_formula_id_hex(&transform_original, declared_variables,
+                            transform_id_original);
+      memcpy(transform_id_solved, transform_id_original, sizeof(transform_id_solved));
+      transform_ids = true;
+      {
+        CfCompetitiveOptions copts;
+        CfCompetitiveResult cres;
+        bool proof_backed_required_c =
+            proof_path != NULL || lrup_path != NULL || certified;
+        bool comp_ok;
+        memset(&copts, 0, sizeof(copts));
+        copts.specialists = comp_specialists;
+        copts.iterative_symmetry = comp_iterative;
+        copts.cascade = comp_cascade;
+        copts.sharing_portfolio = false; /* Phase 11B */
+        copts.xor_gauss = comp_xor;
+        copts.feature_transform = comp_feature;
+        copts.binary_factor = comp_binary;
+        copts.max_threads = comp_threads_arg;
+        copts.router_shadow = comp_router_shadow;
+        copts.proof_requested = proof_backed_required_c;
+        copts.certified = certified;
+        copts.seed = opt.seed;
+        copts.binary_factor_gate_pct = binary_factor_gate;
+        copts.elimsub_lane = cf_env_equals("SYNSAT_EXPERIMENT_ELIMSUB_LANE", "1");
+        copts.combo_lane = cf_env_equals("SYNSAT_EXPERIMENT_COMBO_LANE", "1");
+        if (time_limit > 0) {
+          double elapsed_s =
+              (double)(cf_now_ns() - started_ns) / 1000000000.0;
+          double remaining_s = time_limit - elapsed_s;
+          copts.time_limit_seconds = remaining_s < 0.001 ? 0.001 : remaining_s;
+        }
+        cf_competitive_result_init(&cres);
+        comp_ok = cf_competitive_search(&transform_original,
+                                        declared_variables, &copts, &opt,
+                                        stderr, &cres);
+        snprintf(competitive_method, sizeof(competitive_method), "%s",
+                 cres.method);
+        if (cres.oom || (!comp_ok && !cres.failed)) {
+          transform_oom = true;
+        } else if (cres.failed) {
+          snprintf(transform_error, sizeof(transform_error), "%s", cres.error);
+          transform_error_set = true;
+        } else {
+          bool used = cres.status == CF_RESULT_SAT ||
+                      (cres.status == CF_RESULT_UNSAT &&
+                       !proof_backed_required_c);
+          transform_preset = true;
+          if (used) {
+            competitive_used = true;
+            solver->stats = cres.stats;
+            preset_result = cres.status;
+            if (cres.status == CF_RESULT_UNSAT)
+              competitive_unproved_refuted = true;
+            if (cres.status == CF_RESULT_SAT) {
+              CfIntVec_free(&transform_assignment);
+              transform_assignment = cres.model;
+              memset(&cres.model, 0, sizeof(cres.model));
+              competitive_have_model = true;
+            }
+          } else if (cres.status == CF_RESULT_UNSAT) {
+            /* Method-agnostic discard (main.cpp:4427-4435): re-solve
+             * sequentially with proof recording on the main solver
+             * (recording was enabled before parsing); a SAT here
+             * disagrees with the discarded UNSAT and errors. */
+            int32_t reserve_vars = declared_variables < CF_KHEADER_RESERVE_CAP
+                                       ? declared_variables
+                                       : CF_KHEADER_RESERVE_CAP;
+            if (!cf_feed_cnf_formula(solver, &transform_original,
+                                     reserve_vars)) {
+              transform_oom = true;
+            } else {
+              CfProgress comp_progress;
+              bool comp_progress_enabled = false;
+              const char* comp_progress_source = NULL;
+              int resolve_result;
+              cf_progress_state(progress_override, &comp_progress_enabled,
+                                &comp_progress_source);
+              (void)comp_progress_source;
+              memset(&comp_progress, 0, sizeof(comp_progress));
+              comp_progress.started_ns = cf_now_ns();
+              comp_progress.last_publish_ns = comp_progress.started_ns;
+              comp_progress.time_limit = time_limit;
+              if (comp_progress_enabled)
+                cf_set_progress_observer(solver, cf_progress_observer,
+                                         &comp_progress);
+              resolve_result = cf_solve(solver);
+              if (comp_progress_enabled)
+                cf_set_progress_observer(solver, NULL, NULL);
+              if (resolve_result == CF_RESULT_SAT) {
+                snprintf(transform_error, sizeof(transform_error),
+                         "competitive UNSAT result disagrees with the "
+                         "original CNF");
+                transform_error_set = true;
+                preset_result = CF_RESULT_UNKNOWN;
+              } else {
+                preset_result = resolve_result;
+              }
+            }
+          } else {
+            solver->stats = cres.stats;
+            preset_result = CF_RESULT_UNKNOWN;
+          }
+        }
+        cf_competitive_result_free(&cres);
+      }
     }
   } else if (xor_gauss) {
     /* Sequential xor-gauss branch (main.cpp:3857-3980, with the
@@ -4289,7 +4567,8 @@ int main(int argc, char** argv) {
                         ((proof_recording_enabled && !xor_refuted &&
                           !binary_transformed_refuted &&
                           !feature_transformed_refuted && !symmetry_applied &&
-                          !kwrap_satsuma_refuted && !kwrap_kissat_refuted) ||
+                          !kwrap_satsuma_refuted && !kwrap_kissat_refuted &&
+                          !competitive_unproved_refuted) ||
                          xor_prim_proved || xor_super_proved);
   /* Tier-C bound (main.cpp:4973-4977 sequential site): proof-backed
    * only from a checker PASS bound to formula_id_original. */
@@ -4386,7 +4665,8 @@ int main(int argc, char** argv) {
     int column = 0;
     const int32_t* emission_model = solver->model.data;
     size_t model_len = solver->model.len;
-    if (binary_applied || feature_applied || symmetry_model_applied || kwrap_have_model) {
+    if (binary_applied || feature_applied || symmetry_model_applied || kwrap_have_model ||
+        competitive_have_model) {
       emission_model = transform_assignment.data;
       model_len = transform_assignment.len;
     }
@@ -4586,6 +4866,8 @@ int main(int argc, char** argv) {
       fprintf(stderr, "c kissat-wrapper-stats slice=plain outcome=%s seconds=%g\n",
               kwrap_plain_outcome, kwrap_plain_seconds);
     }
+    if (competitive_used)
+      fprintf(stderr, "c search_method %s\n", competitive_method);
     fprintf(stderr, "c elapsed %g\n", elapsed_s);
     if (print_stats_json) {
       double now_elapsed = (double)(cf_now_ns() - started_ns) / 1e9;
@@ -4702,6 +4984,8 @@ int main(int argc, char** argv) {
               certified ? "true" : "false", require_proof ? "true" : "false");
       fprintf(stderr, ",\"proof_recorded\":%s,\"proof_emitted\":%s",
               proof_recorded ? "true" : "false", proof_emitted ? "true" : "false");
+      if (competitive_used)
+        fprintf(stderr, ",\"search_method\":\"%s\"", competitive_method);
       fprintf(stderr, ",\"model_emitted\":%s,\"model_truncated\":%s",
               model_emitted ? "true" : "false", model_truncated ? "true" : "false");
       if (require_proof_demoted)

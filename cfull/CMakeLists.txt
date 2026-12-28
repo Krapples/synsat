@@ -71,6 +71,7 @@ add_library(cfull_lib STATIC
   cf_external.c
   cf_symmetry.c
   cf_kissat_wrapper.c
+  cf_competitive.c
   # LRUP chunked log (Phase 5 producer): cf_lrup_log.c + cf_util.c are
   # compiled directly here in BOTH modes. Root order is cfull ->
   # cfcert -> csynth, so cfcert_lib does not exist yet when this
@@ -700,4 +701,21 @@ if(BUILD_TESTING)
             -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}
             -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_proof_cli.cmake)
   set_tests_properties(test_cf_check_proof_cli PROPERTIES TIMEOUT 180)
+  # Phase 11A competitive portfolio: lane framework, specialists,
+  # cascade race, router shadow (test_cf_competitive) and the
+  # detector-prologue log-order port of tests/detector_prologue.cmake.
+  add_executable(test_cf_competitive tests/test_cf_competitive.c)
+  target_link_libraries(test_cf_competitive PRIVATE cfull_lib)
+  set_target_properties(test_cf_competitive PROPERTIES
+    INTERPROCEDURAL_OPTIMIZATION OFF
+  )
+  add_test(NAME test_cf_competitive COMMAND test_cf_competitive)
+  set_tests_properties(test_cf_competitive PROPERTIES TIMEOUT 300)
+  add_executable(test_cf_detector_prologue tests/test_cf_detector_prologue.c)
+  target_link_libraries(test_cf_detector_prologue PRIVATE cfull_lib)
+  set_target_properties(test_cf_detector_prologue PROPERTIES
+    INTERPROCEDURAL_OPTIMIZATION OFF
+  )
+  add_test(NAME test_cf_detector_prologue COMMAND test_cf_detector_prologue)
+  set_tests_properties(test_cf_detector_prologue PROPERTIES TIMEOUT 300)
 endif()

@@ -161,8 +161,8 @@ static void test_name_inventory(void) {
           "registry names differ from the parser inventory at %zu: %s vs %s",
           i, got[i], kExpectedNames[i]);
   /* cf_main.c accepted/deferred split pinned by the registry status. */
-  CHECK(accepted == 76, "accepted count %d != 76", accepted);
-  CHECK(deferred == 17, "deferred count %d != 17", deferred);
+  CHECK(accepted == 81, "accepted count %d != 81", accepted);
+  CHECK(deferred == 12, "deferred count %d != 12", deferred);
   CHECK(cf_registry_find("--inprocess") != NULL &&
             cf_registry_find("--inprocess")->status == CF_OPT_ACCEPTED,
         "--inprocess accepted (Phase 9)");
@@ -257,6 +257,30 @@ static void test_name_inventory(void) {
   CHECK(cf_registry_find("--cubes") != NULL &&
             cf_registry_find("--cubes")->status == CF_OPT_DEFERRED,
         "--cubes deferred");
+  CHECK(cf_registry_find("--competitive") != NULL &&
+            cf_registry_find("--competitive")->status == CF_OPT_ACCEPTED,
+        "--competitive accepted (Phase 11A)");
+  CHECK(cf_registry_find("--competitive-threads") != NULL &&
+            cf_registry_find("--competitive-threads")->status ==
+                CF_OPT_ACCEPTED,
+        "--competitive-threads accepted (Phase 11A)");
+  CHECK(cf_registry_find("--specialists") != NULL &&
+            cf_registry_find("--specialists")->status == CF_OPT_ACCEPTED,
+        "--specialists accepted (Phase 11A)");
+  CHECK(cf_registry_find("--preprocess-race") != NULL &&
+            cf_registry_find("--preprocess-race")->status == CF_OPT_ACCEPTED,
+        "--preprocess-race accepted (Phase 11A)");
+  CHECK(cf_registry_find("--router-shadow") != NULL &&
+            cf_registry_find("--router-shadow")->status == CF_OPT_ACCEPTED,
+        "--router-shadow accepted (Phase 11A)");
+  CHECK(cf_registry_find("--sharing-portfolio") != NULL &&
+            cf_registry_find("--sharing-portfolio")->status ==
+                CF_OPT_DEFERRED,
+        "--sharing-portfolio deferred (Phase 11B)");
+  CHECK(cf_registry_find("--iterative-symmetry") != NULL &&
+            cf_registry_find("--iterative-symmetry")->status ==
+                CF_OPT_DEFERRED,
+        "--iterative-symmetry deferred (lane flag; set by --competitive)");
   CHECK(cf_registry_find("--stats=json") == NULL,
         "--stats=json is an alias, not a registry entry");
   CHECK(cf_registry_find("--no-such-flag") == NULL, "unknown lookup NULL");

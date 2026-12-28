@@ -235,10 +235,14 @@ endif()
 run_case(out err rc ${EXE} --check-proof "${_xor_cnf}" "${_xor_proof}")
 expect_eq("${rc}" "0" "xor-gauss proof check-proof exit code")
 
-# Competitive/cubes certified paths stay deferred exit-2 in cfull
-# (Phase 11 machinery; documented, never a silent verdict).
-run_case(out err rc ${EXE} --competitive --certified "${_tiny}")
-expect_eq("${rc}" "2" "competitive+certified deferred exit code")
+# Competitive+certified (Phase 11A): the race UNSAT is discarded and
+# re-solved sequentially with proof recording (method-agnostic
+# discard), so the verdict is proof-backed exit 20. Cubes stay
+# deferred exit-2 (Phase 11 machinery).
+run_case(out err rc ${EXE} --competitive --certified "${_tiny}" --stats-json)
+expect_eq("${rc}" "20" "competitive+certified exit code")
+expect_contains("${err}" "\"trust_tier\":\"proof-backed\""
+                "competitive+certified tier")
 run_case(out err rc ${EXE} --cubes 2 --certified "${_tiny}")
 expect_eq("${rc}" "2" "cubes+certified deferred exit code")
 

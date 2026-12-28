@@ -9,15 +9,19 @@
  * mechanically from the C++ registry; the hand-written parser
  * in cf_main.c remains authoritative for parsing, and the
  * extra c_status field records cf_main.c's current
- * accepted/deferred split (76 accepted incl. --strategy for
+ * accepted/deferred split (81 accepted incl. --strategy for
  * the values "cdcl"/"binary-factor"/"feature-transform"/"xor-gauss"/
- * "symmetry" only, --proof/--lrup/--lrup-binary since Phase 5 and
- * --binary-factor flags, --feature-transform and --xor-gauss since
- * Phase 9, --diagnose since Phase 9, the ten --inprocess* lane
- * flags since Phase 9, --symmetry/--satsuma/--symmetry-limit/
+ * "symmetry"/"competitive"/"auto" only, --proof/--lrup/--lrup-binary
+ * since Phase 5 and --binary-factor flags, --feature-transform and
+ * --xor-gauss since Phase 9, --diagnose since Phase 9, the ten
+ * --inprocess* lane flags since Phase 9,
+ * --symmetry/--satsuma/--symmetry-limit/
  * --dump-transformed-cnf/--kissat/--kissat-wrapper since Phase 10b,
  * --certified/--require-proof/--check-proof since Phase 12,
- * 17 deferred exit-2).
+ * --competitive/--competitive-threads/--specialists/
+ * --preprocess-race/--router-shadow since Phase 11A (sharing
+ * portfolio, iterative-symmetry lane flag and cubes stay deferred),
+ * 12 deferred exit-2).
  * "--stats=json"
  * is an alias spelling of --stats-json, not a separate entry
  * (same convention as the C++ table).
@@ -416,7 +420,7 @@ static const CfOption cf_registry_table[CF_REGISTRY_COUNT] = {
         -1,
         "quality-of-life",
         "--competitive-threads N (cap competitive lane threads; 0=auto)",
-        5, CF_OPT_DEFERRED},
+        5, CF_OPT_ACCEPTED},
     {
         "--binary-factor-gate", CF_ARG_PERCENT,
         "PCT",
@@ -440,7 +444,7 @@ static const CfOption cf_registry_table[CF_REGISTRY_COUNT] = {
         -1,
         "quality-of-life",
         "--router-shadow (log the router fingerprint tier label; no behaviour change)",
-        8, CF_OPT_DEFERRED},
+        8, CF_OPT_ACCEPTED},
     {
         "--strategy", CF_ARG_ENUM,
         "auto|cdcl|competitive|cubes|symmetry|feature-transform|binary-factor|xor-gau" 
@@ -730,7 +734,7 @@ static const CfOption cf_registry_table[CF_REGISTRY_COUNT] = {
         -1,
         "strategies",
         "--specialists",
-        0, CF_OPT_DEFERRED},
+        0, CF_OPT_ACCEPTED},
     {
         "--iterative-symmetry", CF_ARG_NONE,
         "",
@@ -750,7 +754,7 @@ static const CfOption cf_registry_table[CF_REGISTRY_COUNT] = {
         -1,
         "strategies",
         "--preprocess-race",
-        2, CF_OPT_DEFERRED},
+        2, CF_OPT_ACCEPTED},
     {
         "--sharing-portfolio", CF_ARG_NONE,
         "",
@@ -771,7 +775,7 @@ static const CfOption cf_registry_table[CF_REGISTRY_COUNT] = {
         -1,
         "strategies",
         "or --competitive",
-        4, CF_OPT_DEFERRED},
+        4, CF_OPT_ACCEPTED},
     {
         "--cubes", CF_ARG_UNSIGNED,
         "N",
