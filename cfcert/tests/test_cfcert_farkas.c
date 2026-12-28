@@ -170,6 +170,35 @@ static bool gc_like(TestClauses* tc, int nvert, int k, bool rotate_positions) {
   return true;
 }
 
+/* adv_gc-shaped synthetic (S1/0b seed fixture): nvert all-positive
+ * ALO clauses of width kcolors over vertex-major variables; binaries
+ * for every colour on each underlying edge. Vertices 0..kcolors form
+ * a planted (k+1)-clique (the only (k+1)-clique for the parameters
+ * used below); remaining edges are the deterministic extra pattern
+ * (i*31 + j*17 + i*j*7) % 5 == 0. No whole-universe partition exists,
+ * but the planted clique seeds a sub-universe core k+1 groups /
+ * kcolors AMO columns. */
+static bool adv_gc_like(TestClauses* tc, int nvert, int kcolors) {
+  int v, c, i, j;
+  int planted = kcolors + 1;
+  for (v = 0; v < nvert; ++v) {
+    int32_t clause[64];
+    for (c = 0; c < kcolors; ++c) clause[c] = v * kcolors + c + 1;
+    if (!tc_add(tc, clause, (size_t)kcolors)) return false;
+  }
+  for (i = 0; i < nvert; ++i) {
+    for (j = i + 1; j < nvert; ++j) {
+      bool edge = (j < planted) || ((i * 31 + j * 17 + i * j * 7) % 5 == 0);
+      if (!edge) continue;
+      for (c = 0; c < kcolors; ++c) {
+        if (!tc_add2(tc, -(i * kcolors + c + 1), -(j * kcolors + c + 1)))
+          return false;
+      }
+    }
+  }
+  return true;
+}
+
 static bool rphp_like(TestClauses* tc, int n, int k) {
   int p, h, a, b, kk;
   for (p = 0; p < n; ++p) {
@@ -437,10 +466,19 @@ int main(void) {
       cf_farkas_limits_init(&limits);
       limits.max_bk_cliques = 1;
       cdet = cf_detect_partition_farkas(&cap_cnf, &limits);
-      expect(cdet.kind == CF_FARKAS_DETECT_ABSTAIN &&
-                 strcmp(cdet.reason, "cap_bk_cliques") == 0,
-             "bk clique cap abstains");
+      /* Contract evolution (seed fallback): max_bk_cliques=1 truncates
+       * the BK enumeration (bk_truncated stays observable), but the
+       * bounded seed search - governed by its own work budget, not
+       * the clique-count cap - finds the hole-column 3-clique, whose
+       * 3 groups admit a 2-class cover. The emitted cert must pass
+       * the exact checker; a seed failure would preserve the
+       * cap_bk_cliques abstention instead. */
+      expect(cdet.kind == CF_FARKAS_DETECT_REFUTED &&
+                 strcmp(cdet.reason, "partition:max-clique-seed") == 0,
+             "bk clique cap falls back to seed refutation");
       expect(cdet.bk_truncated, "bk_truncated flagged");
+      expect(cf_check_farkas(&cap_cnf, &cdet.certificate, NULL).ok,
+             "bk cap seed cert checker passes");
       cf_farkas_detection_free(&cdet);
       cf_cnf_free(&cap_cnf);
       tc_free(&cap_tc);
@@ -983,6 +1021,9 @@ int main(void) {
       expect(first_len == 4, "weighted mini amo row width 4");
     }
     {
+      /* BK completes on this small shape, so the truncation-only
+       * seed fallback must NOT fire: partition still abstains and
+       * the sub-core remains the weighted detector's (below). */
       CfFarkasDetection pdet = cf_detect_partition_farkas(&cnf, NULL);
       expect(pdet.kind == CF_FARKAS_DETECT_ABSTAIN, "v1 detector abstains on weighted mini");
       cf_farkas_detection_free(&pdet);
@@ -1132,6 +1173,103 @@ int main(void) {
       cf_farkas_detection_free(&odet);
       cf_cnf_free(&ocnf);
       tc_free(&otc);
+    }
+  }
+
+  /* --- Max-clique seed sub-universe core (S1/0b) --- */
+  {
+    /* adv_gc-shaped synthetic: planted K7 on 7 of 30 vertices, width
+     * 6. With default limits BK COMPLETES (< cap) and the historical
+     * no_partition abstention is preserved (seed is truncation-only);
+     * truncating BK with a clique cap of 1 engages the seed, which
+     * assembles 7 T1 groups / 6 T2 colour columns. */
+    TestClauses tc;
+    CfCnf cnf;
+    CfFarkasDetection det;
+    tc_init(&tc);
+    expect(adv_gc_like(&tc, 30, 6), "adv-like build");
+    expect(tc_to_cnf(&tc, &cnf), "adv-like to cnf");
+    det = cf_detect_partition_farkas(&cnf, NULL);
+    expect(det.kind == CF_FARKAS_DETECT_ABSTAIN &&
+               strcmp(det.reason, "no_partition") == 0,
+           "adv-like default completed-bk abstains");
+    expect(!det.bk_truncated, "adv-like default bk completed");
+    cf_farkas_detection_free(&det);
+    {
+      CfFarkasLimits limits;
+      CfFarkasDetection cdet;
+      CfFarkasCheckResult check;
+      cf_farkas_limits_init(&limits);
+      limits.max_bk_cliques = 1;
+      cdet = cf_detect_partition_farkas(&cnf, &limits);
+      expect(cdet.kind == CF_FARKAS_DETECT_REFUTED, "adv-like seed refutes");
+      expect(strcmp(cdet.reason, "partition:max-clique-seed") == 0,
+             "adv-like seed reason");
+      expect(cdet.rhs_diff == 1 && cdet.rows == 13 && cdet.cited == 294 &&
+                 cdet.nnz == 84 && cdet.bits == 1,
+             "adv-like seed R/D/Z/B/rhs");
+      expect(cdet.alo_groups.nclauses == 7 && cdet.amo_groups.nclauses == 6,
+             "adv-like seed subsystem shape");
+      expect(cdet.bk_truncated, "adv-like bk cap truncated flag");
+      check = cf_check_farkas(&cnf, &cdet.certificate, NULL);
+      expect(check.ok && check.refuted && check.margin == 1,
+             "adv-like seed checker passes");
+      {
+        size_t tlen = 0;
+        char* text = v1_cert_text(&cdet.certificate, &tlen);
+        CfFarkasCheckResult round;
+        expect(text != NULL, "adv-like seed cert text");
+        round = cf_check_farkas_text(&cnf, text, tlen, NULL);
+        expect(round.ok && round.refuted, "adv-like seed text round-trip passes");
+        free(text);
+      }
+      cf_farkas_detection_free(&cdet);
+    }
+    cf_cnf_free(&cnf);
+    tc_free(&tc);
+
+    /* Broken planted clique: drop underlying edge (0,1) on every
+     * colour. BK still completes, so the original abstention is
+     * preserved (the seed channel is truncation-only). */
+    {
+      TestClauses btc;
+      CfCnf broken;
+      CfFarkasDetection bdet;
+      int c;
+      tc_init(&btc);
+      (void)adv_gc_like(&btc, 30, 6);
+      for (c = 0; c < 6; ++c) {
+        int32_t dropped[2];
+        dropped[0] = -(c + 1);
+        dropped[1] = -(6 + c + 1);
+        expect(tc_remove_clause(&btc, dropped, 2), "adv-like broken edge found");
+      }
+      (void)tc_to_cnf(&btc, &broken);
+      bdet = cf_detect_partition_farkas(&broken, NULL);
+      expect(bdet.kind == CF_FARKAS_DETECT_ABSTAIN, "adv-like broken seed abstains");
+      expect(strcmp(bdet.reason, "no_partition") == 0,
+             "adv-like broken reason preserved");
+      cf_farkas_detection_free(&bdet);
+      cf_cnf_free(&broken);
+      tc_free(&btc);
+    }
+    /* PHP(5,5) SAT counting control: BK completes with rhs 0, so
+     * the detector abstains with its original reason (seed is
+     * truncation-only and must not fire here). */
+    {
+      TestClauses ptc;
+      CfCnf pcnf;
+      CfFarkasDetection pdet;
+      tc_init(&ptc);
+      (void)square_free(&ptc, 5, 5, false);
+      (void)tc_to_cnf(&ptc, &pcnf);
+      pdet = cf_detect_partition_farkas(&pcnf, NULL);
+      expect(pdet.kind == CF_FARKAS_DETECT_ABSTAIN, "php55 seed abstains");
+      expect(strcmp(pdet.reason, "rhs_nonpositive") == 0,
+             "php55 reason preserved");
+      cf_farkas_detection_free(&pdet);
+      cf_cnf_free(&pcnf);
+      tc_free(&ptc);
     }
   }
 

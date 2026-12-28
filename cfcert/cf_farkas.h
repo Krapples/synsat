@@ -192,7 +192,23 @@ void cf_farkas_detection_free(CfFarkasDetection* det);
  * else mixed, else all-negative). AMO channels: same-set,
  * position-transpose, literal-graph components, capped
  * Bron-Kerbosch maximal cliques (each re-verified by the exact
- * missing-pair test). limits may be NULL for the defaults. */
+ * missing-pair test). When the BK enumeration TRUNCATES under a cap,
+ * a bounded max-clique seed-assemble fallback (reason
+ * "partition:max-clique-seed") may refute from a SUB-universe core:
+ * a large literal-graph clique
+ * (greedy-seeded, then bounded Tomita MCS on the BK bitsets) seeds
+ * the T1 groups, a greedy clique cover of their union supplies the
+ * T2 rows, and the exact checker must verify the assembled
+ * certificate internally before REFUTED is returned. Failure
+ * preserves the original abstain reason (the BK cap reason). A
+ * COMPLETED BK enumeration never invokes the seed: its
+ * no_partition / rhs_nonpositive verdicts are preserved exactly.
+ * The seed search carries its own internal
+ * work/node budgets, scaled down by max_bk_work when that is
+ * smaller; max_bk_cliques caps only the BK enumeration, so a small
+ * max_bk_cliques no longer forces abstention when a verified seed
+ * core exists (bk_truncated still reports the truncation).
+ * limits may be NULL for the defaults. */
 CfFarkasDetection cf_detect_partition_farkas(const CfCnf* cnf,
                                              const CfFarkasLimits* limits);
 

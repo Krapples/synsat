@@ -1799,6 +1799,572 @@ static bool cf_bk_run(CfBk* bk) {
   return !bk->oom;
 }
 
+/* ================= max-clique seed fallback (S1 control 0b) =================
+ * Sub-universe partition cores (a subset of the primary ALO groups whose
+ * union admits FEWER AMO cliques) are invisible to the whole-universe
+ * channels below - including a raised-cap Bron-Kerbosch enumeration,
+ * which completes and abstains no_partition on the adv_gc family. This
+ * fallback instead searches for one large clique of the literal graph
+ * (the adjacency bitsets built for BK above), then seed-assembles: the
+ * primary groups intersecting the clique become the T1 rows and a
+ * greedy first-fit clique cover of their union the T2 rows. The first
+ * greedy-seeded clique that assembles to k>m wins (find-first); if no
+ * greedy clique assembles, a bounded Tomita MCS max-clique search
+ * (colour bound, greedy lower bound as the initial best) supplies one
+ * more seed. Every candidate is re-verified with the exact checker
+ * (cf_check_farkas) before REFUTED is returned, so soundness never
+ * depends on the search. All phases charge one shared bounded work
+ * budget and abort to the caller's original abstain reason.
+ * The ALO-subset branch-and-bound prototype (S1 proper) is NOT
+ * implemented: on the adv_gc family (n50/n100/n200/n300) the seed finds
+ * the same cores the prototype found (Step-0 evidence, farkas-seed
+ * report). Revisit trigger: a family-shaped instance where seed
+ * assembly fails but a counting-core search succeeds within bounds. */
+
+#define CF_SEED_WORK_CAP ((uint64_t)20000000)
+#define CF_SEED_NODE_CAP ((uint64_t)200000)
+#define CF_SEED_GREEDY_SEEDS ((size_t)256)
+#define CF_SEED_MAX_ASSEMBLY_LITS ((size_t)200000)
+
+typedef struct {
+  const CfBk* bk;
+  uint64_t work;
+  uint64_t work_cap;
+  uint64_t nodes;
+  uint64_t node_cap;
+  bool aborted;
+  bool oom;
+  int32_t* best;
+  size_t best_n;
+  size_t best_cap;
+} CfSeedCtx;
+
+static bool cf_seed_charge(CfSeedCtx* ctx, uint64_t amount) {
+  if (ctx->aborted) return false;
+  if (amount > ctx->work_cap || ctx->work > ctx->work_cap - amount) {
+    ctx->aborted = true;
+    return false;
+  }
+  ctx->work += amount;
+  return true;
+}
+
+static bool cf_seed_adjacent(const CfBk* bk, int a, int b) {
+  return ((bk->adj[(size_t)a * bk->words + (size_t)(b / 64)] >> (b % 64)) & 1u) != 0;
+}
+
+static bool cf_seed_remember_best(CfSeedCtx* ctx, const int32_t* clique, size_t n) {
+  if (n <= ctx->best_n) return true;
+  if (!cfcert_grow((void**)&ctx->best, &ctx->best_cap, n, sizeof(int32_t))) {
+    ctx->oom = true;
+    return false;
+  }
+  memcpy(ctx->best, clique, n * sizeof(int32_t));
+  ctx->best_n = n;
+  return true;
+}
+
+/* Greedy maximal clique grown from seed: repeatedly add the candidate
+ * with the most neighbours inside the candidate set (tie: smallest
+ * vertex index), intersecting candidates with its adjacency row. */
+static bool cf_seed_greedy(CfSeedCtx* ctx, int seed, CfLitVec* clique) {
+  const CfBk* bk = ctx->bk;
+  size_t words = bk->words;
+  uint64_t* candbits = NULL;
+  int32_t* cand = NULL;
+  size_t n_cand = 0, cand_cap = 0;
+  int32_t* next = NULL;
+  size_t n_next = 0, next_cap = 0;
+  bool ok = false;
+  int v;
+  memset(clique, 0, sizeof(*clique));
+  if (words == 0) return false;
+  candbits = (uint64_t*)malloc(words * sizeof(uint64_t));
+  if (candbits == NULL) {
+    ctx->oom = true;
+    return false;
+  }
+  memcpy(candbits, &bk->adj[(size_t)seed * words], words * sizeof(uint64_t));
+  if (!cf_seed_charge(ctx, words)) goto greedy_done;
+  if (!cf_seed_charge(ctx, (uint64_t)bk->n)) goto greedy_done;
+  for (v = 0; v < bk->n; ++v) {
+    if (cf_seed_adjacent(bk, seed, v)) {
+      if (!cfcert_grow((void**)&cand, &cand_cap, n_cand + 1, sizeof(int32_t))) {
+        ctx->oom = true;
+        goto greedy_done;
+      }
+      cand[n_cand++] = v;
+    }
+  }
+  if (!cf_litvec_push(clique, seed)) {
+    ctx->oom = true;
+    goto greedy_done;
+  }
+  while (n_cand != 0) {
+    int32_t bestv = -1;
+    size_t best_score = 0, ci, w;
+    for (ci = 0; ci < n_cand; ++ci) {
+      int32_t u = cand[ci];
+      size_t score = 0;
+      if (!cf_seed_charge(ctx, (uint64_t)words)) goto greedy_done;
+      for (w = 0; w < words; ++w)
+        score += cf_popcount64(candbits[w] & bk->adj[(size_t)u * words + w]);
+      if (bestv < 0 || score > best_score || (score == best_score && u < bestv)) {
+        bestv = u;
+        best_score = score;
+      }
+    }
+    if (bestv < 0) break;
+    if (!cf_litvec_push(clique, bestv)) {
+      ctx->oom = true;
+      goto greedy_done;
+    }
+    if (!cf_seed_charge(ctx, (uint64_t)n_cand + words)) goto greedy_done;
+    n_next = 0;
+    for (ci = 0; ci < n_cand; ++ci) {
+      int32_t u = cand[ci];
+      if (u != bestv && cf_seed_adjacent(bk, bestv, u)) {
+        if (!cfcert_grow((void**)&next, &next_cap, n_next + 1, sizeof(int32_t))) {
+          ctx->oom = true;
+          goto greedy_done;
+        }
+        next[n_next++] = u;
+      }
+    }
+    for (w = 0; w < words; ++w) candbits[w] &= bk->adj[(size_t)bestv * words + w];
+    /* swap cand/next buffers; the old candidate buffer is refilled next round */
+    {
+      int32_t* tmp_lits = cand;
+      size_t tmp_cap = cand_cap;
+      cand = next;
+      cand_cap = next_cap;
+      n_cand = n_next;
+      next = tmp_lits;
+      next_cap = tmp_cap;
+      n_next = 0;
+    }
+  }
+  ok = true;
+greedy_done:
+  free(candbits);
+  free(cand);
+  free(next);
+  if (!ok) cf_litvec_clear(clique);
+  return ok;
+}
+
+/* Seed assembly for one clique: distinct primary groups touched become
+ * T1 rows; a first-fit clique cover of their union (primary order)
+ * becomes T2 rows. Accepted only if m < k, every AMO class has size
+ * >= 2 and is pair-complete, and the exact checker verifies the
+ * assembled certificate. On success det owns the emitted groups/cert. */
+static bool cf_seed_assemble(CfSeedCtx* ctx, const CfCnf* cnf,
+                             const CfGroupList* primary,
+                             const int32_t* primary_lits,
+                             const CfI64Map* lit_index, const CfBinSet* binset,
+                             const int32_t* group_of, const int32_t* clique,
+                             size_t clique_n, CfFarkasDetection* det) {
+  CfLitVec sel;
+  CfLitVec upos;
+  CfGroupList cls_pos;
+  CfGroupList alo_list;
+  CfGroupList amo_list;
+  CfCnf alo_cnf, amo_cnf;
+  CfFarkasCertificate cert;
+  bool success = false;
+  bool transferred = false;
+  size_t i, k, m, u_n = 0;
+  memset(&sel, 0, sizeof(sel));
+  memset(&upos, 0, sizeof(upos));
+  memset(&cls_pos, 0, sizeof(cls_pos));
+  memset(&alo_list, 0, sizeof(alo_list));
+  memset(&amo_list, 0, sizeof(amo_list));
+  cf_cnf_init(&alo_cnf);
+  cf_cnf_init(&amo_cnf);
+  cf_farkas_certificate_init(&cert);
+  for (i = 0; i < clique_n; ++i) {
+    if (!cf_seed_charge(ctx, 1)) goto assemble_done;
+    if (!cf_litvec_push(&sel, group_of[clique[i]])) {
+      ctx->oom = true;
+      goto assemble_done;
+    }
+  }
+  if (sel.n > 1) qsort(sel.lits, sel.n, sizeof(int32_t), cfcert_cmp_i32);
+  {
+    size_t wpos = 0;
+    for (i = 0; i < sel.n; ++i) {
+      if (wpos == 0 || sel.lits[i] != sel.lits[wpos - 1]) sel.lits[wpos++] = sel.lits[i];
+    }
+    sel.n = wpos;
+  }
+  k = sel.n;
+  if (k < 2) goto assemble_done;
+  for (i = 0; i < k; ++i) u_n += primary->groups[sel.lits[i]].n;
+  if (u_n < 2 || u_n > CF_SEED_MAX_ASSEMBLY_LITS) goto assemble_done;
+  if (!cf_seed_charge(ctx, (uint64_t)u_n)) goto assemble_done;
+  for (i = 0; i < k; ++i) {
+    const CfLitVec* g = &primary->groups[sel.lits[i]];
+    size_t t;
+    for (t = 0; t < g->n; ++t) {
+      int64_t pos = -1;
+      if (!cf_i64map_find(lit_index, (int64_t)g->lits[t], &pos)) goto assemble_done;
+      if (!cf_litvec_push(&upos, (int32_t)pos)) {
+        ctx->oom = true;
+        goto assemble_done;
+      }
+    }
+  }
+  /* First-fit clique cover in primary order (probe parity). */
+  for (i = 0; i < upos.n; ++i) {
+    int32_t u = upos.lits[i];
+    bool placed = false;
+    size_t ci;
+    for (ci = 0; ci < cls_pos.n; ++ci) {
+      CfLitVec* cls = &cls_pos.groups[ci];
+      bool fits = true;
+      size_t t;
+      for (t = 0; t < cls->n; ++t) {
+        if (!cf_seed_charge(ctx, 1)) goto assemble_done;
+        if (!cf_seed_adjacent(ctx->bk, u, cls->lits[t])) {
+          fits = false;
+          break;
+        }
+      }
+      if (fits) {
+        if (!cf_litvec_push(cls, u)) {
+          ctx->oom = true;
+          goto assemble_done;
+        }
+        placed = true;
+        break;
+      }
+    }
+    if (!placed) {
+      CfLitVec cls;
+      memset(&cls, 0, sizeof(cls));
+      if (!cf_litvec_push(&cls, u) ||
+          !cfcert_grow((void**)&cls_pos.groups, &cls_pos.cap, cls_pos.n + 1,
+                       sizeof(CfLitVec))) {
+        cf_litvec_clear(&cls);
+        ctx->oom = true;
+        goto assemble_done;
+      }
+      cls_pos.groups[cls_pos.n++] = cls;
+    }
+  }
+  m = cls_pos.n;
+  if (m >= k) goto assemble_done;
+  for (i = 0; i < m; ++i) {
+    const CfLitVec* cls = &cls_pos.groups[i];
+    CfLitVec lits;
+    size_t t;
+    bool oom = false;
+    if (cls->n < 2) goto assemble_done;
+    memset(&lits, 0, sizeof(lits));
+    for (t = 0; t < cls->n; ++t) {
+      if (!cf_litvec_push(&lits, primary_lits[cls->lits[t]])) oom = true;
+    }
+    if (!oom && !cf_group_complete(lits.lits, lits.n, binset)) {
+      cf_litvec_clear(&lits);
+      goto assemble_done;
+    }
+    if (!oom && !cf_grouplist_push_copy(&amo_list, lits.lits, lits.n)) oom = true;
+    cf_litvec_clear(&lits);
+    if (oom) {
+      ctx->oom = true;
+      goto assemble_done;
+    }
+  }
+  for (i = 0; i < k; ++i) {
+    const CfLitVec* g = &primary->groups[sel.lits[i]];
+    if (!cf_grouplist_push_copy(&alo_list, g->lits, g->n)) {
+      ctx->oom = true;
+      goto assemble_done;
+    }
+  }
+  {
+    uint64_t cited = 0, nnz = 0;
+    bool oom = false;
+    for (i = 0; i < alo_list.n; ++i) {
+      if (!cf_farkas_certificate_add_row(&cert, CF_FARKAS_T1, alo_list.groups[i].lits,
+                                         alo_list.groups[i].n, 1))
+        oom = true;
+      cited += (uint64_t)alo_list.groups[i].n;
+      nnz += (uint64_t)alo_list.groups[i].n;
+    }
+    for (i = 0; i < amo_list.n; ++i) {
+      if (!cf_farkas_certificate_add_row(&cert, CF_FARKAS_T2, amo_list.groups[i].lits,
+                                         amo_list.groups[i].n, -1))
+        oom = true;
+      cited += (uint64_t)amo_list.groups[i].n * (uint64_t)(amo_list.groups[i].n - 1);
+      nnz += (uint64_t)amo_list.groups[i].n;
+    }
+    if (oom) {
+      ctx->oom = true;
+      goto assemble_done;
+    }
+    cert.has_bounds = true;
+    cert.declared_rows = cert.n_rows;
+    cert.declared_nnz = nnz;
+    cert.declared_cited = cited;
+    cert.declared_bits = 1;
+    {
+      /* Internal checker gate: never emit an unverified seed cert. */
+      CfFarkasCheckResult chk = cf_check_farkas(cnf, &cert, NULL);
+      if (!chk.ok || !chk.refuted || chk.margin != (int64_t)k - (int64_t)m)
+        goto assemble_done;
+    }
+    if (!cf_grouplist_to_cnf(&alo_list, &alo_cnf) ||
+        !cf_grouplist_to_cnf(&amo_list, &amo_cnf)) {
+      ctx->oom = true;
+      goto assemble_done;
+    }
+    det->alo_groups = alo_cnf;
+    det->amo_groups = amo_cnf;
+    cf_cnf_init(&alo_cnf);
+    cf_cnf_init(&amo_cnf);
+    det->certificate = cert;
+    memset(&cert, 0, sizeof(cert));
+    transferred = true;
+    det->kind = CF_FARKAS_DETECT_REFUTED;
+    (void)snprintf(det->reason, sizeof(det->reason), "%s", "partition:max-clique-seed");
+    det->rhs_diff = (int64_t)k - (int64_t)m;
+    det->cited = cited;
+    det->nnz = nnz;
+    det->rows = det->certificate.n_rows;
+    det->bits = 1;
+    success = true;
+  }
+assemble_done:
+  cf_litvec_clear(&sel);
+  cf_litvec_clear(&upos);
+  cf_grouplist_clear(&cls_pos);
+  cf_grouplist_clear(&alo_list);
+  cf_grouplist_clear(&amo_list);
+  cf_cnf_free(&alo_cnf);
+  cf_cnf_free(&amo_cnf);
+  if (!transferred) cf_farkas_certificate_free(&cert);
+  return success;
+}
+
+/* Tomita colour sort: greedy proper colouring of P in the literal
+ * graph; verts/colors come out with nondecreasing colour numbers. */
+static bool cf_seed_color_sort(CfSeedCtx* ctx, const int32_t* P, size_t nP,
+                               int32_t* verts, int32_t* colors) {
+  int32_t* uncolored = NULL;
+  size_t n_un = 0, un_cap = 0;
+  int32_t* avail = NULL;
+  size_t av_cap = 0;
+  bool ok = false;
+  size_t i, vpos = 0;
+  int32_t color = 0;
+  for (i = 0; i < nP; ++i) {
+    if (!cfcert_grow((void**)&uncolored, &un_cap, n_un + 1, sizeof(int32_t))) {
+      ctx->oom = true;
+      goto color_done;
+    }
+    uncolored[n_un++] = P[i];
+  }
+  while (n_un != 0) {
+    size_t n_av, wpos;
+    if (!cf_seed_charge(ctx, 1)) goto color_done;
+    ++color;
+    if (!cfcert_grow((void**)&avail, &av_cap, n_un, sizeof(int32_t))) {
+      ctx->oom = true;
+      goto color_done;
+    }
+    memcpy(avail, uncolored, n_un * sizeof(int32_t));
+    n_av = n_un;
+    while (n_av != 0) {
+      int32_t v = avail[0];
+      size_t t;
+      memmove(avail, avail + 1, (n_av - 1) * sizeof(int32_t));
+      --n_av;
+      verts[vpos] = v;
+      colors[vpos] = color;
+      ++vpos;
+      for (t = 0; t < n_un; ++t) {
+        if (!cf_seed_charge(ctx, 1)) goto color_done;
+        if (uncolored[t] == v) {
+          memmove(uncolored + t, uncolored + t + 1,
+                  (n_un - t - 1) * sizeof(int32_t));
+          --n_un;
+          break;
+        }
+      }
+      wpos = 0;
+      for (t = 0; t < n_av; ++t) {
+        if (!cf_seed_charge(ctx, 1)) goto color_done;
+        if (!cf_seed_adjacent(ctx->bk, v, avail[t])) avail[wpos++] = avail[t];
+      }
+      n_av = wpos;
+    }
+  }
+  ok = true;
+color_done:
+  free(uncolored);
+  free(avail);
+  return ok;
+}
+
+static void cf_seed_mcs_expand(CfSeedCtx* ctx, CfLitVec* sel, const int32_t* P, size_t nP) {
+  int32_t* verts = NULL;
+  int32_t* colors = NULL;
+  int32_t* newP = NULL;
+  size_t pos;
+  if (ctx->aborted || ctx->oom) return;
+  if (++ctx->nodes > ctx->node_cap) {
+    ctx->aborted = true;
+    return;
+  }
+  if (sel->n > ctx->best_n && !cf_seed_remember_best(ctx, sel->lits, sel->n)) return;
+  if (nP == 0) return;
+  verts = (int32_t*)malloc(nP * sizeof(int32_t));
+  colors = (int32_t*)malloc(nP * sizeof(int32_t));
+  if (verts == NULL || colors == NULL) {
+    ctx->oom = true;
+    free(verts);
+    free(colors);
+    return;
+  }
+  if (!cf_seed_color_sort(ctx, P, nP, verts, colors)) {
+    free(verts);
+    free(colors);
+    return;
+  }
+  for (pos = nP; pos-- > 0;) {
+    int32_t v;
+    size_t new_n = 0, t;
+    if (ctx->aborted || ctx->oom) break;
+    if (sel->n + (size_t)colors[pos] <= ctx->best_n) break;
+    v = verts[pos];
+    if (pos != 0) {
+      newP = (int32_t*)malloc(pos * sizeof(int32_t));
+      if (newP == NULL) {
+        ctx->oom = true;
+        break;
+      }
+      for (t = 0; t < pos; ++t) {
+        if (!cf_seed_charge(ctx, 1)) break;
+        if (cf_seed_adjacent(ctx->bk, v, verts[t])) newP[new_n++] = verts[t];
+      }
+      if (ctx->aborted) {
+        free(newP);
+        newP = NULL;
+        break;
+      }
+    }
+    if (!cf_litvec_push(sel, v)) {
+      ctx->oom = true;
+      free(newP);
+      newP = NULL;
+      break;
+    }
+    cf_seed_mcs_expand(ctx, sel, newP, new_n);
+    sel->n -= 1;
+    free(newP);
+    newP = NULL;
+  }
+  free(verts);
+  free(colors);
+}
+
+/* Seed fallback driver: greedy-seeded cliques first (find-first
+ * assembly), then bounded MCS max clique. Returns true iff det was
+ * filled with a checker-verified REFUTED detection. */
+static bool cf_seed_try(const CfCnf* cnf, const CfGroupList* primary,
+                        const int32_t* primary_lits, const CfI64Map* lit_index,
+                        const CfBinSet* binset, const CfBk* bk,
+                        const CfFarkasLimits* limits, CfFarkasDetection* det) {
+  CfSeedCtx ctx;
+  int32_t* group_of = NULL;
+  size_t* degree = NULL;
+  unsigned char* tried = NULL;
+  CfLitVec clique;
+  bool found = false;
+  size_t attempts, att;
+  int n = bk->n, v;
+  size_t i;
+  memset(&ctx, 0, sizeof(ctx));
+  memset(&clique, 0, sizeof(clique));
+  if (n <= 0 || bk->adj == NULL || bk->words == 0) return false;
+  ctx.bk = bk;
+  ctx.work_cap = CF_SEED_WORK_CAP;
+  if (limits->max_bk_work < ctx.work_cap) ctx.work_cap = limits->max_bk_work;
+  ctx.node_cap = CF_SEED_NODE_CAP;
+  group_of = (int32_t*)malloc((size_t)n * sizeof(int32_t));
+  degree = (size_t*)calloc((size_t)n, sizeof(size_t));
+  tried = (unsigned char*)calloc((size_t)n, 1);
+  if (group_of == NULL || degree == NULL || tried == NULL) goto seed_cleanup;
+  for (i = 0; i < primary->n; ++i) {
+    const CfLitVec* g = &primary->groups[i];
+    size_t t;
+    for (t = 0; t < g->n; ++t) {
+      int64_t pos = -1;
+      if (!cf_i64map_find(lit_index, (int64_t)g->lits[t], &pos) || pos < 0 ||
+          pos >= n)
+        goto seed_cleanup;
+      group_of[pos] = (int32_t)i;
+    }
+  }
+  if (!cf_seed_charge(&ctx, (uint64_t)n * (uint64_t)bk->words)) goto seed_cleanup;
+  for (v = 0; v < n; ++v) {
+    const uint64_t* row = &bk->adj[(size_t)v * bk->words];
+    size_t w, deg = 0;
+    for (w = 0; w < bk->words; ++w) deg += cf_popcount64(row[w]);
+    degree[v] = deg;
+  }
+  attempts = (size_t)n < CF_SEED_GREEDY_SEEDS ? (size_t)n : CF_SEED_GREEDY_SEEDS;
+  for (att = 0; att < attempts && !ctx.aborted && !ctx.oom; ++att) {
+    int seed = -1;
+    size_t best_deg = 0;
+    for (v = 0; v < n; ++v) {
+      if (!cf_seed_charge(&ctx, 1)) break;
+      if (!tried[v] && (seed < 0 || degree[v] > best_deg)) {
+        seed = v;
+        best_deg = degree[v];
+      }
+    }
+    if (seed < 0) break;
+    tried[seed] = 1;
+    if (!cf_seed_greedy(&ctx, seed, &clique)) break;
+    (void)cf_seed_remember_best(&ctx, clique.lits, clique.n);
+    if (clique.n >= 2 &&
+        cf_seed_assemble(&ctx, cnf, primary, primary_lits, lit_index, binset, group_of,
+                         clique.lits, clique.n, det)) {
+      found = true;
+      break;
+    }
+    cf_litvec_clear(&clique);
+    memset(&clique, 0, sizeof(clique));
+  }
+  if (!found && !ctx.aborted && !ctx.oom) {
+    int32_t* all = (int32_t*)malloc((size_t)n * sizeof(int32_t));
+    CfLitVec sel;
+    memset(&sel, 0, sizeof(sel));
+    if (all != NULL) {
+      for (v = 0; v < n; ++v) all[v] = v;
+      cf_seed_mcs_expand(&ctx, &sel, all, (size_t)n);
+      free(all);
+    } else {
+      ctx.oom = true;
+    }
+    cf_litvec_clear(&sel);
+    if (!ctx.oom && ctx.best_n >= 2 &&
+        cf_seed_assemble(&ctx, cnf, primary, primary_lits, lit_index, binset, group_of,
+                         ctx.best, ctx.best_n, det))
+      found = true;
+  }
+seed_cleanup:
+  /* group_of/degree/tried may be NULL on early allocation failure. */
+  free(group_of);
+  free(degree);
+  free(tried);
+  free(ctx.best);
+  cf_litvec_clear(&clique);
+  return found;
+}
+
 /* ================= partition detector ================= */
 
 typedef struct {
@@ -2119,6 +2685,13 @@ CfFarkasDetection cf_detect_partition_farkas(const CfCnf* cnf,
       (void)snprintf(bk_reason, sizeof(bk_reason), "%s",
                      bk.reason[0] != '\0' ? bk.reason : "cap_bk");
       cf_grouplist_clear(&verified);
+      /* Seed fallback: a truncated whole-universe enumeration says
+       * nothing about sub-universe cores. Only a checker-verified
+       * seed assembly may override the cap abstention; bk_truncated
+       * stays set so the truncation remains observable. */
+      if (cf_seed_try(cnf, &primary, primary_lits, &lit_index, &binset, &bk, &limits,
+                      &det))
+        goto partition_done;
       abstain_reason = bk_reason;
       goto partition_done;
     }
@@ -2202,6 +2775,12 @@ CfFarkasDetection cf_detect_partition_farkas(const CfCnf* cnf,
         best = cand;
     }
     if (best == NULL) {
+      /* No seed fallback here by design: a COMPLETED BK enumeration
+       * keeps its exact historical verdict (no_partition /
+       * rhs_nonpositive), including the partition/weighted
+       * separation on sub-core shapes the weighted detector owns.
+       * The seed channel exists for the truncation failure mode
+       * only (see the bk.truncated branch above). */
       abstain_reason = n_candidates != 0 ? "rhs_nonpositive" : "no_partition";
       goto partition_done;
     }
