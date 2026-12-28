@@ -5114,6 +5114,217 @@ CfStatus cf_configure(CfSolver* s, const CfOptions* o) {
   return CF_OK;
 }
 
+/* synsat.cpp:4170 backtrack_to_root (Phase 11b cube hook). */
+void cf_backtrack_to_root(CfSolver* s) {
+  if (s == NULL) return;
+  cf_cancel_until(s, 0);
+}
+
+/* synsat.cpp:4172-4252 select_split_variable (Phase 11b cube hook):
+ * the activity-lookahead fallback behind the March scorer. The C++
+ * min-heap shortlist is replaced by a repeated-scan selection of the
+ * same top-`keep` set under the same total order (score descending,
+ * variable ascending -- upstream's `worse` comparator), so the
+ * returned variable is identical; only the allocation profile
+ * differs (keep entries, no per-variable heap). */
+typedef struct {
+  double score;
+  int32_t variable; /* 0-based */
+} CfSplitCandidate;
+
+static bool cf_split_candidate_better(const CfSplitCandidate* left,
+                                      const CfSplitCandidate* right) {
+  if (left->score != right->score) return left->score > right->score;
+  return left->variable < right->variable;
+}
+
+/* Min-heap under the upstream `worse` order (synsat.cpp:4203-4218):
+ * the root is the worst retained candidate (lowest score, ties the
+ * highest variable). push/pop mirror std::push_heap/pop_heap with
+ * that comparator, so the retained set and its final sort match. */
+static void cf_split_heap_swap(CfSplitCandidate* heap, size_t a, size_t b) {
+  CfSplitCandidate tmp = heap[a];
+  heap[a] = heap[b];
+  heap[b] = tmp;
+}
+static void cf_split_heap_push(CfSplitCandidate* heap, size_t n) {
+  size_t at = n - 1;
+  while (at > 0) {
+    size_t parent = (at - 1) / 2;
+    if (!cf_split_candidate_better(&heap[parent], &heap[at])) break;
+    cf_split_heap_swap(heap, parent, at);
+    at = parent;
+  }
+}
+static void cf_split_heap_pop_worst(CfSplitCandidate* heap, size_t n) {
+  size_t at = 0;
+  if (n == 0) return;
+  heap[0] = heap[n - 1];
+  for (;;) {
+    size_t left = 2 * at + 1, right = left + 1, worst = at;
+    if (left < n - 1 &&
+        cf_split_candidate_better(&heap[worst], &heap[left]))
+      worst = left;
+    if (right < n - 1 &&
+        cf_split_candidate_better(&heap[worst], &heap[right]))
+      worst = right;
+    if (worst == at) break;
+    cf_split_heap_swap(heap, at, worst);
+    at = worst;
+  }
+}
+
+int32_t cf_select_split_variable(CfSolver* s, const int32_t* assumptions,
+                                 size_t n_assumptions, int32_t variable_limit,
+                                 int32_t candidates) {
+  int32_t largest_variable = 0;
+  size_t i;
+  int32_t limit, keep, variable;
+  CfSplitCandidate* best;
+  size_t best_len = 0;
+  int base_level;
+  size_t base_trail;
+  int32_t chosen = 0;
+  double chosen_product = -1.0;
+  bool have_extension;
+  if (s == NULL) return 0;
+  if (n_assumptions > 0 && assumptions == NULL) return 0;
+  for (i = 0; i < n_assumptions; i++) {
+    int64_t lit = assumptions[i];
+    int32_t var;
+    if (lit < -CF_KMAX_VARIABLE || lit > CF_KMAX_VARIABLE) return 0;
+    var = cf_abs_lit(assumptions[i]);
+    if (s->extension_starts.len > 0 &&
+        cf_variable_eliminated(s, var)) {
+      /* cdcl check_not_eliminated throws here; the cube caller treats
+       * abandon (0) as unsplittable. No state change yet. */
+      return 0;
+    }
+    if (var > largest_variable) largest_variable = var;
+  }
+  if (!s->consistent) return 0;
+  cf_cancel_until(s, 0);
+  if (largest_variable > 0 &&
+      !cf_ensure_variable_bool(s, largest_variable, true)) {
+    return 0;
+  }
+  limit = variable_limit < s->variable_count ? variable_limit : s->variable_count;
+  if (limit <= 0) return 0;
+  if (cf_propagate(s) != CF_NO_CONFLICT) {
+    cf_cancel_until(s, 0);
+    return 0;
+  }
+  for (i = 0; i < n_assumptions; i++) {
+    int32_t lit = assumptions[i];
+    int value;
+    if (lit == 0) continue;
+    value = cf_lit_value(s, lit);
+    if (value > 0) continue;
+    if (value < 0) {
+      cf_cancel_until(s, 0);
+      return 0;
+    }
+    if (!cf_new_decision_level_bool(s) || !cf_enqueue_unassigned(s, lit, -1)) {
+      cf_cancel_until(s, 0);
+      return 0;
+    }
+    if (cf_propagate(s) != CF_NO_CONFLICT) {
+      cf_cancel_until(s, 0);
+      return 0;
+    }
+  }
+  keep = candidates < 1 ? 1 : candidates;
+  if (keep > limit) keep = limit;
+  /* +1: the push-then-pop-worst step transiently holds keep+1
+   * entries (upstream reserves keep+1 likewise). */
+  best = (CfSplitCandidate*)malloc(((size_t)keep + 1) *
+                                   sizeof(CfSplitCandidate));
+  if (best == NULL) {
+    cf_cancel_until(s, 0);
+    return 0;
+  }
+  have_extension = s->extension_starts.len > 0;
+  for (variable = 0; variable < limit; variable++) {
+    CfSplitCandidate candidate;
+    if ((variable & 4095) == 0 && cf_solver_is_interrupted(s)) {
+      free(best);
+      cf_cancel_until(s, 0);
+      return 0;
+    }
+    if (cf_variable_value(s, variable) != 0) continue;
+    if ((size_t)variable < s->variable_active.len &&
+        s->variable_active.data[variable] == CF_VAR_INACTIVE)
+      continue;
+    if (have_extension && cf_variable_eliminated(s, variable + 1)) continue;
+    candidate.score = cf_branching_score(s, variable);
+    candidate.variable = variable;
+    if (best_len == (size_t)keep &&
+        !cf_split_candidate_better(&candidate, &best[0]))
+      continue;
+    best[best_len++] = candidate;
+    cf_split_heap_push(best, best_len);
+    if (best_len > (size_t)keep) {
+      cf_split_heap_pop_worst(best, best_len);
+      best_len--;
+    }
+  }
+  if (best_len == 0) {
+    free(best);
+    cf_cancel_until(s, 0);
+    return 0;
+  }
+  /* Sort retained candidates best-first (score desc, variable asc):
+   * insertion sort, keep <= limit and typically <= 1024. */
+  for (i = 1; i < best_len; i++) {
+    CfSplitCandidate key = best[i];
+    size_t j = i;
+    while (j > 0 && cf_split_candidate_better(&key, &best[j - 1])) {
+      best[j] = best[j - 1];
+      j--;
+    }
+    best[j] = key;
+  }
+  base_level = cf_decision_level(s);
+  base_trail = s->trail_len;
+  for (i = 0; i < best_len; i++) {
+    double propagated[2];
+    bool failed = false;
+    int side;
+    variable = best[i].variable;
+    for (side = 0; side < 2; side++) {
+      int32_t conflict;
+      int32_t lit = side == 0 ? variable + 1 : -(variable + 1);
+      if (!cf_new_decision_level_bool(s) || !cf_enqueue_unassigned(s, lit, -1)) {
+        propagated[side] = (double)(s->trail_len - base_trail);
+        cf_cancel_until(s, base_level);
+        failed = true;
+        continue;
+      }
+      conflict = cf_propagate(s);
+      propagated[side] = (double)(s->trail_len - base_trail);
+      cf_cancel_until(s, base_level);
+      if (conflict == CF_ABORTED) {
+        free(best);
+        cf_cancel_until(s, 0);
+        return 0;
+      }
+      if (conflict != CF_NO_CONFLICT) failed = true;
+    }
+    if (failed) continue;
+    {
+      double product = propagated[0] * propagated[1];
+      if (product > chosen_product) {
+        chosen_product = product;
+        chosen = variable + 1;
+      }
+    }
+  }
+  if (chosen == 0) chosen = best[0].variable + 1;
+  free(best);
+  cf_cancel_until(s, 0);
+  return chosen;
+}
+
 /* synsat.cpp:1969 set_initial_phases: validate entries, store pending,
  * apply nonzero entries to the existing saved_phase prefix. */
 CfStatus cf_set_initial_phases(CfSolver* s, const int8_t* phases, size_t n) {

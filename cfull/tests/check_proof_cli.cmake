@@ -237,14 +237,20 @@ expect_eq("${rc}" "0" "xor-gauss proof check-proof exit code")
 
 # Competitive+certified (Phase 11A): the race UNSAT is discarded and
 # re-solved sequentially with proof recording (method-agnostic
-# discard), so the verdict is proof-backed exit 20. Cubes stay
-# deferred exit-2 (Phase 11 machinery).
+# discard), so the verdict is proof-backed exit 20. Cubes+certified
+# (Phase 11b): --cubes without --cube-lrup is fenced off and the
+# sequential proof-recording solve answers proof-backed exit 20.
 run_case(out err rc ${EXE} --competitive --certified "${_tiny}" --stats-json)
 expect_eq("${rc}" "20" "competitive+certified exit code")
 expect_contains("${err}" "\"trust_tier\":\"proof-backed\""
                 "competitive+certified tier")
-run_case(out err rc ${EXE} --cubes 2 --certified "${_tiny}")
-expect_eq("${rc}" "2" "cubes+certified deferred exit code")
+run_case(out err rc ${EXE} --cubes 2 --certified "${_tiny}" --stats-json)
+expect_eq("${rc}" "20" "cubes+certified fenced exit code")
+expect_contains("${err}"
+                "c certified: --cubes without --cube-lrup fenced off"
+                "cubes+certified fence text")
+expect_contains("${err}" "\"trust_tier\":\"proof-backed\""
+                "cubes+certified tier")
 
 file(REMOVE "${_tiny}" "${_sat}" "${_empty}" "${_xor_cnf}" "${_xor_proof}"
              "${_cert_lrup}")

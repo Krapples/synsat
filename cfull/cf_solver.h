@@ -683,6 +683,24 @@ CfStatus cf_set_variable_scope(CfSolver* s, int32_t variable, int32_t role,
  * the heap. Off (default) leaves plain-activity scores bit-identical. */
 void cf_set_synthesis_branching(CfSolver* s, bool enabled);
 
+/* Cube-search hooks (Phase 11b; cdcl Solver::backtrack_to_root /
+ * select_split_variable, synsat.cpp:4170-4252). Added because the
+ * upstream cube splitter needs both: backtrack_to_root before adding
+ * node-definition clauses, and select_split_variable as the March
+ * scorer fallback and exact-tie leader. cf_backtrack_to_root is
+ * cancel_until(0). cf_select_split_variable transliterates the C++
+ * probe (assumption propagation, top-`candidates` branching-score
+ * shortlist, two-sided propagation product); returns a 1-based
+ * variable or 0 when no split is viable. Where cdcl throws
+ * (out-of-range/eliminated assumption) or allocates (the candidate
+ * heap), the C form abandons to 0 after cancelling to level 0,
+ * exactly like the C++ abandon path; the caller treats 0 as
+ * unsplittable. Solver-thread only. */
+void cf_backtrack_to_root(CfSolver* s);
+int32_t cf_select_split_variable(CfSolver* s, const int32_t* assumptions,
+                                 size_t n_assumptions, int32_t variable_limit,
+                                 int32_t candidates);
+
 /* ---- Proof recording (Phase 5; cdcl synsat.hpp:500-516,561-601) ----
  * Either DRUP (text proof_steps) or LRUP (chunked CfLrupLog from
  * cfcert) may record, never both. Recording failures (allocation or an

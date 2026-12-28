@@ -9,6 +9,7 @@
 #pragma clang diagnostic ignored "-Wunsafe-buffer-usage"
 #pragma clang diagnostic ignored "-Wdeclaration-after-statement"
 #endif
+#include <errno.h> /* ERANGE for std::stod-parity parse errors (11b) */
 #include <limits.h>
 #include <math.h>
 #include <stdarg.h>
@@ -24,7 +25,6 @@
 #include <Windows.h>
 #include <process.h>
 #else
-#include <errno.h> /* EINTR for the POSIX watchdog nanosleep loop */
 #include <pthread.h>
 #include <time.h> /* nanosleep/struct timespec */
 #endif
@@ -44,6 +44,8 @@
 #include "cf_tempfile.h"
 #include "cf_check_proof.h" /* Phase 12 --check-proof dispatch (cf_cnf.h too) */
 #include "cf_competitive.h" /* Phase 11 competitive portfolio */
+#include "cf_cube_search.h" /* Phase 11b cube-and-conquer */
+#include "cf_cube.h"        /* cf_cube_write_binary (cfcert) */
 #include "cf_farkas.h"      /* Phase 11B farkas-lane cert recheck (cfcert) */
 #include "cf_lrup_log.h"    /* Phase 11B GF(2) retain emission */
 /* DRUP checker for retained kissat-proof rechecks: the exe target
@@ -1226,7 +1228,12 @@ static void cf_print_config(const char* input_path, const CfOptions* opt,
                             bool kissat_proof_lane_preview,
                             bool kissat_seed_lane_preview,
                             bool kissat_pref_preview,
-                            int comp_threads, bool router_on) {
+                            int comp_threads, bool router_on,
+                            int cube_workers, double cube_split_seconds,
+                            int cube_depth, int cube_lookahead,
+                            uint64_t cube_memory_bytes, bool cube_share,
+                            bool cube_root_worker, bool cube_inprocess,
+                            const char* cube_lrup_path) {
   const char* reduce_name =
       opt->reduce_policy == CF_RED_LBD          ? "lbd"
       : opt->reduce_policy == CF_RED_SIZE       ? "size"
@@ -1326,15 +1333,16 @@ static void cf_print_config(const char* input_path, const CfOptions* opt,
   printf("feature_transform=%s\n", cf_bool_str(feature_transform_preview));
   printf("binary_factor=%s\n", cf_bool_str(binary_factor_preview));
   printf("binary_factor_bound=%lld\n", binary_factor_bound);
-  printf("cubes=0\n");
-  printf("cube_split_seconds=0.5\n");
-  printf("cube_depth=40\n");
-  printf("cube_lookahead=16\n");
-  printf("cube_memory_bytes=0\n");
-  printf("cube_share=true\n");
-  printf("cube_root_worker=true\n");
-  printf("cube_inprocess=false\n");
-  printf("cube_lrup=\n");
+  printf("cubes=%d\n", cube_workers);
+  snprintf(double_buf, sizeof(double_buf), "%.15g", cube_split_seconds);
+  printf("cube_split_seconds=%s\n", double_buf);
+  printf("cube_depth=%d\n", cube_depth);
+  printf("cube_lookahead=%d\n", cube_lookahead);
+  printf("cube_memory_bytes=%llu\n", (unsigned long long)cube_memory_bytes);
+  printf("cube_share=%s\n", cf_bool_str(cube_share));
+  printf("cube_root_worker=%s\n", cf_bool_str(cube_root_worker));
+  printf("cube_inprocess=%s\n", cf_bool_str(cube_inprocess));
+  printf("cube_lrup=%s\n", cube_lrup_path != NULL ? cube_lrup_path : "");
   printf("competitive=%s\n", cf_bool_str(comp_any));
   printf("competitive_specialists=%s\n", cf_bool_str(comp_specialists));
   printf("competitive_iterative_symmetry=%s\n", cf_bool_str(comp_iterative));
@@ -1380,6 +1388,7 @@ static void cf_print_config(const char* input_path, const CfOptions* opt,
          (strategy_arg != NULL && strategy_arg[0] != '\0') ? strategy_arg : "none");
   /* Strategy preview chain (main.cpp:2351-2358). */
   printf("strategy=%s\n", kissat_wrapper          ? "kissat-wrapper"
+                              : cube_workers > 0   ? "cubes"
                               : comp_any           ? "competitive"
                               : symmetry_preview   ? "symmetry"
                               : feature_transform_preview ? "feature-transform"
@@ -1392,8 +1401,10 @@ static void cf_print_config(const char* input_path, const CfOptions* opt,
   printf("certified=%s\n", cf_bool_str(certified_mode));
   printf("require_proof=%s\n", cf_bool_str(require_proof_mode));
   printf("trust_tier_required=%s\n",
-         (proof_path != NULL || lrup_path != NULL || certified_mode) ? "proof-backed"
-                                                                      : "any");
+         (proof_path != NULL || lrup_path != NULL || certified_mode ||
+          cube_lrup_path != NULL)
+             ? "proof-backed"
+             : "any");
   printf("stats=%s\n", cf_bool_str(print_stats));
   printf("stats_json=%s\n", cf_bool_str(print_stats_json));
   printf("phase_timing=%s\n", cf_bool_str(opt->phase_timing != 0));
@@ -1722,6 +1733,17 @@ int main(int argc, char** argv) {
   bool comp_feature = false;
   bool comp_binary = false;
   int comp_threads_arg = 0; /* --competitive-threads N (0: auto) */
+  /* Cube-and-conquer (main.cpp:1562-1565,1764-1801; Phase 11b):
+   * --cubes N worker threads, off unless N > 0. */
+  int cube_workers = 0;
+  double cube_split_seconds = 0.5;
+  int cube_depth = 40;
+  int cube_lookahead = 16;
+  uint64_t cube_memory_bytes = 0;
+  bool cube_share = true;
+  bool cube_root_worker = true;
+  bool cube_inprocess = false;
+  const char* cube_lrup_path = NULL;
   bool router_shadow_flag = false; /* --router-shadow */
   bool comp_router_shadow = false; /* effective after --strategy wiring */
   /* --kissat-wrapper slice budgets (main.cpp:2092-2101 defaults; env
@@ -1998,6 +2020,9 @@ int main(int argc, char** argv) {
       } else if (strcmp(v, "competitive") == 0 || strcmp(v, "auto") == 0) {
         /* main.cpp:1920-1921: resolved by the post-parse strategy
          * block below (auto = competitive race + router shadow). */
+      } else if (strcmp(v, "cubes") == 0) {
+        /* main.cpp:1934-1935: resolved post-parse (default 8 workers
+         * when --cubes was not given). */
       } else {
         fprintf(stderr, "unsupported in cfull prototype: --strategy %s\n", v);
         return 2;
@@ -2129,6 +2154,123 @@ int main(int argc, char** argv) {
         return 2;
       }
       comp_threads_arg = (int)threads_value;
+    } else if (strcmp(arg, "--cubes") == 0) {
+      /* main.cpp:1764-1767: parse_interval + <=1024 range. */
+      uint64_t workers_value;
+      int rc;
+      if (i + 1 >= argc) { fprintf(stderr, "unknown option: %s\n", arg); return 2; }
+      rc = cf_need_value(argc, argv, &i, arg, &workers_value);
+      if (rc) return rc;
+      if (workers_value > 1024) {
+        fprintf(stderr, "synsat: %s is out of range\n", arg);
+        return 2;
+      }
+      cube_workers = (int)workers_value;
+    } else if (strcmp(arg, "--cube-split-seconds") == 0) {
+      /* main.cpp:1768-1774 */
+      const char* v;
+      char* end = NULL;
+      double seconds;
+      if (i + 1 >= argc) { fprintf(stderr, "unknown option: %s\n", arg); return 2; }
+      v = argv[++i];
+      errno = 0;
+      seconds = strtod(v, &end);
+      /* std::stod throws before the range check (main.cpp:1771-1773):
+       * no conversion -> "invalid stod argument", ERANGE (over/under-
+       * flow) -> "stod argument out of range", both via the catch. */
+      if (end == v) {
+        fprintf(stderr, "synsat: invalid stod argument\n");
+        return 2;
+      }
+      if (errno == ERANGE) {
+        fprintf(stderr, "synsat: stod argument out of range\n");
+        return 2;
+      }
+      if (*end != '\0' || !isfinite(seconds) || seconds < 0.0) {
+        fprintf(stderr,
+                "synsat: --cube-split-seconds needs a nonnegative number\n");
+        return 2;
+      }
+      cube_split_seconds = seconds;
+    } else if (strcmp(arg, "--cube-depth") == 0) {
+      /* main.cpp:1775-1778 (parse_u32 + 1..40) */
+      uint64_t depth_value;
+      int rc;
+      if (i + 1 >= argc) { fprintf(stderr, "unknown option: %s\n", arg); return 2; }
+      rc = cf_need_value(argc, argv, &i, arg, &depth_value);
+      if (rc) return rc;
+      if (depth_value > 0xFFFFFFFFull) {
+        fprintf(stderr, "synsat: %s is out of range\n", arg);
+        return 2;
+      }
+      if (depth_value < 1 || depth_value > 40) {
+        fprintf(stderr, "synsat: --cube-depth needs 1..40\n");
+        return 2;
+      }
+      cube_depth = (int)depth_value;
+    } else if (strcmp(arg, "--cube-lookahead") == 0) {
+      /* main.cpp:1779-1783 (parse_u32 + 1..1024) */
+      uint64_t lookahead_value;
+      int rc;
+      if (i + 1 >= argc) { fprintf(stderr, "unknown option: %s\n", arg); return 2; }
+      rc = cf_need_value(argc, argv, &i, arg, &lookahead_value);
+      if (rc) return rc;
+      if (lookahead_value > 0xFFFFFFFFull) {
+        fprintf(stderr, "synsat: %s is out of range\n", arg);
+        return 2;
+      }
+      if (lookahead_value < 1 || lookahead_value > 1024) {
+        fprintf(stderr, "synsat: --cube-lookahead needs 1..1024\n");
+        return 2;
+      }
+      cube_lookahead = (int)lookahead_value;
+    } else if (strcmp(arg, "--cube-memory") == 0) {
+      /* main.cpp:1784-1791: GB for the whole process; 0 = automatic. */
+      const char* v;
+      char* end = NULL;
+      double gigabytes;
+      if (i + 1 >= argc) { fprintf(stderr, "unknown option: %s\n", arg); return 2; }
+      v = argv[++i];
+      errno = 0;
+      gigabytes = strtod(v, &end);
+      /* std::stod throws first (main.cpp:1788), as above. */
+      if (end == v) {
+        fprintf(stderr, "synsat: invalid stod argument\n");
+        return 2;
+      }
+      if (errno == ERANGE) {
+        fprintf(stderr, "synsat: stod argument out of range\n");
+        return 2;
+      }
+      if (*end != '\0' || !(gigabytes >= 0.0) || gigabytes > 1e6) {
+        fprintf(stderr,
+                "synsat: --cube-memory needs a nonnegative number of GB\n");
+        return 2;
+      }
+      cube_memory_bytes = (uint64_t)(gigabytes * 1073741824.0);
+    } else if (strcmp(arg, "--no-cube-share") == 0) {
+      /* main.cpp:1792-1793 */
+      cube_share = false;
+    } else if (strcmp(arg, "--no-cube-root") == 0) {
+      /* main.cpp:1794-1795 */
+      cube_root_worker = false;
+    } else if (strcmp(arg, "--cube-inprocess") == 0) {
+      /* main.cpp:1796-1797 */
+      cube_inprocess = true;
+    } else if (strcmp(arg, "--cube-lrup") == 0) {
+      /* main.cpp:1798-1801 */
+      const char* v;
+      if (i + 1 >= argc) { fprintf(stderr, "unknown option: %s\n", arg); return 2; }
+      if (cube_lrup_path != NULL) {
+        fprintf(stderr, "synsat: choose one cube LRUP output\n");
+        return 2;
+      }
+      v = argv[++i];
+      if (v[0] == '\0') {
+        fprintf(stderr, "synsat: %s needs an output path\n", arg);
+        return 2;
+      }
+      cube_lrup_path = v;
     } else if (strcmp(arg, "--router-shadow") == 0) {
       /* main.cpp:1673-1674 */
       router_shadow_flag = true;
@@ -2202,16 +2344,21 @@ int main(int argc, char** argv) {
       comp_xor = false;
       comp_feature = false;
       comp_binary = false;
+    } else if (strcmp(strategy_arg, "cubes") == 0) {
+      /* main.cpp:1934-1935 */
+      if (cube_workers == 0) cube_workers = 8;
     }
     any_competitive =
         comp_specialists || comp_iterative || comp_cascade || comp_sharing;
   }
   {
     bool explicit_specialist =
-        symmetry || xor_gauss || feature_transform || binary_factor;
+        symmetry || xor_gauss || feature_transform || binary_factor ||
+        cube_workers > 0;
     bool strategy_blocks_router =
         strategy_arg != NULL &&
         (strcmp(strategy_arg, "cdcl") == 0 ||
+         strcmp(strategy_arg, "cubes") == 0 ||
          strcmp(strategy_arg, "symmetry") == 0 ||
          strcmp(strategy_arg, "feature-transform") == 0 ||
          strcmp(strategy_arg, "binary-factor") == 0 ||
@@ -2317,13 +2464,13 @@ int main(int argc, char** argv) {
    * either). */
   if (opt.conflict_limit != 0 &&
       (kissat_wrapper || symmetry || binary_factor || feature_transform ||
-       xor_gauss || any_competitive)) {
+       xor_gauss || any_competitive || cube_workers > 0)) {
     fprintf(stderr, "synsat: --conflicts requires plain CDCL search\n");
     return 2;
   }
   if (initial_phases_path != NULL &&
       (kissat_wrapper || symmetry || binary_factor || feature_transform ||
-       xor_gauss || any_competitive ||
+       xor_gauss || any_competitive || cube_workers > 0 ||
        (strategy_arg != NULL && strcmp(strategy_arg, "cdcl") != 0))) {
     fprintf(stderr, "synsat: --initial-phases requires plain CDCL search\n");
     return 2;
@@ -2355,20 +2502,25 @@ int main(int argc, char** argv) {
      * satsuma-lane shape of --symmetry is not fenced here (part A
      * refuses that combination after --print-config; the preview
      * still mirrors upstream). */
+    /* Transform-fence preview (main.cpp:2341-2350): --cube-lrup
+     * alone never fences (Phase 11b). */
+    const bool transform_fence_preview =
+        (proof_path != NULL || lrup_path != NULL || certified) &&
+        cube_lrup_path == NULL;
     bool symmetry_preview =
         symmetry &&
-        !((proof_path != NULL || lrup_path != NULL || certified) &&
-          !(comp_cascade || comp_sharing));
+        !(transform_fence_preview && !(comp_cascade || comp_sharing));
     const bool satsuma_lane_preview =
         ((symmetry && (comp_cascade || comp_sharing)) || auto_satsuma_lane) &&
-        proof_path == NULL && lrup_path == NULL && !certified;
+        proof_path == NULL && lrup_path == NULL && !certified &&
+        cube_lrup_path == NULL;
     const bool kissat_pref_preview = auto_kissat_lane &&
                                      auto_kissat_proof_lane &&
                                      !kissat_proof_preference_killed;
     bool feature_transform_preview =
-        feature_transform && proof_path == NULL && lrup_path == NULL && !certified;
+        feature_transform && !transform_fence_preview;
     bool binary_factor_preview =
-        binary_factor && proof_path == NULL && lrup_path == NULL && !certified;
+        binary_factor && !transform_fence_preview;
     cf_print_config(input_path, &opt, initial_phases_path, time_limit, print_stats,
                     print_stats_json, no_model, progress_override, strategy_arg, argv[0],
                     proof_path, lrup_path, lrup_binary, feature_transform_preview,
@@ -2381,7 +2533,10 @@ int main(int argc, char** argv) {
                     comp_cascade, comp_sharing, comp_xor, comp_feature,
                     comp_binary, satsuma_lane_preview, auto_kissat_lane,
                     auto_kissat_proof_lane, auto_kissat_seed_lane,
-                    kissat_pref_preview, comp_threads_arg, comp_router_shadow);
+                    kissat_pref_preview, comp_threads_arg, comp_router_shadow,
+                    cube_workers, cube_split_seconds, cube_depth,
+                    cube_lookahead, cube_memory_bytes, cube_share,
+                    cube_root_worker, cube_inprocess, cube_lrup_path);
     free(initial_phases);
     return 0;
   }
@@ -2411,6 +2566,29 @@ int main(int argc, char** argv) {
     return 2;
   }
 
+  /* Cube fences (main.cpp:2528-2549; Phase 11b): cubes refuse the
+   * competitive strategies outright, --proof/--lrup never combine
+   * with cubes (cube-LRUP is the certificate), and --cube-lrup
+   * needs --cubes. `use_cubes` is mutable: --certified may fence
+   * cubes off below, exactly as upstream. */
+  bool use_cubes = cube_workers > 0;
+  if (use_cubes && any_competitive) {
+    fprintf(stderr, "choose either --cubes or the competitive strategies\n");
+    free(initial_phases);
+    return 2;
+  }
+  if (use_cubes && (proof_path != NULL || lrup_path != NULL)) {
+    fprintf(stderr,
+            "--cubes certifies UNSAT with --cube-lrup FILE, not --proof/--lrup\n");
+    free(initial_phases);
+    return 2;
+  }
+  if (cube_lrup_path != NULL && !use_cubes) {
+    fprintf(stderr, "--cube-lrup needs --cubes N\n");
+    free(initial_phases);
+    return 2;
+  }
+
   /* --symmetry with a cascade/sharing race is the satsuma-LANE shape
    * upstream (Phase 11B): the sequential rewrite below is skipped and
    * the lane wiring further down hands the resolved satsuma path to
@@ -2426,6 +2604,12 @@ int main(int argc, char** argv) {
             "--kissat-wrapper is a sequential one-core mode; drop "
             "--competitive/--specialists/--preprocess-race/"
             "--sharing-portfolio/--iterative-symmetry/--strategy\n");
+    free(initial_phases);
+    return 2;
+  }
+  if (kissat_wrapper && use_cubes) {
+    /* main.cpp:2571-2573 */
+    fprintf(stderr, "--kissat-wrapper uses the sequential solver; drop --cubes\n");
     free(initial_phases);
     return 2;
   }
@@ -2449,14 +2633,19 @@ int main(int argc, char** argv) {
    * transform-conflict refusals and fencing: a prim-affine
    * refutation is certified by an LRUP resolution proof and a
    * super-only one by a DEFINE+GAUSS text certificate, so
-   * --lrup/--lrup-binary are allowed while --proof (DRUP) refuses.
-   * (--cube-lrup also refuses upstream; it stays deferred exit-2
-   * at parse time here.) */
-  if (xor_gauss && proof_path != NULL) {
+   * --lrup/--lrup-binary are allowed while --proof (DRUP) and
+   * --cube-lrup refuse (Phase 11b). */
+  if (xor_gauss && (proof_path != NULL || cube_lrup_path != NULL)) {
     fprintf(stderr,
             "--xor-gauss supports only LRUP proofs (prim-affine, or "
             "super DEFINE+GAUSS with --lrup); drop --proof/--cube-lrup "
             "(use --lrup/--lrup-binary)\n");
+    free(initial_phases);
+    return 2;
+  }
+  if (xor_gauss && use_cubes) {
+    /* main.cpp:2601-2603 */
+    fprintf(stderr, "--xor-gauss uses the sequential solver; drop --cubes\n");
     free(initial_phases);
     return 2;
   }
@@ -2467,12 +2656,40 @@ int main(int argc, char** argv) {
    * chained in these combinations, and a proof fence does not
    * rescue them. (--xor-gauss + --feature-transform is NOT refused:
    * xor runs first, feature second if consistent, main.cpp:3857ff.)
-   * The --cube-lrup/--cubes/--symmetry conflicts cdcl checks
-   * around them stay deferred exit-2 at parse time in cfull. */
+   * The --cube-lrup/--cubes refusals interleaved below are
+   * main.cpp:2612-2644 (Phase 11b). */
+  if (feature_transform && cube_lrup_path != NULL) {
+    fprintf(stderr,
+            "--feature-transform is unverified (the transformed CNF has no proof "
+            "against the original clauses); drop --cube-lrup (use --proof/"
+            "--lrup/--lrup-binary, which fence the transform off)\n");
+    free(initial_phases);
+    return 2;
+  }
+  if (feature_transform && use_cubes) {
+    fprintf(stderr,
+            "--feature-transform uses the sequential solver; drop --cubes\n");
+    free(initial_phases);
+    return 2;
+  }
   if (feature_transform && symmetry) {
     fprintf(stderr,
             "--feature-transform and --symmetry both rewrite the "
             "formula; choose one\n");
+    free(initial_phases);
+    return 2;
+  }
+  if (binary_factor && cube_lrup_path != NULL) {
+    fprintf(stderr,
+            "--binary-factor is unverified (the transformed CNF has no proof "
+            "against the original clauses); drop --cube-lrup (use --proof/"
+            "--lrup/--lrup-binary, which fence the transform off)\n");
+    free(initial_phases);
+    return 2;
+  }
+  if (binary_factor && use_cubes) {
+    fprintf(stderr,
+            "--binary-factor uses the sequential solver; drop --cubes\n");
     free(initial_phases);
     return 2;
   }
@@ -2507,22 +2724,24 @@ int main(int argc, char** argv) {
    * (its builders self-certify; the --proof refusal above is its
    * only proof fence), so with both --xor-gauss and
    * --feature-transform under --lrup/--certified the feature stage
-   * is fenced while the xor stage still runs. (--cube-lrup also
-   * participates in cdcl; it stays deferred exit-2 in cfull.)
-   * --shrink on/off does not interact: it applies inside whichever
-   * solver runs, exactly as in cdcl. */
+   * is fenced while the xor stage still runs. (--cube-lrup alone
+   * never fences: fence_sequential_transforms requires it empty,
+   * main.cpp:2674-2676; the cube-lrup transform combinations were
+   * refused above.) --shrink on/off does not interact: it applies
+   * inside whichever solver runs, exactly as in cdcl. */
   {
     const char* fence_prefix = certified ? "c certified: " : "c proof-backed: ";
-    if (feature_transform &&
-        (proof_path != NULL || lrup_path != NULL || certified)) {
+    const bool fence_sequential =
+        (proof_path != NULL || lrup_path != NULL || certified) &&
+        cube_lrup_path == NULL;
+    if (feature_transform && fence_sequential) {
       feature_transform = false;
       fprintf(stderr,
               "%s--feature-transform fenced off (no proof "
               "against the original clauses); solving with proof-recording CDCL\n",
               fence_prefix);
     }
-    if (binary_factor &&
-        (proof_path != NULL || lrup_path != NULL || certified)) {
+    if (binary_factor && fence_sequential) {
       binary_factor = false;
       fprintf(stderr,
               "%s--binary-factor fenced off (no proof "
@@ -2535,14 +2754,23 @@ int main(int argc, char** argv) {
      * The competitive satsuma-lane shape (cascade/sharing race) is
      * not fenced here; the lane itself is disabled by proof options
      * at wiring time below. */
-    if (symmetry && !(comp_cascade || comp_sharing) &&
-        (proof_path != NULL || lrup_path != NULL || certified)) {
+    if (symmetry && !(comp_cascade || comp_sharing) && fence_sequential) {
       symmetry = false;
       fprintf(stderr,
               "%s--symmetry (sequential) fenced off (no proof "
               "against the original clauses); solving with proof-recording CDCL\n",
               fence_prefix);
     }
+  }
+  if (certified && use_cubes && cube_lrup_path == NULL) {
+    /* main.cpp:2695-2700: cubes without a checkable certificate are
+     * fenced off under --certified; the sequential proof-recording
+     * solve on the original CNF replaces them. */
+    cube_workers = 0;
+    use_cubes = false;
+    fprintf(stderr,
+            "c certified: --cubes without --cube-lrup fenced off "
+            "(no checkable certificate); solving with proof-recording CDCL\n");
   }
 
   /* Sequential --symmetry (main.cpp:2743-2859): run satsuma fix on
@@ -2565,6 +2793,15 @@ int main(int argc, char** argv) {
   const bool satsuma_as_lane =
       (symmetry && (comp_cascade || comp_sharing)) || auto_satsuma_lane;
   if (symmetry && !satsuma_as_lane) {
+    if (cube_lrup_path != NULL) {
+      /* main.cpp:2805-2810 (the only refusal reaching here). */
+      fprintf(stderr,
+              "--symmetry is unverified (symmetry-breaking clauses have no RUP proof); "
+              "drop --cube-lrup (use --proof/--lrup/--lrup-binary, which fence "
+              "--symmetry off)\n");
+      free(initial_phases);
+      return 2;
+    }
     if (input_path == NULL) {
       fprintf(stderr, "--symmetry needs an input file\n");
       free(initial_phases);
@@ -2617,6 +2854,7 @@ int main(int argc, char** argv) {
    * Phase 11; the banner lines themselves are unconditional there).
    * --cube-lrup participation stays deferred exit-2 in cfull. */
   if (!lrup_binary && (proof_path != NULL || lrup_path != NULL) &&
+      cube_lrup_path == NULL &&
       !cf_env_equals("SYNSAT_NO_FARKAS_CERT_RETAIN", "1")) {
     fprintf(stderr,
             "c farkas-cert retain enabled (text proof file requested; "
@@ -2639,7 +2877,8 @@ int main(int argc, char** argv) {
    * the requested/disabled banners. The competitive branch below
    * consumes satsuma_lane_wired/kissat_*_wired. */
   const bool proof_backed_required_w =
-      proof_path != NULL || lrup_path != NULL || certified;
+      proof_path != NULL || lrup_path != NULL || certified ||
+      cube_lrup_path != NULL;
   char satsuma_lane_path_buf[1024] = "";
   bool satsuma_lane_wired = false;
   char kissat_lane_path_buf[1024] = "";
@@ -2659,7 +2898,8 @@ int main(int argc, char** argv) {
             satsuma_lane_wired
                 ? "requested (admission pending: small_formula + thread "
                   "budget in competitive_search)"
-                : (proof_path != NULL || lrup_path != NULL)
+                : (proof_path != NULL || lrup_path != NULL ||
+                   cube_lrup_path != NULL)
                       ? "disabled (proof requested)"
                       : certified ? "disabled (certified)"
                                   : "disabled (satsuma not resolved)",
@@ -2838,6 +3078,22 @@ int main(int argc, char** argv) {
      * plain-file parsing under MSVC). cf_dimacs buffers 1 MiB itself. */
   }
 
+  /* Cube-LRUP overwrite guard (main.cpp:3072-3074): the package
+   * output must not truncate the input CNF (the --proof twin guard
+   * upstream also has is a pre-existing cfull divergence). */
+  if (cube_lrup_path != NULL && input_path != NULL) {
+    char guard_err[256] = "";
+    if (cf_dump_guard_overwrite(input_path, cube_lrup_path, guard_err,
+                                sizeof(guard_err)) == CF_DUMP_GUARD) {
+      fprintf(stderr,
+              "synsat: cube LRUP output would overwrite the input CNF\n");
+      if (input_path != NULL) cf_close_cnf_input(&cnf_input);
+      cf_free(solver);
+      free(initial_phases);
+      return 2;
+    }
+  }
+
   /* watchdog */
   CfWatchdog watchdog;
   watchdog.solver = solver;
@@ -2941,6 +3197,14 @@ int main(int argc, char** argv) {
   bool competitive_gf2_bound = false;
   CfCompetitiveResult comp_keep;
   memset(&comp_keep, 0, sizeof(comp_keep));
+  /* Cube branch outcome (Phase 11b; main.cpp cube_result): copied
+   * out of the cube result inside the branch, then consumed by
+   * verdict/proof/stats emission below -- mirroring used_candidate
+   * for the competitive race. */
+  bool cubes_used = false;
+  bool cube_have_model = false;
+  CfCubeSearchResult cube_keep;
+  cf_cube_search_result_init(&cube_keep);
   bool transform_oom = false;
   bool transform_load_oom = false;
   bool transform_ids = false;
@@ -3824,6 +4088,141 @@ int main(int argc, char** argv) {
                                                 : "unknown");
       transform_preset = true;
       preset_result = kwrap_result;
+    }
+  } else if (use_cubes) {
+    /* Cube branch (main.cpp:4081-4095; Phase 11b): materialize the
+     * CNF and run cf_cube_search with the remaining --time-limit as
+     * its deadline. The verdict/stats/model/certificate are copied
+     * out for emission below (cube_result in cdcl). With the
+     * sequential --symmetry rewrite applied, the stream here is
+     * the satsuma output: the solved id binds from it and the
+     * original id + enc_* from input_path, and the SAT model is
+     * handed to the symmetry projection through solver->model. */
+    int load_rc = cf_cnf_load_dimacs(input, &transform_original, &declared_variables);
+    parsed = load_rc == CF_CNF_LOAD_OK;
+    transform_load_oom = load_rc == CF_CNF_LOAD_OOM;
+    cubes_used = true;
+    if (parsed) {
+      size_t ci;
+      if (declared_variables > CF_KMAX_DENSE_VAR) {
+        fprintf(stderr,
+                "c dense-cap: declared variables %" PRId32
+                " exceeds the dense-variable cap %d (1<<24); dense storage/model "
+                "emission capped at %d, verdict/exit semantics unchanged\n",
+                declared_variables, CF_KMAX_DENSE_VAR, CF_KMAX_DENSE_VAR);
+      }
+      for (ci = 0; ci < transform_original.len; ci++) {
+        size_t n = transform_original.clauses[ci].len;
+        parse_ctx.enc_clauses++;
+        parse_ctx.enc_lits += n;
+        if (n == 1) parse_ctx.enc_len1++;
+        else if (n == 2) parse_ctx.enc_len2++;
+        else if (n == 3) parse_ctx.enc_len3++;
+        else if (n >= 4 && n <= 7) parse_ctx.enc_len4_7++;
+        else if (n >= 8) parse_ctx.enc_len8plus++;
+        if (n > parse_ctx.enc_maxlen) parse_ctx.enc_maxlen = n;
+      }
+      transform_original_maxvar = cf_cnf_max_variable(&transform_original);
+      cf_cnf_formula_id_hex(&transform_original, declared_variables,
+                            transform_id_solved);
+      transform_ids = true;
+      if (symmetry_applied) {
+        CfCnfFormula sym_orig;
+        CfCnfInput sym_in;
+        char sym_err[256];
+        int32_t sym_decl = 0;
+        int sym_rc;
+        cf_cnf_formula_init(&sym_orig);
+        memset(&sym_in, 0, sizeof(sym_in));
+        sym_err[0] = '\0';
+        memcpy(transform_id_original, transform_id_solved,
+               sizeof(transform_id_original));
+        if (input_path != NULL &&
+            cf_open_cnf_input(input_path, &sym_in, sym_err, sizeof(sym_err))) {
+          sym_rc = cf_cnf_load_dimacs(sym_in.file, &sym_orig, &sym_decl);
+          cf_close_cnf_input(&sym_in);
+          if (sym_rc == CF_CNF_LOAD_OK) {
+            cf_cnf_formula_id_hex(&sym_orig, sym_decl, transform_id_original);
+            symmetry_original_declared = sym_decl;
+            parse_ctx.enc_clauses = 0;
+            parse_ctx.enc_lits = 0;
+            parse_ctx.enc_len1 = 0;
+            parse_ctx.enc_len2 = 0;
+            parse_ctx.enc_len3 = 0;
+            parse_ctx.enc_len4_7 = 0;
+            parse_ctx.enc_len8plus = 0;
+            parse_ctx.enc_maxlen = 0;
+            for (ci = 0; ci < sym_orig.len; ci++) {
+              size_t n = sym_orig.clauses[ci].len;
+              parse_ctx.enc_clauses++;
+              parse_ctx.enc_lits += n;
+              if (n == 1) parse_ctx.enc_len1++;
+              else if (n == 2) parse_ctx.enc_len2++;
+              else if (n == 3) parse_ctx.enc_len3++;
+              else if (n >= 4 && n <= 7) parse_ctx.enc_len4_7++;
+              else if (n >= 8) parse_ctx.enc_len8plus++;
+              if (n > parse_ctx.enc_maxlen) parse_ctx.enc_maxlen = n;
+            }
+          } else if (sym_rc == CF_CNF_LOAD_OOM) {
+            transform_oom = true;
+          }
+        }
+        cf_cnf_formula_free(&sym_orig);
+      } else {
+        memcpy(transform_id_original, transform_id_solved,
+               sizeof(transform_id_original));
+      }
+      {
+        CfCubeSearchOptions copts = cf_cube_search_options_default();
+        CfCubeSearchResult cres;
+        bool cube_ok;
+        copts.workers = cube_workers;
+        copts.split_seconds = cube_split_seconds;
+        copts.max_depth = cube_depth;
+        copts.lookahead_candidates = cube_lookahead;
+        copts.share = cube_share;
+        copts.lrup = cube_lrup_path != NULL;
+        copts.root_worker = cube_root_worker;
+        copts.cube_inprocessing = cube_inprocess;
+        copts.memory_limit_bytes = cube_memory_bytes;
+        copts.seed = opt.seed;
+        if (time_limit > 0) {
+          double elapsed_s =
+              (double)(cf_now_ns() - started_ns) / 1000000000.0;
+          double remaining_s = time_limit - elapsed_s;
+          copts.time_limit_seconds = remaining_s < 0.001 ? 0.001 : remaining_s;
+        }
+        cf_cube_search_result_init(&cres);
+        cube_ok = cf_cube_search(&transform_original, declared_variables,
+                                 &copts, &opt, &cres);
+        if (cres.oom || (!cube_ok && !cres.failed)) {
+          transform_oom = true;
+        } else if (cres.failed) {
+          snprintf(transform_error, sizeof(transform_error), "%s", cres.error);
+          transform_error_set = true;
+        } else {
+          transform_preset = true;
+          preset_result = cres.status;
+          solver->stats = cres.stats;
+          if (cres.status == CF_RESULT_SAT) {
+            if (symmetry_applied) {
+              /* Hand the model to the symmetry projection below
+               * (it reads solver->model, main.cpp:4517 model). */
+              CfIntVec_free(&solver->model);
+              memset(&solver->model, 0, sizeof(solver->model));
+              for (ci = 0; ci < cres.model.len; ci++)
+                (void)CfIntVec_push(&solver->model, cres.model.data[ci]);
+            }
+            CfIntVec_free(&transform_assignment);
+            transform_assignment = cres.model;
+            memset(&cres.model, 0, sizeof(cres.model));
+            cube_have_model = true;
+          }
+        }
+        cube_keep = cres;
+        memset(&cres, 0, sizeof(cres));
+        cf_cube_search_result_free(&cres);
+      }
     }
   } else if (any_competitive) {
     /* Competitive branch (main.cpp:4096-4436, part-A surface):
@@ -5289,14 +5688,19 @@ int main(int argc, char** argv) {
   /* sequential_recording_won (main.cpp:4916-4920): recording + UNSAT
    * on the plain/fenced/fall-through paths; a transformed refutation
    * never counts as recorded. */
+  /* cube_proof_won (main.cpp:4921-4923; Phase 11b). */
+  const bool cube_proof_won = result == CF_RESULT_UNSAT && cubes_used &&
+                              !symmetry_applied &&
+                              cube_lrup_path != NULL &&
+                              cube_keep.certificate != NULL;
   bool proof_recorded = result == CF_RESULT_UNSAT &&
                         ((proof_recording_enabled && !xor_refuted &&
                           !binary_transformed_refuted &&
                           !feature_transformed_refuted && !symmetry_applied &&
                           !kwrap_satsuma_refuted && !kwrap_kissat_refuted &&
-                          !competitive_unproved_refuted) ||
+                          !competitive_unproved_refuted && !cubes_used) ||
                          xor_prim_proved || xor_super_proved ||
-                         competitive_gf2_emitted);
+                         competitive_gf2_emitted || cube_proof_won);
   /* Tier-C bound (main.cpp:4973-4977 sequential site): proof-backed
    * only from a checker PASS bound to formula_id_original. */
   bool xor_tierc_bound = result == CF_RESULT_UNSAT &&
@@ -5308,7 +5712,7 @@ int main(int argc, char** argv) {
     trust_tier = (no_model || model_truncated || !model_emitted) ? "unverified" : "proof-backed";
   else trust_tier = (proof_recorded || xor_tierc_bound ||
                      competitive_proof_verified || competitive_farkas_bound ||
-                     competitive_gf2_bound)
+                     competitive_gf2_bound || cube_proof_won)
                         ? "proof-backed"
                         : "unverified";
 
@@ -5441,6 +5845,12 @@ int main(int argc, char** argv) {
                "original formula id; no verified Farkas certificate\n");
         specific_printed = true;
       }
+      if (cubes_used && !specific_printed) {
+        /* main.cpp:5233-5235 (generic cube line). */
+        printf("c UNVERIFIED: cube search without --cube-lrup recorded no "
+               "checkable certificate against the original formula\n");
+        specific_printed = true;
+      }
       if (!specific_printed) {
         printf("c UNVERIFIED: UNSAT without proof recording (no --proof/--lrup certificate "
                "emitted and --certified/--require-proof not given)\n");
@@ -5499,7 +5909,7 @@ int main(int argc, char** argv) {
     const int32_t* emission_model = solver->model.data;
     size_t model_len = solver->model.len;
     if (binary_applied || feature_applied || symmetry_model_applied || kwrap_have_model ||
-        competitive_have_model) {
+        competitive_have_model || cube_have_model) {
       emission_model = transform_assignment.data;
       model_len = transform_assignment.len;
     }
@@ -5528,6 +5938,67 @@ int main(int argc, char** argv) {
    * proof_emitted (main.cpp:4938-4940) requires a recorded UNSAT and
    * a named output path. */
   bool proof_emitted = false;
+  if (result == CF_RESULT_UNSAT && cube_lrup_path != NULL) {
+    /* Cube-LRUP package (main.cpp:5280-5287), written before any
+     * --proof/--lrup output (the two never combine with cubes). */
+    FILE* pkg_out = NULL;
+    if (cube_keep.certificate == NULL) {
+      fprintf(stderr, "synsat: cube search kept no certificate\n");
+      cf_transform_state_free(&transform_original, &binary_result,
+                              &transform_assignment, &feature_result, &xor_result,
+                               &xor_prim_result, &xor_super_result,
+                               &xor_tierc_result);
+      cf_free(solver);
+      free(initial_phases);
+      return 2;
+    }
+#if defined(_WIN32)
+    if (fopen_s(&pkg_out, cube_lrup_path, "wb") != 0) pkg_out = NULL;
+#else
+    pkg_out = fopen(cube_lrup_path, "wb");
+#endif
+    if (pkg_out == NULL) {
+      fprintf(stderr, "cannot open cube LRUP output: %s\n", cube_lrup_path);
+      cf_transform_state_free(&transform_original, &binary_result,
+                              &transform_assignment, &feature_result, &xor_result,
+                               &xor_prim_result, &xor_super_result,
+                               &xor_tierc_result);
+      cf_free(solver);
+      free(initial_phases);
+      return 2;
+    }
+    {
+      char pkg_err[256] = "";
+      bool pkg_ok = cf_cube_write_binary(pkg_out, cube_keep.certificate,
+                                         pkg_err, sizeof(pkg_err));
+      int pkg_close = fclose(pkg_out);
+      if (!pkg_ok) {
+        if (pkg_err[0] != '\0')
+          fprintf(stderr, "synsat: %s\n", pkg_err);
+        else
+          fprintf(stderr, "cannot finish cube LRUP output: %s\n",
+                  cube_lrup_path);
+        cf_transform_state_free(&transform_original, &binary_result,
+                                &transform_assignment, &feature_result, &xor_result,
+                                 &xor_prim_result, &xor_super_result,
+                                 &xor_tierc_result);
+        cf_free(solver);
+        free(initial_phases);
+        return 2;
+      }
+      if (pkg_close != 0) {
+        fprintf(stderr, "cannot finish cube LRUP output: %s\n", cube_lrup_path);
+        cf_transform_state_free(&transform_original, &binary_result,
+                                &transform_assignment, &feature_result, &xor_result,
+                                 &xor_prim_result, &xor_super_result,
+                                 &xor_tierc_result);
+        cf_free(solver);
+        free(initial_phases);
+        return 2;
+      }
+    }
+    proof_emitted = cube_proof_won;
+  }
   if (result == CF_RESULT_UNSAT &&
       (competitive_kissat_emitted || competitive_gf2_emitted)) {
     /* Retained lane proof already written + rechecked in the branch
@@ -5607,6 +6078,25 @@ int main(int argc, char** argv) {
   /* ---- stderr stats ---- */
   if (print_stats || print_stats_json) {
     const CfStats* s = &solver->stats;
+    if (cubes_used) {
+      /* main.cpp:5330-5344 (Phase 11b). */
+      const CfCubeSearchStats* c = &cube_keep.cube;
+      fprintf(stderr,
+              "c cubes workers %d nodes %" PRIu64 " splits %" PRIu64
+              " refuted %" PRIu64 " core_pruned %" PRIu64 " cancelled %" PRIu64
+              " imported %" PRIu64 " max_depth %d root_worker %d "
+              "solved_by_root %d march_splits %" PRIu64 "\n",
+              cube_workers, c->cubes, c->splits, c->refuted, c->core_pruned,
+              c->cancelled, c->imported, c->max_depth,
+              c->root_worker ? 1 : 0, c->solved_by_root ? 1 : 0,
+              c->march_splits);
+      fprintf(stderr,
+              "c cube_memory workers_started %d workers_retired %d "
+              "limit_mib %" PRIu64 " worker_estimate_mib %" PRIu64
+              " peak_mib %" PRIu64 "\n",
+              c->workers_started, c->workers_retired, c->memory_limit_mib,
+              c->worker_memory_estimate_mib, c->peak_memory_mib);
+    }
     fprintf(stderr,
             "c conflicts %" PRIu64 " decisions %" PRIu64 " propagations %" PRIu64
             " restarts %" PRIu64 " reused_levels %" PRIu64 " learned %" PRIu64
@@ -5879,6 +6369,19 @@ int main(int argc, char** argv) {
              strcmp(fr, "rhs_nonpositive") == 0);
         JNUM("farkas_abstain_no_partition", strcmp(fr, "no_partition") == 0);
       }
+      if (cubes_used) {
+        /* main.cpp:5734-5745 (Phase 11b). */
+        const CfCubeSearchStats* c = &cube_keep.cube;
+        JNUM("cubes_workers", (uint64_t)cube_workers);
+        JNUM("cubes_nodes", c->cubes);
+        JNUM("cubes_splits", c->splits);
+        JNUM("cubes_refuted", c->refuted);
+        JNUM("cubes_core_pruned", c->core_pruned);
+        JNUM("cubes_cancelled", c->cancelled);
+        JNUM("cubes_imported", c->imported);
+        JNUM("cubes_max_depth", (uint64_t)c->max_depth);
+        JNUM("cubes_solved_by_root", c->solved_by_root ? 1 : 0);
+      }
       fprintf(stderr, ",\"model_emitted\":%s,\"model_truncated\":%s",
               model_emitted ? "true" : "false", model_truncated ? "true" : "false");
       if (require_proof_demoted)
@@ -5952,6 +6455,7 @@ int main(int argc, char** argv) {
   cf_free(solver);
   free(initial_phases);
   cf_competitive_result_free(&comp_keep);
+  cf_cube_search_result_free(&cube_keep);
   return result == CF_RESULT_SAT ? 10 : result == CF_RESULT_UNSAT ? 20 : 0;
 }
 

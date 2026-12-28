@@ -11,7 +11,7 @@
  * 100-column wrap, the three stage-1 flags absent from --help text).
  * Byte-identity of --help against the C++ solver is verified outside
  * CTest (captured oracle diff; see the Phase 2b report). The extra
- * c_status field pins cf_main.c's accepted/deferred split (76/17). */
+ * c_status field pins cf_main.c's accepted/deferred split (92/1). */
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -161,8 +161,8 @@ static void test_name_inventory(void) {
           "registry names differ from the parser inventory at %zu: %s vs %s",
           i, got[i], kExpectedNames[i]);
   /* cf_main.c accepted/deferred split pinned by the registry status. */
-  CHECK(accepted == 83, "accepted count %d != 83", accepted);
-  CHECK(deferred == 10, "deferred count %d != 10", deferred);
+  CHECK(accepted == 92, "accepted count %d != 92", accepted);
+  CHECK(deferred == 1, "deferred count %d != 1", deferred);
   CHECK(cf_registry_find("--inprocess") != NULL &&
             cf_registry_find("--inprocess")->status == CF_OPT_ACCEPTED,
         "--inprocess accepted (Phase 9)");
@@ -255,8 +255,8 @@ static void test_name_inventory(void) {
             cf_registry_find("--progress")->status == CF_OPT_ACCEPTED,
         "--progress accepted");
   CHECK(cf_registry_find("--cubes") != NULL &&
-            cf_registry_find("--cubes")->status == CF_OPT_DEFERRED,
-        "--cubes deferred");
+            cf_registry_find("--cubes")->status == CF_OPT_ACCEPTED,
+        "--cubes accepted (Phase 11b)");
   CHECK(cf_registry_find("--competitive") != NULL &&
             cf_registry_find("--competitive")->status == CF_OPT_ACCEPTED,
         "--competitive accepted (Phase 11A)");

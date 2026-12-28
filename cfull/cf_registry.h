@@ -20,8 +20,9 @@
  * --certified/--require-proof/--check-proof since Phase 12,
  * --competitive/--competitive-threads/--specialists/
  * --preprocess-race/--router-shadow since Phase 11A,
- * --sharing-portfolio/--iterative-symmetry since Phase 11B (cubes
- * stay deferred), 10 deferred exit-2).
+ * --sharing-portfolio/--iterative-symmetry since Phase 11B,
+ * the cube-and-conquer flags since Phase 11b (1 deferred:
+ * --synthesis-branching).
  * "--stats=json"
  * is an alias spelling of --stats-json, not a separate entry
  * (same convention as the C++ table).
@@ -785,7 +786,7 @@ static const CfOption cf_registry_table[CF_REGISTRY_COUNT] = {
         -1,
         "cubes",
         "--cubes N (N worker threads)",
-        0, CF_OPT_DEFERRED},
+        0, CF_OPT_ACCEPTED},
     {
         "--cube-split-seconds", CF_ARG_NONNEGATIVE_SECONDS,
         "S",
@@ -795,7 +796,7 @@ static const CfOption cf_registry_table[CF_REGISTRY_COUNT] = {
         -1,
         "cubes",
         "[--cube-split-seconds S]",
-        1, CF_OPT_DEFERRED},
+        1, CF_OPT_ACCEPTED},
     {
         "--cube-depth", CF_ARG_UNSIGNED,
         "D",
@@ -805,7 +806,7 @@ static const CfOption cf_registry_table[CF_REGISTRY_COUNT] = {
         -1,
         "cubes",
         "[--cube-depth D (<= 40)]",
-        2, CF_OPT_DEFERRED},
+        2, CF_OPT_ACCEPTED},
     {
         "--cube-lookahead", CF_ARG_UNSIGNED,
         "K",
@@ -815,7 +816,7 @@ static const CfOption cf_registry_table[CF_REGISTRY_COUNT] = {
         -1,
         "cubes",
         "[--cube-lookahead K]",
-        3, CF_OPT_DEFERRED},
+        3, CF_OPT_ACCEPTED},
     {
         "--cube-memory", CF_ARG_NONNEGATIVE_NUMBER,
         "GB",
@@ -825,7 +826,7 @@ static const CfOption cf_registry_table[CF_REGISTRY_COUNT] = {
         -1,
         "cubes",
         "[--cube-memory GB (process budget; default: 85% of free memory)]",
-        8, CF_OPT_DEFERRED},
+        8, CF_OPT_ACCEPTED},
     {
         "--no-cube-share", CF_ARG_NONE,
         "",
@@ -835,7 +836,7 @@ static const CfOption cf_registry_table[CF_REGISTRY_COUNT] = {
         -1,
         "cubes",
         "[--no-cube-share]",
-        4, CF_OPT_DEFERRED},
+        4, CF_OPT_ACCEPTED},
     {
         "--no-cube-root", CF_ARG_NONE,
         "",
@@ -846,7 +847,7 @@ static const CfOption cf_registry_table[CF_REGISTRY_COUNT] = {
         "cubes",
         "[--no-cube-root (all N workers take cubes; by default one solves the whole f" 
         "ormula)]",
-        5, CF_OPT_DEFERRED},
+        5, CF_OPT_ACCEPTED},
     {
         "--cube-inprocess", CF_ARG_NONE,
         "",
@@ -857,7 +858,7 @@ static const CfOption cf_registry_table[CF_REGISTRY_COUNT] = {
         "cubes",
         "[--cube-inprocess (cube workers inprocess too; by default only the root work" 
         "er does)]",
-        6, CF_OPT_DEFERRED},
+        6, CF_OPT_ACCEPTED},
     {
         "--cube-lrup", CF_ARG_FILE,
         "FILE",
@@ -868,7 +869,7 @@ static const CfOption cf_registry_table[CF_REGISTRY_COUNT] = {
         "cubes",
         "[--cube-lrup FILE (binary cube LRUP package for UNSAT, check with lrat_isa -" 
         "-cube-lrup)]",
-        9, CF_OPT_DEFERRED},
+        9, CF_OPT_ACCEPTED},
     {
         "--blocking-literals", CF_ARG_NONE,
         "",
