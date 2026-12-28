@@ -35,6 +35,7 @@
 #include "cf_decompress.h"
 #include "cf_registry.h"
 #include "cf_binary_factor.h"
+#include "cf_feature_transform.h"
 
 /* Injected by CMake for --version (synsat_cfull target only, mirroring
  * cdcl/main.cpp); fallbacks keep cf_main.c buildable standalone. */
@@ -489,24 +490,28 @@ static bool cf_feed_cnf_formula(CfSolver* solver, const CfCnfFormula* f,
   return true;
 }
 
-static void cf_binary_state_free(CfCnfFormula* original,
-                                 CfBinaryFactorResult* result,
-                                 CfIntVec* assignment) {
+static void cf_transform_state_free(CfCnfFormula* original,
+                                    CfBinaryFactorResult* binary_result,
+                                    CfIntVec* assignment,
+                                    CfFeatureTransformResult* feature_result) {
   cf_cnf_formula_free(original);
-  cf_binary_factor_result_free(result);
+  cf_binary_factor_result_free(binary_result);
   CfIntVec_free(assignment);
+  cf_feature_transform_result_free(feature_result);
 }
 
-/* Binary-factor model repair (main.cpp:4793-4856): solve the
- * original formula under the projected literals as units (only for
- * variables present in the original clauses), with a default-
- * configured library solver and the repair timer bound
- * max(10s, remaining --time-limit) when a limit is set. Prints the
- * "c binary-factor model repair ..." line to stderr on a completed
- * repair solve. On SAT, *assignment_out receives the re-projected
- * indexed assignment and *satisfied_out its clause check.
+/* Sequential-transform model repair (main.cpp binary-factor block
+ * :4793-4856 / feature-transform block :4683-4745, identical except
+ * the stderr label): solve the original formula under the projected
+ * literals as units (only for variables present in the original
+ * clauses), with a default-configured library solver and the repair
+ * timer bound max(10s, remaining --time-limit) when a limit is set.
+ * Prints the "c <label> model repair ..." line to stderr on a
+ * completed repair solve. On SAT, *assignment_out receives the
+ * re-projected indexed assignment and *satisfied_out its clause check.
  * Returns 0 ok, 1 allocation failure, 2 timer-start failure. */
-static int cf_binary_repair_solve(const CfCnfFormula* original,
+static int cf_transform_repair_solve(const char* repair_label,
+                                     const CfCnfFormula* original,
                                   int32_t declared, int32_t orig_limit,
                                   const CfIntVec* assignment,
                                   CfProgress* progress, double time_limit,
@@ -603,7 +608,7 @@ static int cf_binary_repair_solve(const CfCnfFormula* original,
     rc = 1;
     goto done;
   }
-  fprintf(stderr, "c binary-factor model repair %s\n",
+  fprintf(stderr, "c %s model repair %s\n", repair_label,
           repaired == CF_RESULT_SAT ? "sat"
           : repaired == CF_RESULT_UNSAT ? "unsat"
                                         : "unknown");
@@ -639,7 +644,8 @@ static void cf_print_config(const char* input_path, const CfOptions* opt,
                             bool print_stats_json, bool no_model, int progress_override,
                             const char* strategy_arg, const char* argv0,
                             const char* proof_path, const char* lrup_path,
-                            bool lrup_binary, bool binary_factor_preview,
+                            bool lrup_binary, bool feature_transform_preview,
+                            bool binary_factor_preview,
                             long long binary_factor_bound,
                             double binary_factor_gate) {
   const char* reduce_name =
@@ -729,7 +735,7 @@ static void cf_print_config(const char* input_path, const CfOptions* opt,
   printf("satsuma=%s\n", satsuma_path);
   printf("symmetry_limit=0\n");
   printf("xor_gauss=false\n");
-  printf("feature_transform=false\n");
+  printf("feature_transform=%s\n", cf_bool_str(feature_transform_preview));
   printf("binary_factor=%s\n", cf_bool_str(binary_factor_preview));
   printf("binary_factor_bound=%lld\n", binary_factor_bound);
   printf("cubes=0\n");
@@ -778,7 +784,12 @@ static void cf_print_config(const char* input_path, const CfOptions* opt,
   printf("router=off\n");
   printf("strategy_requested=%s\n",
          (strategy_arg != NULL && strategy_arg[0] != '\0') ? strategy_arg : "none");
-  printf("strategy=%s\n", binary_factor_preview ? "binary-factor" : "cdcl");
+  /* Strategy preview chain (main.cpp:2351-2358): symmetry/cubes/
+   * competitive stay deferred here, so feature-transform precedes
+   * binary-factor exactly as upstream. */
+  printf("strategy=%s\n", feature_transform_preview ? "feature-transform"
+                             : binary_factor_preview ? "binary-factor"
+                                                      : "cdcl");
   printf("proof=%s\n", proof_path != NULL ? proof_path : "");
   printf("lrup=%s\n", lrup_path != NULL ? lrup_path : "");
   printf("lrup_binary=%s\n", cf_bool_str(lrup_binary));
@@ -1074,6 +1085,10 @@ int main(int argc, char** argv) {
   bool binary_factor = false; /* raw pre-fence --binary-factor (or
                                  --strategy binary-factor); fenced off
                                  below when a proof file is requested */
+  bool feature_transform = false; /* raw pre-fence --feature-transform
+                                     (or --strategy feature-transform);
+                                     fenced off below when a proof file
+                                     is requested */
   long long binary_factor_bound = 0; /* --binary-factor-bound N */
   double binary_factor_gate = 5; /* --binary-factor-gate PCT (CLI
                                     default 5; competitive lanes only in
@@ -1157,6 +1172,9 @@ int main(int argc, char** argv) {
       }
       lrup_path = v;
       lrup_binary = strcmp(arg, "--lrup-binary") == 0;
+    } else if (strcmp(arg, "--feature-transform") == 0) {
+      /* main.cpp:1728 */
+      feature_transform = true;
     } else if (strcmp(arg, "--binary-factor") == 0) {
       /* main.cpp:1730 */
       binary_factor = true;
@@ -1306,6 +1324,9 @@ int main(int argc, char** argv) {
       const char* v = argv[++i];
       if (strcmp(v, "cdcl") == 0) {
         /* plain path, no-op (recorded for --print-config) */
+      } else if (strcmp(v, "feature-transform") == 0) {
+        /* main.cpp:1938: the sequential feature-transform specialist */
+        feature_transform = true;
       } else if (strcmp(v, "binary-factor") == 0) {
         /* main.cpp:1940: the sequential binary-factor specialist */
         binary_factor = true;
@@ -1341,15 +1362,16 @@ int main(int argc, char** argv) {
   }
 
   /* Plain-CDCL requirements (main.cpp:2103-2113), checked on the raw
-   * pre-fence binary_factor flag before the phases file is read or
-   * --print-config runs: --conflicts and --initial-phases refuse the
-   * sequential transform outright (a later proof fence does not
-   * rescue the combination in cdcl either). */
-  if (opt.conflict_limit != 0 && binary_factor) {
+   * pre-fence binary_factor/feature_transform flags before the phases
+   * file is read or --print-config runs: --conflicts and
+   * --initial-phases refuse the sequential transforms outright (a
+   * later proof fence does not rescue the combination in cdcl
+   * either). */
+  if (opt.conflict_limit != 0 && (binary_factor || feature_transform)) {
     fprintf(stderr, "synsat: --conflicts requires plain CDCL search\n");
     return 2;
   }
-  if (initial_phases_path != NULL && binary_factor) {
+  if (initial_phases_path != NULL && (binary_factor || feature_transform)) {
     fprintf(stderr, "synsat: --initial-phases requires plain CDCL search\n");
     return 2;
   }
@@ -1376,12 +1398,14 @@ int main(int argc, char** argv) {
      * request fences the sequential transform off (--certified and
      * --cube-lrup are deferred exit-2 in cfull, so they cannot
      * contribute here). */
+    bool feature_transform_preview =
+        feature_transform && proof_path == NULL && lrup_path == NULL;
     bool binary_factor_preview =
         binary_factor && proof_path == NULL && lrup_path == NULL;
     cf_print_config(input_path, &opt, initial_phases_path, time_limit, print_stats,
                     print_stats_json, no_model, progress_override, strategy_arg, argv[0],
-                    proof_path, lrup_path, lrup_binary, binary_factor_preview,
-                    binary_factor_bound, binary_factor_gate);
+                    proof_path, lrup_path, lrup_binary, feature_transform_preview,
+                    binary_factor_preview, binary_factor_bound, binary_factor_gate);
     free(initial_phases);
     return 0;
   }
@@ -1400,13 +1424,33 @@ int main(int argc, char** argv) {
     return 2;
   }
 
-  /* Proof-backed fencing (main.cpp:2627-2688): --binary-factor is an
-   * unverified sequential transform, so a --proof/--lrup/
-   * --lrup-binary request fences it off and proof-solves the
-   * original CNF instead of refusing. (--cube-lrup and --certified
-   * also participate in cdcl; both are deferred exit-2 in cfull.)
-   * --shrink on/off does not interact: it applies inside whichever
-   * solver runs, exactly as in cdcl. */
+  /* Transform-conflict refusal (main.cpp:2653-2656), after
+   * --print-config and the proof-kind conflict but before fencing:
+   * the two sequential rewrites are never chained, and a proof fence
+   * does not rescue the combination. (The --cube-lrup/--cubes/
+   * --symmetry/--xor-gauss conflicts cdcl checks around it stay
+   * deferred exit-2 at parse time in cfull.) */
+  if (binary_factor && feature_transform) {
+    fprintf(stderr,
+            "--binary-factor and --feature-transform both rewrite the "
+            "formula; choose one\n");
+    free(initial_phases);
+    return 2;
+  }
+
+  /* Proof-backed fencing (main.cpp:2606-2688): --feature-transform
+   * and --binary-factor are unverified sequential transforms, so a
+   * --proof/--lrup/--lrup-binary request fences each off and
+   * proof-solves the original CNF instead of refusing.
+   * (--cube-lrup and --certified also participate in cdcl; both are
+   * deferred exit-2 in cfull.) --shrink on/off does not interact: it
+   * applies inside whichever solver runs, exactly as in cdcl. */
+  if (feature_transform && (proof_path != NULL || lrup_path != NULL)) {
+    feature_transform = false;
+    fprintf(stderr,
+            "c proof-backed: --feature-transform fenced off (no proof "
+            "against the original clauses); solving with proof-recording CDCL\n");
+  }
   if (binary_factor && (proof_path != NULL || lrup_path != NULL)) {
     binary_factor = false;
     fprintf(stderr,
@@ -1563,25 +1607,31 @@ int main(int argc, char** argv) {
   }
 #endif
 
-  /* Binary-factor sequential state (main.cpp:3845-4079 branch):
-   * the original CNF is materialized, analyzed, and the factored
-   * (or, when no block applies, the original) CNF is fed to the
-   * solver below. Kept alive through model repair and verdict
+  /* Sequential-transform state (main.cpp:3845-4079 branch): the
+   * original CNF is materialized once, analyzed by the selected
+   * transform (binary-factor and feature-transform are mutually
+   * exclusive above, so one materialization serves both), and the
+   * transformed (or, when no block applies, the original) CNF is fed
+   * to the solver below. Kept alive through model repair and verdict
    * emission; every exit path after this point frees it. */
-  CfCnfFormula binary_original;
+  CfCnfFormula transform_original;
   CfBinaryFactorResult binary_result;
-  CfIntVec binary_assignment;
+  CfFeatureTransformResult feature_result;
+  CfIntVec transform_assignment;
   bool binary_applied = false;
+  bool feature_applied = false;
   bool binary_transformed_refuted = false;
-  bool binary_oom = false;
-  bool binary_load_oom = false;
-  bool binary_ids = false;
-  char binary_id_original[65] = "";
-  char binary_id_solved[65] = "";
-  int32_t binary_original_maxvar = 0;
-  cf_cnf_formula_init(&binary_original);
+  bool feature_transformed_refuted = false;
+  bool transform_oom = false;
+  bool transform_load_oom = false;
+  bool transform_ids = false;
+  char transform_id_original[65] = "";
+  char transform_id_solved[65] = "";
+  int32_t transform_original_maxvar = 0;
+  cf_cnf_formula_init(&transform_original);
   cf_binary_factor_result_init(&binary_result);
-  memset(&binary_assignment, 0, sizeof(binary_assignment));
+  cf_feature_transform_result_init(&feature_result);
+  memset(&transform_assignment, 0, sizeof(transform_assignment));
 
   CfParseCtx parse_ctx;
   memset(&parse_ctx, 0, sizeof(parse_ctx));
@@ -1595,9 +1645,9 @@ int main(int argc, char** argv) {
   int32_t declared_variables = 0;
   bool parsed;
   if (binary_factor) {
-    int load_rc = cf_cnf_load_dimacs(input, &binary_original, &declared_variables);
+    int load_rc = cf_cnf_load_dimacs(input, &transform_original, &declared_variables);
     parsed = load_rc == CF_CNF_LOAD_OK;
-    binary_load_oom = load_rc == CF_CNF_LOAD_OOM;
+    transform_load_oom = load_rc == CF_CNF_LOAD_OOM;
     if (parsed) {
       size_t ci;
       /* Dense-cap note (cf_on_header parity; header already read). */
@@ -1611,8 +1661,8 @@ int main(int argc, char** argv) {
       /* enc_* histogram over the original clauses (cdcl recomputes
        * it by re-reading the input at stats emission; the values
        * are the same and stdin keeps the existing omission). */
-      for (ci = 0; ci < binary_original.len; ci++) {
-        size_t n = binary_original.clauses[ci].len;
+      for (ci = 0; ci < transform_original.len; ci++) {
+        size_t n = transform_original.clauses[ci].len;
         parse_ctx.enc_clauses++;
         parse_ctx.enc_lits += n;
         if (n == 1) parse_ctx.enc_len1++;
@@ -1622,11 +1672,11 @@ int main(int argc, char** argv) {
         else if (n >= 8) parse_ctx.enc_len8plus++;
         if (n > parse_ctx.enc_maxlen) parse_ctx.enc_maxlen = n;
       }
-      binary_original_maxvar = cf_cnf_max_variable(&binary_original);
-      cf_cnf_formula_id_hex(&binary_original, declared_variables,
-                            binary_id_original);
-      memcpy(binary_id_solved, binary_id_original, sizeof(binary_id_solved));
-      binary_ids = true;
+      transform_original_maxvar = cf_cnf_max_variable(&transform_original);
+      cf_cnf_formula_id_hex(&transform_original, declared_variables,
+                            transform_id_original);
+      memcpy(transform_id_solved, transform_id_original, sizeof(transform_id_solved));
+      transform_ids = true;
       {
         CfBinaryFactorOptions binary_options =
             cf_binary_factor_options_default();
@@ -1639,12 +1689,12 @@ int main(int argc, char** argv) {
               half_ns >= 9.0e18 ? UINT64_MAX
                                 : cf_now_ns() + (uint64_t)half_ns;
         }
-        analyzed = cf_analyze_binary_factor(&binary_original,
+        analyzed = cf_analyze_binary_factor(&transform_original,
                                             declared_variables, &binary_options,
                                             binary_deadline_ns, NULL,
                                             &binary_result);
         if (!analyzed) {
-          binary_oom = true;
+          transform_oom = true;
         } else {
           int32_t reserve_vars;
           printf("c binary-factor aux=%zu binary_clauses=%zu->%zu seconds=%g\n",
@@ -1655,20 +1705,99 @@ int main(int argc, char** argv) {
             binary_applied = true;
             cf_cnf_formula_id_hex(&binary_result.transformed,
                                   binary_result.transformed_vars,
-                                  binary_id_solved);
+                                  transform_id_solved);
             reserve_vars = binary_result.transformed_vars <
                                    CF_KHEADER_RESERVE_CAP
                                ? binary_result.transformed_vars
                                : CF_KHEADER_RESERVE_CAP;
             if (!cf_feed_cnf_formula(solver, &binary_result.transformed,
                                      reserve_vars))
-              binary_oom = true;
+              transform_oom = true;
           } else {
             reserve_vars = declared_variables < CF_KHEADER_RESERVE_CAP
                                ? declared_variables
                                : CF_KHEADER_RESERVE_CAP;
-            if (!cf_feed_cnf_formula(solver, &binary_original, reserve_vars))
-              binary_oom = true;
+            if (!cf_feed_cnf_formula(solver, &transform_original, reserve_vars))
+              transform_oom = true;
+          }
+        }
+      }
+    }
+  } else if (feature_transform) {
+    /* Sequential pair-feature branch (main.cpp:3982-4020): materialize
+     * the original CNF, analyze with NO deadline (the cdcl sequential
+     * call passes none), print the detector line, then feed the
+     * transformed CNF when a block factored or the original clauses
+     * otherwise. Super-variables sit above max(declared, clause)
+     * variables, so model projection below drops exactly them. */
+    int load_rc = cf_cnf_load_dimacs(input, &transform_original, &declared_variables);
+    parsed = load_rc == CF_CNF_LOAD_OK;
+    transform_load_oom = load_rc == CF_CNF_LOAD_OOM;
+    if (parsed) {
+      size_t ci;
+      /* Dense-cap note (cf_on_header parity; header already read). */
+      if (declared_variables > CF_KMAX_DENSE_VAR) {
+        fprintf(stderr,
+                "c dense-cap: declared variables %" PRId32
+                " exceeds the dense-variable cap %d (1<<24); dense storage/model "
+                "emission capped at %d, verdict/exit semantics unchanged\n",
+                declared_variables, CF_KMAX_DENSE_VAR, CF_KMAX_DENSE_VAR);
+      }
+      /* enc_* histogram over the original clauses (cdcl recomputes
+       * it by re-reading the input at stats emission; the values
+       * are the same and stdin keeps the existing omission). */
+      for (ci = 0; ci < transform_original.len; ci++) {
+        size_t n = transform_original.clauses[ci].len;
+        parse_ctx.enc_clauses++;
+        parse_ctx.enc_lits += n;
+        if (n == 1) parse_ctx.enc_len1++;
+        else if (n == 2) parse_ctx.enc_len2++;
+        else if (n == 3) parse_ctx.enc_len3++;
+        else if (n >= 4 && n <= 7) parse_ctx.enc_len4_7++;
+        else if (n >= 8) parse_ctx.enc_len8plus++;
+        if (n > parse_ctx.enc_maxlen) parse_ctx.enc_maxlen = n;
+      }
+      transform_original_maxvar = cf_cnf_max_variable(&transform_original);
+      cf_cnf_formula_id_hex(&transform_original, declared_variables,
+                            transform_id_original);
+      memcpy(transform_id_solved, transform_id_original, sizeof(transform_id_solved));
+      transform_ids = true;
+      {
+        uint64_t feature_started_ns = cf_now_ns();
+        bool analyzed = cf_analyze_feature_transform(
+            &transform_original, declared_variables, 0, NULL, &feature_result);
+        if (!analyzed) {
+          transform_oom = true;
+        } else {
+          int32_t reserve_vars;
+          double feature_seconds =
+              (double)(cf_now_ns() - feature_started_ns) / 1000000000.0;
+          printf("c feature-transform blocks=%zu supers=%zu feature=%s "
+                 "clauses=%zu->%zu seconds=%g\n",
+                 feature_result.blocks, feature_result.supers,
+                 feature_result.feature[0] != '\0' ? feature_result.feature
+                                                   : "none",
+                 feature_result.clauses_before, feature_result.clauses_after,
+                 feature_seconds);
+          fflush(stdout);
+          if (feature_result.has_transform) {
+            feature_applied = true;
+            cf_cnf_formula_id_hex(&feature_result.transformed,
+                                  feature_result.transformed_vars,
+                                  transform_id_solved);
+            reserve_vars = feature_result.transformed_vars <
+                                   CF_KHEADER_RESERVE_CAP
+                               ? feature_result.transformed_vars
+                               : CF_KHEADER_RESERVE_CAP;
+            if (!cf_feed_cnf_formula(solver, &feature_result.transformed,
+                                     reserve_vars))
+              transform_oom = true;
+          } else {
+            reserve_vars = declared_variables < CF_KHEADER_RESERVE_CAP
+                               ? declared_variables
+                               : CF_KHEADER_RESERVE_CAP;
+            if (!cf_feed_cnf_formula(solver, &transform_original, reserve_vars))
+              transform_oom = true;
           }
         }
       }
@@ -1678,7 +1807,7 @@ int main(int argc, char** argv) {
   }
   if (input_path != NULL) cf_close_cnf_input(&cnf_input);
   if (!parsed) {
-    if (binary_load_oom)
+    if (transform_load_oom)
       fprintf(stderr, "synsat: out of memory\n");
     else
       fprintf(stderr, "invalid or incomplete DIMACS CNF input\n");
@@ -1695,7 +1824,8 @@ int main(int argc, char** argv) {
       watchdog_started = false;
     }
 #endif
-    cf_binary_state_free(&binary_original, &binary_result, &binary_assignment);
+    cf_transform_state_free(&transform_original, &binary_result,
+                              &transform_assignment, &feature_result);
     cf_free(solver);
     free(initial_phases);
     return 2;
@@ -1720,7 +1850,8 @@ int main(int argc, char** argv) {
       watchdog_started = false;
     }
 #endif
-    cf_binary_state_free(&binary_original, &binary_result, &binary_assignment);
+    cf_transform_state_free(&transform_original, &binary_result,
+                              &transform_assignment, &feature_result);
     cf_free(solver);
     free(initial_phases);
     return 2;
@@ -1758,7 +1889,7 @@ int main(int argc, char** argv) {
   }
   if (progress_enabled) cf_set_progress_observer(solver, cf_progress_observer, &progress);
   int result;
-  if (binary_oom) {
+  if (transform_oom) {
     /* Materialize/analyze/feed failure: no solve runs; the common
      * terminal-error block below reports it (watchdog stopped there,
      * as on the plain path). */
@@ -1790,14 +1921,16 @@ int main(int argc, char** argv) {
   if (result == CF_PROP_OOM || solver->terminal_error) {
     /* terminal error: error exit, NO definitive verdict line */
     fprintf(stderr, "synsat: out of memory\n");
-    cf_binary_state_free(&binary_original, &binary_result, &binary_assignment);
+    cf_transform_state_free(&transform_original, &binary_result,
+                              &transform_assignment, &feature_result);
     cf_free(solver);
     free(initial_phases);
     return 2;
   }
   if (result == CF_PROP_CONFIG) {
     fprintf(stderr, "synsat: solver configuration error\n");
-    cf_binary_state_free(&binary_original, &binary_result, &binary_assignment);
+    cf_transform_state_free(&transform_original, &binary_result,
+                              &transform_assignment, &feature_result);
     cf_free(solver);
     free(initial_phases);
     return 2;
@@ -1812,13 +1945,14 @@ int main(int argc, char** argv) {
   if (binary_applied && result == CF_RESULT_UNSAT)
     binary_transformed_refuted = true;
   if (binary_applied && result == CF_RESULT_SAT) {
-    int projected = cf_cnf_project_model(&binary_original, solver->model.data,
+    int projected = cf_cnf_project_model(&transform_original, solver->model.data,
                                          solver->model.len,
-                                         binary_original_maxvar,
-                                         &binary_assignment);
+                                         transform_original_maxvar,
+                                         &transform_assignment);
     if (projected < 0) {
       fprintf(stderr, "synsat: out of memory\n");
-      cf_binary_state_free(&binary_original, &binary_result, &binary_assignment);
+      cf_transform_state_free(&transform_original, &binary_result,
+                              &transform_assignment, &feature_result);
       cf_free(solver);
       free(initial_phases);
       return 2;
@@ -1829,15 +1963,16 @@ int main(int argc, char** argv) {
       bool repair_satisfied = false;
       int repair_rc;
       memset(&repair_assignment, 0, sizeof(repair_assignment));
-      repair_rc = cf_binary_repair_solve(
-          &binary_original, declared_variables, binary_original_maxvar,
-          &binary_assignment, progress_enabled ? &progress : NULL, time_limit,
+      repair_rc = cf_transform_repair_solve(
+          "binary-factor", &transform_original, declared_variables,
+          transform_original_maxvar,
+          &transform_assignment, progress_enabled ? &progress : NULL, time_limit,
           started_ns, &repaired_result, &repair_assignment, &repair_satisfied);
       if (repair_rc == 1) {
         CfIntVec_free(&repair_assignment);
         fprintf(stderr, "synsat: out of memory\n");
-        cf_binary_state_free(&binary_original, &binary_result,
-                             &binary_assignment);
+        cf_transform_state_free(&transform_original, &binary_result,
+                                &transform_assignment, &feature_result);
         cf_free(solver);
         free(initial_phases);
         return 2;
@@ -1845,15 +1980,15 @@ int main(int argc, char** argv) {
       if (repair_rc == 2) {
         CfIntVec_free(&repair_assignment);
         fprintf(stderr, "synsat: cannot start --time-limit watchdog\n");
-        cf_binary_state_free(&binary_original, &binary_result,
-                             &binary_assignment);
+        cf_transform_state_free(&transform_original, &binary_result,
+                                &transform_assignment, &feature_result);
         cf_free(solver);
         free(initial_phases);
         return 2;
       }
       if (repaired_result == CF_RESULT_SAT) {
-        CfIntVec_free(&binary_assignment);
-        binary_assignment = repair_assignment;
+        CfIntVec_free(&transform_assignment);
+        transform_assignment = repair_assignment;
         memset(&repair_assignment, 0, sizeof(repair_assignment));
         projected = repair_satisfied ? 1 : 0;
       } else {
@@ -1867,16 +2002,82 @@ int main(int argc, char** argv) {
       result = CF_RESULT_UNKNOWN;
     }
   }
+
+  /* Feature-transform model projection/repair (main.cpp:4647-4752):
+   * the same shape as the binary-factor block above with the
+   * feature-transform labels; super-variables drop out of the
+   * projection, and an unrepairable projection reports UNKNOWN
+   * rather than an unchecked SAT. */
+  if (feature_applied && result == CF_RESULT_UNSAT)
+    feature_transformed_refuted = true;
+  if (feature_applied && result == CF_RESULT_SAT) {
+    int projected = cf_cnf_project_model(&transform_original, solver->model.data,
+                                         solver->model.len,
+                                         transform_original_maxvar,
+                                         &transform_assignment);
+    if (projected < 0) {
+      fprintf(stderr, "synsat: out of memory\n");
+      cf_transform_state_free(&transform_original, &binary_result,
+                              &transform_assignment, &feature_result);
+      cf_free(solver);
+      free(initial_phases);
+      return 2;
+    }
+    if (projected == 0) {
+      CfIntVec repair_assignment;
+      int repaired_result = CF_RESULT_UNKNOWN;
+      bool repair_satisfied = false;
+      int repair_rc;
+      memset(&repair_assignment, 0, sizeof(repair_assignment));
+      repair_rc = cf_transform_repair_solve(
+          "feature-transform", &transform_original, declared_variables,
+          transform_original_maxvar,
+          &transform_assignment, progress_enabled ? &progress : NULL, time_limit,
+          started_ns, &repaired_result, &repair_assignment, &repair_satisfied);
+      if (repair_rc == 1) {
+        CfIntVec_free(&repair_assignment);
+        fprintf(stderr, "synsat: out of memory\n");
+        cf_transform_state_free(&transform_original, &binary_result,
+                                &transform_assignment, &feature_result);
+        cf_free(solver);
+        free(initial_phases);
+        return 2;
+      }
+      if (repair_rc == 2) {
+        CfIntVec_free(&repair_assignment);
+        fprintf(stderr, "synsat: cannot start --time-limit watchdog\n");
+        cf_transform_state_free(&transform_original, &binary_result,
+                                &transform_assignment, &feature_result);
+        cf_free(solver);
+        free(initial_phases);
+        return 2;
+      }
+      if (repaired_result == CF_RESULT_SAT) {
+        CfIntVec_free(&transform_assignment);
+        transform_assignment = repair_assignment;
+        memset(&repair_assignment, 0, sizeof(repair_assignment));
+        projected = repair_satisfied ? 1 : 0;
+      } else {
+        CfIntVec_free(&repair_assignment);
+      }
+    }
+    if (projected == 0) {
+      fprintf(stderr,
+              "c feature-transform: no model of the original formula recovered; "
+              "reporting UNKNOWN\n");
+      result = CF_RESULT_UNKNOWN;
+    }
+  }
   double elapsed_s = (double)(cf_now_ns() - started_ns) / 1e9;
 
   /* verdict formula ids */
   char formula_id_original[65] = "";
   char formula_id_solved[65] = "";
-  if (binary_ids) {
+  if (transform_ids) {
     /* Transform branch bound both ids at materialization time:
      * solved is the factored CNF id when a transform applied. */
-    memcpy(formula_id_original, binary_id_original, sizeof(formula_id_original));
-    memcpy(formula_id_solved, binary_id_solved, sizeof(formula_id_solved));
+    memcpy(formula_id_original, transform_id_original, sizeof(formula_id_original));
+    memcpy(formula_id_solved, transform_id_solved, sizeof(formula_id_solved));
   } else if (parse_ctx.builder.seeded) {
     cf_formula_id_finish_hex(&parse_ctx.builder, formula_id_solved);
     memcpy(formula_id_original, formula_id_solved, sizeof(formula_id_original));
@@ -1890,7 +2091,8 @@ int main(int argc, char** argv) {
    * on the plain/fenced/fall-through paths; a transformed refutation
    * never counts as recorded. */
   bool proof_recorded = result == CF_RESULT_UNSAT && proof_recording_enabled &&
-                        !binary_transformed_refuted;
+                        !binary_transformed_refuted &&
+                        !feature_transformed_refuted;
   const char* trust_tier;
   if (result == CF_RESULT_UNKNOWN) trust_tier = "unknown";
   else if (result == CF_RESULT_SAT)
@@ -1903,6 +2105,9 @@ int main(int argc, char** argv) {
       printf("c UNVERIFIED: SAT model suppressed (--no-model); no witness emitted to check\n");
     } else if (result == CF_RESULT_SAT && model_truncated) {
       printf("c UNVERIFIED: SAT model truncated at var cap; no complete witness emitted to check\n");
+    } else if (result == CF_RESULT_UNSAT && feature_transformed_refuted) {
+      printf("c UNVERIFIED: feature-transform (pair features) transformed clauses "
+             "have no proof against the original formula\n");
     } else if (result == CF_RESULT_UNSAT && binary_transformed_refuted) {
       printf("c UNVERIFIED: binary-factor (auxiliary divider variables) transformed "
              "clauses have no proof against the original formula\n");
@@ -1918,17 +2123,18 @@ int main(int argc, char** argv) {
                                                                  : CF_KMAX_DENSE_VAR;
     if (declared_variables > CF_KMAX_DENSE_VAR)
       printf("c model truncated at var cap (declared %" PRId32 ")\n", declared_variables);
-    /* assignment: default -1, model overrides. On the factored
-     * path the indexed source is the projected/repaired assignment
-     * over the original variables (len = original max clause
-     * variable); absent entries print negative, as in cdcl. */
+    /* assignment: default -1, model overrides. On the transformed
+     * (factored / feature) path the indexed source is the
+     * projected/repaired assignment over the original variables
+     * (len = original max clause variable); absent entries print
+     * negative, as in cdcl. */
     printf("s SATISFIABLE\nv");
     int column = 0;
     const int32_t* emission_model = solver->model.data;
     size_t model_len = solver->model.len;
-    if (binary_applied) {
-      emission_model = binary_assignment.data;
-      model_len = binary_assignment.len;
+    if (binary_applied || feature_applied) {
+      emission_model = transform_assignment.data;
+      model_len = transform_assignment.len;
     }
     for (int variable = 1; variable <= print_variables; variable++) {
       int positive = 0;
@@ -1962,7 +2168,8 @@ int main(int argc, char** argv) {
 #endif
     if (proof_out == NULL) {
       fprintf(stderr, "cannot open proof output: %s\n", proof_output_path);
-      cf_binary_state_free(&binary_original, &binary_result, &binary_assignment);
+      cf_transform_state_free(&transform_original, &binary_result,
+                              &transform_assignment, &feature_result);
       cf_free(solver);
       free(initial_phases);
       return 2;
@@ -1983,14 +2190,16 @@ int main(int argc, char** argv) {
         fprintf(stderr, "synsat: %s\n", proof_err);
       else
         fprintf(stderr, "cannot finish proof output: %s\n", proof_output_path);
-      cf_binary_state_free(&binary_original, &binary_result, &binary_assignment);
+      cf_transform_state_free(&transform_original, &binary_result,
+                              &transform_assignment, &feature_result);
       cf_free(solver);
       free(initial_phases);
       return 2;
     }
     if (close_rc != 0) {
       fprintf(stderr, "cannot finish proof output: %s\n", proof_output_path);
-      cf_binary_state_free(&binary_original, &binary_result, &binary_assignment);
+      cf_transform_state_free(&transform_original, &binary_result,
+                              &transform_assignment, &feature_result);
       cf_free(solver);
       free(initial_phases);
       return 2;
@@ -2177,7 +2386,8 @@ int main(int argc, char** argv) {
     }
   }
 
-  cf_binary_state_free(&binary_original, &binary_result, &binary_assignment);
+  cf_transform_state_free(&transform_original, &binary_result,
+                              &transform_assignment, &feature_result);
   cf_free(solver);
   free(initial_phases);
   return result == CF_RESULT_SAT ? 10 : result == CF_RESULT_UNSAT ? 20 : 0;

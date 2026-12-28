@@ -52,6 +52,7 @@ add_library(cfull_lib STATIC
   cf_propagate.c
   cf_solver.c
   cf_binary_factor.c
+  cf_feature_transform.c
   cf_dimacs.c
   cf_sha256.c
   cf_decompress.c
@@ -241,6 +242,14 @@ if(BUILD_TESTING)
     INTERPROCEDURAL_OPTIMIZATION OFF
   )
   add_test(NAME test_cf_binary_factor COMMAND test_cf_binary_factor)
+  # Phase 9 feature-transform detector/transform (brute-force harness
+  # transliterated from tests/test_feature_transform.cpp).
+  add_executable(test_cf_feature_transform tests/test_cf_feature_transform.c)
+  target_link_libraries(test_cf_feature_transform PRIVATE cfull_lib)
+  set_target_properties(test_cf_feature_transform PROPERTIES
+    INTERPROCEDURAL_OPTIMIZATION OFF
+  )
+  add_test(NAME test_cf_feature_transform COMMAND test_cf_feature_transform)
   # CLI proof gate against the CF checker executables. Root build only:
   # drup_check_cf/lrup_check_cf are defined by cfcert/, added after
   # cfull/ in the root build (generator expressions resolve then);
