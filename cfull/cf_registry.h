@@ -9,9 +9,10 @@
  * mechanically from the C++ registry; the hand-written parser
  * in cf_main.c remains authoritative for parsing, and the
  * extra c_status field records cf_main.c's current
- * accepted/deferred split (51 accepted incl. --strategy for
- * the value "cdcl" only and --proof/--lrup/--lrup-binary since
- * Phase 5, 42 deferred exit-2). "--stats=json"
+ * accepted/deferred split (54 accepted incl. --strategy for
+ * the values "cdcl"/"binary-factor" only, --proof/--lrup/
+ * --lrup-binary since Phase 5 and --binary-factor* since
+ * Phase 9, 39 deferred exit-2). "--stats=json"
  * is an alias spelling of --stats-json, not a separate entry
  * (same convention as the C++ table).
  *
@@ -423,7 +424,7 @@ static const CfOption cf_registry_table[CF_REGISTRY_COUNT] = {
         "ry-clause reduction is >= PCT%% or it introduces >=100 aux vars; 0=off; CLI " 
         "default 5 (GATEPASS GO: PAR-2 neutral +1.05%%, zero flips); admission is log" 
         "ged)",
-        6, CF_OPT_DEFERRED},
+        6, CF_OPT_ACCEPTED},
     {
         "--router-shadow", CF_ARG_NONE,
         "",
@@ -641,7 +642,7 @@ static const CfOption cf_registry_table[CF_REGISTRY_COUNT] = {
         " UNVERIFIED', so a proof request (--proof/--lrup/--lrup-binary/--certified) " 
         "fences the transform off and proof-solves the original CNF instead (--cube-l" 
         "rup stays refused)",
-        0, CF_OPT_DEFERRED},
+        0, CF_OPT_ACCEPTED},
     {
         "--binary-factor-bound", CF_ARG_UNSIGNED,
         "N",
@@ -652,7 +653,7 @@ static const CfOption cf_registry_table[CF_REGISTRY_COUNT] = {
         "binary-factor",
         "; --binary-factor-bound N applies only blocks whose reduction (k-1)m-k excee" 
         "ds N (default 0, kissat parity)",
-        1, CF_OPT_DEFERRED},
+        1, CF_OPT_ACCEPTED},
     {
         "--satsuma", CF_ARG_FILE,
         "PATH",

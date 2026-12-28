@@ -11,7 +11,7 @@
  * 100-column wrap, the three stage-1 flags absent from --help text).
  * Byte-identity of --help against the C++ solver is verified outside
  * CTest (captured oracle diff; see the Phase 2b report). The extra
- * c_status field pins cf_main.c's accepted/deferred split (51/42). */
+ * c_status field pins cf_main.c's accepted/deferred split (54/39). */
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -161,11 +161,20 @@ static void test_name_inventory(void) {
           "registry names differ from the parser inventory at %zu: %s vs %s",
           i, got[i], kExpectedNames[i]);
   /* cf_main.c accepted/deferred split pinned by the registry status. */
-  CHECK(accepted == 51, "accepted count %d != 51", accepted);
-  CHECK(deferred == 42, "deferred count %d != 42", deferred);
+  CHECK(accepted == 54, "accepted count %d != 54", accepted);
+  CHECK(deferred == 39, "deferred count %d != 39", deferred);
   CHECK(cf_registry_find("--strategy") != NULL &&
             cf_registry_find("--strategy")->status == CF_OPT_ACCEPTED,
-        "--strategy status (accepted for the cdcl value only)");
+        "--strategy status (accepted for the cdcl/binary-factor values)");
+  CHECK(cf_registry_find("--binary-factor") != NULL &&
+            cf_registry_find("--binary-factor")->status == CF_OPT_ACCEPTED,
+        "--binary-factor accepted (Phase 9)");
+  CHECK(cf_registry_find("--binary-factor-bound") != NULL &&
+            cf_registry_find("--binary-factor-bound")->status == CF_OPT_ACCEPTED,
+        "--binary-factor-bound accepted (Phase 9)");
+  CHECK(cf_registry_find("--binary-factor-gate") != NULL &&
+            cf_registry_find("--binary-factor-gate")->status == CF_OPT_ACCEPTED,
+        "--binary-factor-gate accepted (Phase 9)");
   CHECK(cf_registry_find("--proof") != NULL &&
             cf_registry_find("--proof")->status == CF_OPT_ACCEPTED,
         "--proof accepted (Phase 5)");
