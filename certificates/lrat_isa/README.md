@@ -4,8 +4,10 @@ This directory contains SynSat's native command-line integration for the Isabell
 checker. The generated LLVM body and support code are copied from `lammich/lrat_isa` at commit
 [`99b832b501f473f7890f20b99755b5ace86eae48`](https://github.com/lammich/lrat_isa/tree/99b832b501f473f7890f20b99755b5ace86eae48);
 the exported `.ll` file is kept byte-for-byte
-unchanged (SHA-256 `6af98ec2e496cbf156e5a800ccc346182ecb6ad2923c95f7a9b7e891eea17b7a`). The
-upstream MIT license is included here.
+unchanged (SHA-256 `AA7C8637968EAA749024B4CB85E59637FE4F0B7D2A00D4047EAE4FEA5BC8BCD1`). The
+upstream MIT license is included here. Provenance (2026-12-27): the file was re-fetched from
+`code/lrat_isa_export.ll` at the commit above and hashes identically to the checked-in copy;
+the hash recorded here before that check (`6af98ec2...`) was stale.
 
 ## Native Windows build
 

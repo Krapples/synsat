@@ -55,6 +55,65 @@ else()
   target_compile_options(cfcert_lib PRIVATE -std=c17 -Wall -Wextra -Werror)
 endif()
 
+# lrat_isa C glue (Phase 12, cf_lrat_glue.c): in the root build the
+# lrat_isa executable is created by the root CMakeLists.txt LRAT block
+# (opt-in SYNSAT_BUILD_LRAT_ISA, clang .ll object rule there). This
+# branch mirrors that registration for STANDALONE cfcert builds only
+# (cmake -S cfcert -DSYNSAT_BUILD_LRAT_ISA=ON -DSYNSAT_LRAT_ISA_CLANG=
+# <clang>), so exactly one lrat_isa target exists in either mode and a
+# standalone build without the option is unaffected. The retained
+# Isabelle export lives in lrat_isa/ (see lrat_isa/README.md there);
+# cfull/cf_tempfile.c is compiled in directly for the cube-mode
+# exclusive temp proof, as in the test_cfcert_math_store target below.
+if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR AND SYNSAT_BUILD_LRAT_ISA)
+  set(SYNSAT_LRAT_ISA_CLANG "" CACHE FILEPATH "clang used to compile the lrat_isa LLVM export")
+  if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
+    message(FATAL_ERROR "lrat_isa requires a 64-bit target")
+  endif()
+  if(WIN32 AND NOT MSVC)
+    message(FATAL_ERROR "the Windows lrat_isa target requires the MSVC ABI")
+  endif()
+  if(NOT SYNSAT_LRAT_ISA_CLANG)
+    find_program(SYNSAT_LRAT_ISA_CLANG_AUTO NAMES clang clang.exe)
+    if(SYNSAT_LRAT_ISA_CLANG_AUTO)
+      set(SYNSAT_LRAT_ISA_CLANG "${SYNSAT_LRAT_ISA_CLANG_AUTO}")
+    endif()
+  endif()
+  if(NOT SYNSAT_LRAT_ISA_CLANG OR NOT EXISTS "${SYNSAT_LRAT_ISA_CLANG}")
+    message(FATAL_ERROR "SYNSAT_BUILD_LRAT_ISA needs clang: set SYNSAT_LRAT_ISA_CLANG")
+  endif()
+  set(_cfcert_lrat_llvm "${CMAKE_CURRENT_SOURCE_DIR}/lrat_isa/lrat_isa_export.ll")
+  if(WIN32)
+    set(_cfcert_lrat_object "${CMAKE_CURRENT_BINARY_DIR}/lrat_isa_export.obj")
+    set(_cfcert_lrat_target --target=x86_64-pc-windows-msvc)
+  else()
+    set(_cfcert_lrat_object "${CMAKE_CURRENT_BINARY_DIR}/lrat_isa_export.o")
+    set(_cfcert_lrat_target)
+  endif()
+  add_custom_command(
+    OUTPUT "${_cfcert_lrat_object}"
+    COMMAND "${SYNSAT_LRAT_ISA_CLANG}" ${_cfcert_lrat_target}
+            -Wno-override-module -c -O3 "${_cfcert_lrat_llvm}" -o "${_cfcert_lrat_object}"
+    DEPENDS "${_cfcert_lrat_llvm}"
+    COMMENT "Compiling the checked-in lrat_isa LLVM export"
+    VERBATIM)
+  set_source_files_properties("${_cfcert_lrat_object}"
+    PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
+  add_executable(lrat_isa
+    cf_lrat_glue.c
+    lrat_isa/lib_isabelle_llvm.c
+    ../cfull/cf_tempfile.c
+    "${_cfcert_lrat_object}")
+  target_include_directories(lrat_isa PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/lrat_isa
+    ${CMAKE_CURRENT_SOURCE_DIR}/../cfull)
+  target_link_libraries(lrat_isa PRIVATE cfcert_lib)
+  set_target_properties(lrat_isa PROPERTIES
+    INTERPROCEDURAL_OPTIMIZATION OFF
+  )
+endif()
+
 # transition output names: lrup_check_cf / lrup_binary_cf, so the C++
 # lrup_check / lrup_binary targets keep theirs until the C++ checkers go.
 add_executable(lrup_check_cf cf_lrup_check_main.c)
@@ -260,4 +319,20 @@ if(BUILD_TESTING)
             -DDATA_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/data
             -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/math_cli.cmake)
   set_tests_properties(test_cfcert_math_cli PROPERTIES TIMEOUT 120)
+
+  # lrat_isa C glue CLI parity (cf_lrat_glue.c vs the C++ wrapper
+  # oracle): goldens, corrupt/truncated rejects, cube packages,
+  # stdin, usage/errors. Registered only when the lrat_isa target
+  # exists (root LRAT block, or the standalone branch above), so
+  # default-OFF builds carry no lrat test and stay unaffected.
+  if(TARGET lrat_isa)
+    add_test(NAME test_cfcert_lrat_cli
+      COMMAND ${CMAKE_COMMAND}
+              -DEXE=$<TARGET_FILE:lrat_isa>
+              -DDATA_DIR=${_cfcert_golden_dir}
+              -DFIXTURE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/data
+              -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/cfcert-lrat-cli-work
+              -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/lrat_cli.cmake)
+    set_tests_properties(test_cfcert_lrat_cli PROPERTIES TIMEOUT 120)
+  endif()
 endif()

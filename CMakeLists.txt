@@ -716,6 +716,14 @@ synsat_program(enumerate_witnesses tools/enumerate_witnesses.cpp)
 # lrat_isa_export.ll is kept byte-for-byte unchanged and compiled by clang, so
 # the target is opt-in:
 #   -DSYNSAT_BUILD_LRAT_ISA=ON -DSYNSAT_LRAT_ISA_CLANG=<path to clang.exe>
+# Phase 12: the wrapper is now the C17 glue in cfcert/cf_lrat_glue.c
+# (mmap CNF, fread_from_proof callback, --cube-lrup via the cfcert cube
+# flattener), linked against cfcert_lib instead of the C++ synsat_core.
+# The retained export copy used here lives in cfcert/lrat_isa/; the
+# certificates/lrat_isa/ copy stays untouched until the Phase 13
+# deletion. This block is the only lrat_isa executable target in the
+# root build (cfcert/CMakeLists.txt mirrors it for standalone cfcert
+# builds only).
 option(SYNSAT_BUILD_LRAT_ISA
   "Build the verified lrat_isa LRUP checker from its checked-in LLVM export" OFF)
 set(SYNSAT_LRAT_ISA_CLANG "" CACHE FILEPATH "clang used to compile the lrat_isa LLVM export")
@@ -726,6 +734,12 @@ if(SYNSAT_BUILD_LRAT_ISA)
   if(WIN32 AND NOT MSVC)
     message(FATAL_ERROR "the Windows lrat_isa target requires the MSVC ABI")
   endif()
+  if(NOT SYNSAT_CFULL)
+    message(FATAL_ERROR
+      "lrat_isa C glue requires SYNSAT_CFULL=ON (it links cfcert_lib, "
+      "added under SYNSAT_CFULL below; the C++ wrapper it replaces took "
+      "synsat_core instead)")
+  endif()
   if(NOT SYNSAT_LRAT_ISA_CLANG)
     find_program(SYNSAT_LRAT_ISA_CLANG_AUTO NAMES clang clang.exe)
     if(SYNSAT_LRAT_ISA_CLANG_AUTO)
@@ -735,7 +749,7 @@ if(SYNSAT_BUILD_LRAT_ISA)
   if(NOT SYNSAT_LRAT_ISA_CLANG OR NOT EXISTS "${SYNSAT_LRAT_ISA_CLANG}")
     message(FATAL_ERROR "SYNSAT_BUILD_LRAT_ISA needs clang: set SYNSAT_LRAT_ISA_CLANG")
   endif()
-  set(_lrat_isa_llvm "${CMAKE_CURRENT_SOURCE_DIR}/certificates/lrat_isa/lrat_isa_export.ll")
+  set(_lrat_isa_llvm "${CMAKE_CURRENT_SOURCE_DIR}/cfcert/lrat_isa/lrat_isa_export.ll")
   if(WIN32)
     set(_lrat_isa_object "${CMAKE_CURRENT_BINARY_DIR}/lrat_isa_export.obj")
     set(_lrat_isa_target --target=x86_64-pc-windows-msvc)
@@ -752,12 +766,27 @@ if(SYNSAT_BUILD_LRAT_ISA)
     VERBATIM)
   set_source_files_properties("${_lrat_isa_object}"
     PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
+  # C glue (Phase 12): cf_lrat_glue.c carries main() +
+  # fread_from_proof; lib_isabelle_llvm.c is the upstream pure-C
+  # runtime (its old .cpp wrapper existed only to compile it as C++);
+  # cfull/cf_tempfile.c is compiled in directly (the cube-mode
+  # exclusive temp proof), as cfcert's math-store test does. The
+  # cfcert_lib link is a forward reference: add_subdirectory(cfcert)
+  # below creates cfcert_lib under SYNSAT_CFULL.
   add_executable(lrat_isa
-    certificates/lrat_isa/main.cpp
-    certificates/lrat_isa/lib_isabelle_llvm.cpp
+    cfcert/cf_lrat_glue.c
+    cfcert/lrat_isa/lib_isabelle_llvm.c
+    cfull/cf_tempfile.c
     "${_lrat_isa_object}")
-  target_include_directories(lrat_isa PRIVATE certificates/lrat_isa)
-  target_link_libraries(lrat_isa PRIVATE synsat_core)
+  target_include_directories(lrat_isa PRIVATE
+    cfcert
+    cfcert/lrat_isa
+    cfull)
+  target_link_libraries(lrat_isa PRIVATE cfcert_lib)
+  target_compile_features(lrat_isa PRIVATE c_std_17)
+  target_compile_options(lrat_isa PRIVATE
+    $<$<COMPILE_LANG_AND_ID:C,MSVC>:/WX>
+    $<$<COMPILE_LANG_AND_ID:C,GNU,Clang,AppleClang>:-Werror>)
   # Links the clang-compiled .obj, which is not an LTO object.
   set_target_properties(lrat_isa PROPERTIES
     INTERPROCEDURAL_OPTIMIZATION FALSE)
