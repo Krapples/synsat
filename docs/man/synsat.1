@@ -5,277 +5,125 @@ synsat \- CDCL SAT solver with DRUP/LRUP proof certificates
 .B synsat
 [\fIOPTIONS\fR] [\fIFILE.cnf\fR]
 .br
-.B synsat --help
+.B synsat \-\-help
 .br
-.B synsat --version
+.B synsat \-\-version
 .SH DESCRIPTION
 .PP
 .B Note on which solver this page describes:
 the default
 .B synsat
-executable in a current build is the native C solver (\fBcfull/\fR), a
-plain CDCL solver that accepts only a subset of the options below and
-rejects the rest (proof, competitive, cube, inprocessing and
-\fB\-\-diagnose\fR options) with exit 2
-(\fBunsupported in cfull prototype:\fR \fIflag\fR). This page documents
-the opt\-in C++ solver, built only with
-\fBSYNSAT_CPP_SOLVER=ON\fR (or \fBbuild.ps1 \-CppSolver\fR) as
-.BR synsat_cpp ;
-the option list below is that solver's.
+executable in a current build is the native C solver (\fBcfull/\fR).
+This page documents that program. Of the 93 names in its option
+registry (cfull/cf_registry.h), 73 are accepted and implemented;
+the remaining 20 are listed under UNSUPPORTED FLAGS below and
+exit 2 with the message \fBunsupported in cfull prototype:\fR \fIflag\fR.
+The \fB\-\-help\fR text lists all 93 names unmarked; this page is
+the record of which names the built executable actually accepts.
+An opt\-in C++ solver can still be built as
+.BR synsat_cpp
+(\fBSYNSAT_CPP_SOLVER=ON\fR, or \fBbuild.ps1 \-CppSolver\fR); it
+implements the full option set, including the deferred flags
+above. Its \fB\-\-help\fR, \fB\-\-version\fR, and \fB\-\-print\-config\fR
+output match this program's byte\-for\-byte at the same
+configure\-time commit.
 .PP
 .B synsat
-reads a DIMACS CNF formula (from \fIFILE.cnf\fR, or standard input when no
-file is given) and prints a SAT\-SKELETON verdict line. The C++ solver
-can also, for UNSAT inputs, emit a
-machine\-checkable refutation proof in DRUP or LRUP format; the
-standalone
+reads a DIMACS CNF formula (from \fIFILE.cnf\fR, or standard
+input when no file is given) and prints a SAT\-skeleton verdict
+line (\fBs SATISFIABLE\fR with a \fBv\fR\-line model, \fBs UNSATISFIABLE\fR,
+or \fBs UNKNOWN\fR on a limit stop). Plain and gzip\-compressed input
+are accepted; .xz input is accepted only in builds configured
+with \fBSYNSAT_WITH_XZ\fR (liblzma) and is rejected with exit 2 in
+the default build. Only one input file is supported.
+.PP
+For UNSAT inputs the solver can record a machine\-checkable
+refutation proof (\fB\-\-proof\fR DRUP, \fB\-\-lrup\fR ASCII LRUP, or
+\fB\-\-lrup\-binary\fR); the standalone
 .BR drup_check (1)
 and
 .BR lrup_check (1)
-programs verify such proofs. The
-.B \-\-check\-proof " CNF PROOF"
-mode verifies a DRUP/LRUP proof \-\- and the Farkas certificates
-(\fBfarkas\fR / \fBfarkas\-staged\fR formats) that the competitive
-Farkas lane emits to a text \fB\-\-proof\fR/\fB\-\-lrup\fR file \-\-
-against a formula in\-process, prints a
-JSON verdict to stdout, and exits 0 when verified, 1 when rejected and
-2 on usage or I/O errors.
-Run the built executable's
+programs verify such proofs. Verifying a proof in\-process with
+\fB\-\-check\-proof\fR is not yet available in this build (see
+UNSUPPORTED FLAGS). Run the built executable's
 .B \-\-help
-for its authoritative option list
-(\fBsynsat_cpp \-\-help\fR for the option set documented here; the
-default C \fBsynsat \-\-help\fR lists its plain\-CDCL subset).
+for the usage synopsis; the option entries below follow the
+registry order.
 .SH OPTIONS
 ." Option entries are synchronized with the registry in
-." cdcl/synsat_options.hpp (tests/check_flag_parity.py asserts every
-." registry flag appears in --help, the shell completions, and this page).
-." Those entries describe the opt-in C++ solver (synsat_cpp); the
-." default C synsat.exe accepts only the plain-CDCL subset listed by
-." its own --help (cfull/cf_main.c) and exits 2 on the rest.
-." synsat_cpp --help is the authoritative short-form source here.
+." cfull/cf_registry.h (status CF_OPT_ACCEPTED/CF_OPT_DEFERRED).
+." tests/check_flag_parity.py asserts every registry flag has a
+." dedicated entry in this page. The generator for this
+." regeneration is kept in Temp (see the Phase 12 man report).
 .TP
-.BI \-\-proof " FILE"
-Write a DRUP proof of unsatisfiability to \fIFILE\fR.
-.TP
-.BI \-\-lrup " FILE"
-Write an ASCII LRUP proof to \fIFILE\fR.
-.TP
-.BI \-\-lrup\-binary " FILE"
-Write a binary LRUP proof to \fIFILE\fR.
-.TP
-.BI \-\-reduce " cadical|lbd|size|scope|tiered-lbd|kissat"
+.BI \-\-reduce "cadical|lbd|size|scope|tiered-lbd|kissat"
 Clause\-database reduction policy (default: cadical).
 .TP
-.BI \-\-restart " geometric|luby|dynamic-lbd"
-Restart policy.
+.BI \-\-reduce-interval "N"
+Learned\-clause reduction interval (default: 0, solver default).
 .TP
-.BI \-\-initial-polarity " positive|negative"
-Initial variable polarity.
+.BI \-\-reduce-increment "N"
+Reduction interval increment (default: 0, solver default).
+.TP
+.BI \-\-proof "FILE"
+Write a DRUP proof of unsatisfiability to FILE. Disables inprocessing; prefer \fB\-\-lrup\fR for proof runs. Combining with \fB\-\-xor\-gauss\fR is refused (exit 2): that transform supports only LRUP proofs.
+.TP
+.BI \-\-lrup "FILE"
+Write an ASCII LRUP proof to FILE. Keeps inprocessing; preferred over \fB\-\-proof\fR (DRUP) for proof runs.
+.TP
+.BI \-\-lrup-binary "FILE"
+Write a binary LRUP proof to FILE. Keeps inprocessing; preferred over \fB\-\-proof\fR (DRUP) for proof runs.
+.TP
+.BI \-\-restart "geometric|luby|dynamic-lbd"
+Restart policy (default: geometric).
+.TP
+.BI \-\-initial-polarity "positive|negative"
+Initial variable polarity (default: positive).
+.TP
+.BI \-\-initial-phases "FILE"
+Seed per\-variable saved phases from a strict Kissat\-model file (plain CDCL only; malformed files and model\-vs\-CNF size mismatches exit 2 without solving).
 .TP
 .B \-\-stats
 Print solver statistics.
 .TP
-.B \-\-stats\-json
-Emit one JSON statistics line to stderr (implies \-\-stats; also spelled
-.BR \-\-stats=json ).
-.TP
-.B \-\-print\-config
-Print the effective key=value configuration to stdout and exit 0 without
-solving.
-.TP
-.BI \-\-check\-proof " CNF PROOF"
-Verify the DRUP or LRUP proof in the second positional file against the
-CNF in the first; JSON verdict on stdout, exits 0 (verified), 1 (rejected)
-or 2 (usage/I/O error).
-.TP
-.B \-\-no\-model
-Suppress model (v\-line) output on satisfiable inputs.
-.TP
-.BI \-\-time\-limit " SECONDS"
-Stop after the given number of seconds and report UNKNOWN.
-.TP
-.B \-\-progress
-Force periodic progress updates on stderr. With a finite
-.B \-\-time\-limit
-they report budget consumption (not probability of solving); without a
-time limit they report elapsed time and counters. Updates are emitted at
-least five seconds apart after the initial update, with no ETA.
-.TP
-.B \-\-no\-progress
-Disable progress updates.
-By default updates are enabled only when stderr is a terminal and
-.B TERM
-is not
-.BR dumb .
-The
-.B SYNSAT_PROGRESS
-environment variable accepts
-.BR force ,
-.BR off ,
-or
-.BR auto ;
-the command-line options take precedence. Force-on mode is not suitable for
-benchmark timing. Set
-.B NO_COLOR
-to omit the progress-bar brackets.
-The callback reads counters on the solver thread and serializes reporter
-output across workers; this concurrency design is not a ThreadSanitizer
-result.
-.TP
-.BI \-\-seed " N"
-Random seed (required by \-\-cold\-restart\-interval). With a nonzero
-seed, parallel workers use distinct deterministic seeds; race winners can
-still vary with scheduling. Zero preserves the legacy behavior. Note: in
-the current Solver the seed perturbs search only through
-\-\-cold\-restart\-interval jitter; \-\-seed alone does not change a
-single-threaded trajectory.
-.TP
-.BI \-\-conflicts " N"
-Limit plain CDCL search to \fIN\fR conflicts (0 means unlimited). If the
-search stops at the limit without a verdict, it reports UNKNOWN. May be
-combined with a time limit; the first limit reached stops the search.
-Plain search only: a nonzero limit with \-\-cubes, \-\-competitive, any
-specialist flag or \-\-strategy cubes/competitive/auto is a usage error
-(exit 2, before any solving or \-\-print\-config output).
-.TP
-.B \-\-inprocess
-Enable probing, vivification, subsumption and elimination inprocessing;
-see also \-\-probe, \-\-vivify, \-\-subsume, \-\-eliminate and their
-\-\-no\-* counterparts.
-.TP
-.BI \-\-cubes " N"
-Cube\-and\-conquer search with \fIN\fR worker threads; certify with
-.BI \-\-cube\-lrup " FILE"
-instead of \-\-proof/\-\-lrup.
-.TP
-.B \-\-competitive
-Run the portfolio race: baseline CDCL lanes plus specialist lanes
-(xor\-gauss, feature/binary transforms), satsuma symmetry, kissat
-(factored, proof, and seed configurations), and the Farkas
-certificate lane when available. With a text
-.BI \-\-proof " FILE"
-or
-.BI \-\-lrup " FILE"
-request a verified Farkas certificate is written to that file (not
-DRUP/LRUP; stderr format line; SYNSAT_NO_FARKAS_CERT_RETAIN=1 restores
-the discard), and with an
-.BI \-\-lrup
-request the xor\-gauss specialist's self\-checked GF(2) builder proof
-is retained the same way (SYNSAT_NO_GF2_PROOF_RETAIN=1 restores the
-fencing). Equivalent to
-.BI \-\-strategy " competitive"
-(or "auto", which additionally prints the router shadow label), and
-to the bundle \-\-specialists \-\-iterative\-symmetry
-\-\-preprocess\-race \-\-sharing\-portfolio. Mutually exclusive with
-\-\-cubes.
-.TP
-.BI \-\-strategy " auto|cdcl|competitive|cubes|symmetry|feature\-transform|binary\-factor|xor\-gauss"
-Select search strategy. auto = competitive race plus router shadow
-label (observability only); cdcl = plain sequential CDCL (the
-default with no strategy flag); cubes = cube-and-conquer search.
-.TP
-.B \-\-certified
-Require a proof-backed emitted verdict (fences off unverified lanes;
-competitive UNSAT is re-solved with proof recording). Emits no proof
-file by itself; combine with \-\-proof/\-\-lrup for a file. Also spelled
-\-\-require\-proof (see below).
-.TP
-.B \-\-require-proof
-Alias of \-\-certified: same internal requirement, plus a reporting-only
-require_proof stats-json/print-config key. The guarantee is UNSAT-only:
-an UNSAT verdict is emitted only with a proof-backed trust tier,
-otherwise the run reports UNKNOWN (exit 0, stats-json
-require_proof_demoted:true, no proof file written). SAT is unchanged:
-a complete emitted model is proof-backed, while SAT with
-\-\-no\-model or a truncated model stays exit 10 unverified
-(model_emitted:false) \-\- require model_emitted:true in stats-json for
-a witness guarantee. A proof-backed tier does not by itself imply a
-proof file was recorded/emitted (verified Farkas/external lanes);
-combine with \-\-lrup/\-\-proof for a file, preferring \-\-lrup.
-.TP
-.B \-\-symmetry
-Preprocess with satsuma fix symmetry breaking (unverified UNSAT;
-proof options fence it off).
-.TP
-.B \-\-probe
-Enable probing inprocessing.
-.TP
-.B \-\-vivify
-Enable vivification inprocessing.
-.TP
-.B \-\-subsume
-Enable subsumption inprocessing.
-.TP
-.B \-\-eliminate
-Enable bounded variable elimination inprocessing.
-.TP
-.B \-\-shrink
-Enable learned\-clause shrinking.
-.TP
-.B \-\-help
-Print usage (including all strategy and cube options) and exit 0.
-.TP
-.B \-\-version
-Print the synsat version, git hash and build type, and exit 0.
-(The C++ solver prints the project version and the configure\-time git
-hash; the default C executable instead prints the hardcoded string
-\fBsynsat version 0.1.0 git unknown build unknown\fR.)
-.TP
-.BI \-\-reduce-interval " N"
-Learned\-clause reduction interval.
-.TP
-.BI \-\-reduce-increment " N"
-Reduction interval increment.
-.TP
-.BI \-\-lrup-binary " FILE"
-Write a binary LRUP proof to FILE.
-.TP
-.BI \-\-initial-phases " FILE"
-Seed per\-variable saved phases from a strict Kissat\-model file (plain CDCL only).
-.TP
 .B \-\-stats-json
-Emit one JSON statistics line to stderr; implies \-\-stats (also spelled \-\-stats=json).
+Emit one JSON statistics line to stderr (implies \fB\-\-stats\fR; also spelled \fB\-\-stats=json\fR). The JSON carries trust_tier (see TRUST TIERS below).
 .TP
 .B \-\-phase-timing
-Enable per\-phase ns timers (propagate_ns/minimize_ns/reduce_database_ns/garbage_collect_ns) in \-\-stats\-json for plain CDCL; default off, no search change.
+Enable per\-phase ns timers (propagate/minimize/reduce/GC) in \fB\-\-stats\-json\fR (plain CDCL only; default off).
+.TP
+.B \-\-progress
+Force periodic progress updates on stderr. With a finite \fB\-\-time\-limit\fR they report budget consumption (not probability of solving); without a time limit they report elapsed time and counters. The first update appears after about one second, later updates at least five seconds apart, with no ETA.
 .TP
 .B \-\-no-progress
-Disable progress updates.
+Disable progress updates. By default updates are enabled only when stderr is a terminal and TERM is not dumb; the SYNSAT_PROGRESS environment variable accepts force, off, or auto; the command\-line options take precedence. Force\-on mode is not suitable for benchmark timing. Set NO_COLOR to omit the progress\-bar brackets.
 .TP
 .B \-\-print-config
-Print effective key=value configuration to stdout and exit 0 without solving.
+Print the effective key=value configuration to stdout and exit 0 without solving.
 .TP
 .B \-\-diagnose
-Load the input and print a scout report (enc_* histogram, router fingerprint, AMO/XOR/Farkas detector counts) to stdout and exit 0 without solving.
+Load the input and print a scout report (vars/clauses/length histogram, router fingerprint tier label, and read\-only AMO/XOR/Farkas detector counts) to stdout and exit 0 without solving. Symmetry is not probed and \fB\-\-stats\-json\fR is ignored in this mode. Combining with \fB\-\-check\-proof\fR is refused with its own message (exit 2).
 .TP
 .B \-\-no-model
-Suppress model (v\-line) output on satisfiable inputs.
+Suppress model (v\-line) output on satisfiable inputs. The SAT verdict is then unverified (see TRUST TIERS).
 .TP
-.B \-\-check-proof
-Verify a DRUP/LRUP proof (\-\-check\-proof CNF PROOF); JSON verdict on stdout.
-Also verifies Farkas certificates (formats farkas/farkas\-staged) emitted
-by the competitive Farkas lane retain.
+.BI \-\-dump-transformed-cnf "FILE"
+Write the transformed CNF (\fB\-\-symmetry\fR/\fB\-\-feature\-transform\fR/\fB\-\-binary\-factor\fR).
 .TP
-.BI \-\-dump-transformed-cnf " FILE"
-Write the transformed CNF (\-\-symmetry/\-\-feature\-transform/\-\-binary\-factor).
+.BI \-\-binary-factor-gate "PCT"
+Admit binary\-factor only if binary\-clause reduction is >= PCT percent or it introduces >= 100 aux vars (0 = off; CLI default 5). Accepted and shown in \fB\-\-print\-config\fR; in this build the sequential branch does not gate on it (the gate applies in the competitive lane only).
 .TP
-.BI \-\-competitive-threads " N"
-Cap competitive lane threads (0 = auto).
-.TP
-.BI \-\-binary-factor-gate " PCT"
-Admit binary\-factor only if binary\-clause reduction is >= PCT percent or it introduces >= 100 aux vars (0 = off).
-.TP
-.B \-\-router-shadow
-Log the router fingerprint tier label (observability only).
+.BI \-\-strategy "auto|cdcl|competitive|cubes|symmetry|feature-transform|binary-factor|xor-gauss"
+Select search strategy. In this build only the values cdcl (plain sequential CDCL, the default), symmetry, feature\-transform, binary\-factor, and xor\-gauss are accepted; each of the latter four selects the corresponding sequential transform. The values auto, competitive, and cubes exit 2 (unsupported in cfull prototype: \-\-strategy VALUE).
 .TP
 .B \-\-no-modes
 Turn off focused/stable mode switching.
 .TP
 .B \-\-modes
-Enable focused/stable mode switching (VSIDS focused variant).
+Enable focused/stable mode switching (VSIDS focused variant; the default).
 .TP
 .B \-\-modes-vsids
-Enable mode switching with VSIDS focused variant.
+Enable mode switching with VSIDS focused variant (the default variant).
 .TP
 .B \-\-modes-vmtf
 Enable mode switching with VMTF focused variant.
@@ -284,85 +132,58 @@ Enable mode switching with VMTF focused variant.
 Enable stable\-mode\-only switching.
 .TP
 .B \-\-rephase-kissat
-Use Kissat\-style rephasing inside mode switching.
+Use Kissat\-style rephasing inside mode switching (stable\-only B,W,I,B,W,O schedule; default off = legacy B,O,B,I; inert with \fB\-\-no\-modes\fR).
 .TP
 .B \-\-no-rephase-kissat
-Use legacy rephasing (B,O,B,I).
+Use legacy rephasing (B,O,B,I; the default).
 .TP
 .B \-\-inprocess-anytime
 Run due inprocessing rounds without waiting for a restart.
 .TP
-.BI \-\-cold-restart-interval " K"
-Cold\-restart interval (requires \-\-seed > 0).
+.BI \-\-seed "N"
+Random seed (0 = legacy unseeded). A nonzero seed is required by \fB\-\-cold\-restart\-interval\fR; on its own the seed perturbs search only through cold\-restart jitter and does not change a single\-threaded trajectory.
+.TP
+.BI \-\-conflicts "N"
+Limit plain CDCL search to N conflicts (0 = unlimited, the default). If the search stops at the limit without a verdict it reports UNKNOWN. May be combined with a time limit; the first limit reached stops the search.
+.TP
+.BI \-\-cold-restart-interval "K"
+Cold\-restart interval (requires \fB\-\-seed\fR > 0).
 .TP
 .B \-\-stall-inprocess
 Enable stall inprocessing.
 .TP
-.BI \-\-time-limit " S"
-Stop after S seconds and report UNKNOWN.
+.BI \-\-time-limit "S"
+Stop after S seconds and report UNKNOWN (S must be positive).
+.TP
+.B \-\-symmetry
+Preprocess with satsuma fix symmetry breaking (unverified UNSAT). A proof request (\fB\-\-proof\fR/\fB\-\-lrup\fR/\fB\-\-lrup\-binary\fR) fences the sequential transform off and proof\-solves the original CNF instead. Requires an input file. See also \fB\-\-satsuma\fR, \fB\-\-symmetry\-limit\fR, and \fB\-\-dump\-transformed\-cnf\fR.
 .TP
 .B \-\-xor-gauss
-OR\-pair XOR GF(2) preprocessing (unverified except certified LRUP paths).
+OR\-pair XOR GF(2) preprocessing. Detects contiguous blocks equivalent to S1^S2^S3=c over ORs of variable pairs, eliminates them over GF(2), and refutes the formula if that system is inconsistent; UNSAT answers from the elimination then have no proof and print 'c UNVERIFIED'. With \fB\-\-lrup\fR/\fB\-\-lrup\-binary\fR a prim\-affine refutation is instead certified by a self\-checked LRUP resolution proof, and with \fB\-\-lrup\fR a super\-only refutation by a self\-checked DEFINE+GAUSS text certificate (\fB\-\-proof\fR with this flag is refused, exit 2); consistent systems fall through to the normal solve.
 .TP
 .B \-\-feature-transform
-Pair\-feature preprocessing rewrite (unverified; proof options fence it off).
+Pair\-feature preprocessing rewrite (unverified). Detects exact\-varset blocks (<=6 vars) factoring through pair features (XOR/OR/AND of variable pairs), rewrites them over fresh super\-variables, and solves the transformed CNF sequentially; UNSAT answers from the transform then have no proof against the original clauses and print 'c UNVERIFIED', so a proof request fences the transform off and proof\-solves the original CNF instead. Formulas with no factoring blocks fall through to the normal solve.
 .TP
 .B \-\-binary-factor
-Binary\-clause biclique factorization preprocessing (unverified; proof options fence it off).
+Binary\-clause biclique factorization preprocessing (unverified). Detects bicliques K_{k,m} in the binary\-clause graph, rewrites each block over a fresh divider variable, and solves the transformed CNF sequentially; UNSAT answers from the transform then have no proof against the original clauses and print 'c UNVERIFIED', so a proof request fences the transform off and proof\-solves the original CNF instead. Formulas with no factoring blocks fall through to the normal solve. See also \fB\-\-binary\-factor\-bound\fR and \fB\-\-binary\-factor\-gate\fR.
 .TP
-.BI \-\-binary-factor-bound " N"
-Apply \-\-binary\-factor only to blocks whose reduction (k\-1)m\-k exceeds N.
+.BI \-\-binary-factor-bound "N"
+Apply \fB\-\-binary\-factor\fR only to blocks whose reduction (k\-1)m\-k exceeds N (default 0).
 .TP
-.BI \-\-satsuma " PATH"
-Path to the external satsuma helper.
+.BI \-\-satsuma "PATH"
+Path to the external satsuma helper (default: satsuma next to this program, then $SYNSAT_SATSUMA, then PATH).
 .TP
-.BI \-\-kissat " PATH"
-Path to the external kissat helper (competitive lanes, \-\-kissat\-wrapper).
+.BI \-\-kissat "PATH"
+Path to the external kissat helper (default: kissat next to this program, then $SYNSAT_KISSAT, then PATH). Used by \fB\-\-kissat\-wrapper\fR in this build.
 .TP
 .B \-\-kissat-wrapper
-Sequential one\-core kissat wrapper mode.
+Sequential one\-core kissat wrapper mode: bounded slices run a xor\-gauss GF(2) attempt, a satsuma fix refutation\-only attempt, and a pair\-feature attempt, then stock kissat solves the original CNF with the remaining \fB\-\-time\-limit\fR budget; SAT models are verified, UNSAT is unverified. Slice budgets are set by SYNSAT_KWRAP_GF2_S (default 1.0s), SYNSAT_KWRAP_SATSUMA_S (0.5s), and SYNSAT_KWRAP_FEATURE_S (2.0s). Kissat unavailable falls through to plain sequential CDCL. This mode refuses \fB\-\-competitive\fR/\fB\-\-cubes\fR/\fB\-\-strategy\fR/\fB\-\-symmetry\fR/\fB\-\-xor\-gauss\fR/\fB\-\-feature\-transform\fR/\fB\-\-binary\-factor\fR/\fB\-\-conflicts\fR/\fB\-\-initial\-phases\fR and \fB\-\-proof\fR (use \fB\-\-lrup\fR/\fB\-\-lrup\-binary\fR instead).
 .TP
-.BI \-\-symmetry-limit " S"
-Symmetry preprocessing time limit in seconds.
-.TP
-.B \-\-specialists
-Run the competitive specialists lane.
-.TP
-.B \-\-iterative-symmetry
-Run the competitive iterative\-symmetry lane.
-.TP
-.B \-\-preprocess-race
-Run the competitive preprocess race (cascade).
-.TP
-.B \-\-sharing-portfolio
-Run the competitive sharing portfolio.
-.TP
-.BI \-\-cube-split-seconds " S"
-Minimum run time before a cube may be split.
-.TP
-.BI \-\-cube-depth " D"
-Maximum cube depth (1..40).
-.TP
-.BI \-\-cube-lookahead " K"
-Cube lookahead candidates (1..1024).
-.TP
-.BI \-\-cube-memory " GB"
-Process memory budget in GB (0 = automatic).
-.TP
-.B \-\-no-cube-share
-Disable cube worker clause sharing.
-.TP
-.B \-\-no-cube-root
-All cube workers take cubes (no whole\-formula root worker).
-.TP
-.B \-\-cube-inprocess
-Run inprocessing on cube workers too.
-.TP
-.BI \-\-cube-lrup " FILE"
-Write a binary cube LRUP package for UNSAT (needs \-\-cubes).
+.BI \-\-symmetry-limit "S"
+Symmetry preprocessing time limit in seconds (must be positive; default: a quarter of \fB\-\-time\-limit\fR, capped at 30s, else none).
 .TP
 .B \-\-blocking-literals
-Enable blocking literals (kept for old scripts).
+Enable blocking literals (the default; kept for old scripts).
 .TP
 .B \-\-no-blocking-literals
 Disable blocking literals.
@@ -373,11 +194,26 @@ Reuse the decision trail.
 .B \-\-no-arena-order
 Disable arena (watch) order.
 .TP
-.BI \-\-inprocess-interval " N"
-Inprocessing interval.
+.B \-\-inprocess
+Enable probing, vivification, subsumption and elimination inprocessing; see also \fB\-\-probe\fR, \fB\-\-vivify\fR, \fB\-\-subsume\fR, \fB\-\-eliminate\fR and their \fB\-\-no\-*\fR counterparts.
 .TP
-.BI \-\-eliminate-per-round " N"
+.BI \-\-inprocess-interval "N"
+Inprocessing interval (default: 0, solver default).
+.TP
+.B \-\-probe
+Enable probing inprocessing.
+.TP
+.B \-\-vivify
+Enable vivification inprocessing.
+.TP
+.B \-\-subsume
+Enable subsumption inprocessing.
+.TP
+.BI \-\-eliminate-per-round "N"
 Maximum variables eliminated per eliminate round (0 = no cap).
+.TP
+.B \-\-eliminate
+Enable bounded variable elimination inprocessing.
 .TP
 .B \-\-substitute
 Enable equivalent\-literal substitution inprocessing.
@@ -403,11 +239,11 @@ Use VMTF variable order.
 .B \-\-bump-reasons
 Bump reason clauses.
 .TP
+.B \-\-shrink
+Enable learned\-clause shrinking.
+.TP
 .B \-\-no-shrink
 Disable learned\-clause shrinking.
-.TP
-.B \-\-synthesis-branching
-Enable synthesis branching.
 .TP
 .B \-\-clause-subsumption
 Enable clause subsumption.
@@ -424,30 +260,139 @@ Enable the full binary strengthening pass (no limits).
 .B \-\-binary-strengthen-glucose
 Enable binary strengthening with Glucose limits (size 30, lbd 6).
 .TP
-.BI \-\-binary-strengthen-size " N"
+.BI \-\-binary-strengthen-size "N"
 Enable binary strengthening skipping clauses larger than N.
 .TP
-.BI \-\-binary-strengthen-lbd " N"
-Enable binary strengthening skipping clauses with lbd above N.
+.BI \-\-binary-strengthen-lbd "N"
+Enable binary strengthening skipping clauses with lbd above N (unlimited by default).
 .TP
-.BI \-\-binary-strengthen-budget " N"
-Enable binary strengthening with implication\-entry scan budget N per conflict.
+.BI \-\-binary-strengthen-budget "N"
+Enable binary strengthening with implication\-entry scan budget N per conflict (unlimited by default).
+.TP
+.B \-\-version
+Print the synsat version, git hash and build type (form: synsat version 0.10.0 git HASH build TYPE, with the hash and type from configure time) and exit 0.
+.TP
+.B \-\-help
+Print usage and exit 0. The usage text lists every registry flag name, including the deferred flags in UNSUPPORTED FLAGS below, which appear unmarked there but exit 2 in this build; this page records which names are actually accepted.
+.SH "UNSUPPORTED FLAGS"
+.PP
+The flags in this section are in the option registry and in
+\fB\-\-help\fR, but this build does not implement them: each exits 2
+with \fBunsupported in cfull prototype:\fR \fIflag\fR (for
+\fB\-\-strategy\fR, \fBunsupported in cfull prototype: \-\-strategy\fR \fIVALUE\fR
+for the values auto, competitive, and cubes). They are grouped
+by the phase that owns the implementation.
+.TP
+.B \-\-certified
+Require a proof\-backed emitted verdict (fences off unverified lanes; competitive UNSAT is re\-solved with proof recording). Deferred in this build (exit 2, Phase 12 proof\-wiring completion); request a proof file with \fB\-\-lrup\fR instead.
+.TP
+.B \-\-require-proof
+Alias of \fB\-\-certified\fR. Deferred in this build (exit 2, Phase 12 proof\-wiring completion).
+.TP
+.B \-\-check-proof
+Verify a DRUP/LRUP proof (--check-proof CNF PROOF); JSON verdict on stdout, exits 0 (verified), 1 (rejected), or 2 (usage/io error). Deferred in this build: a standalone \fB\-\-check\-proof\fR exits 2 (unsupported in cfull prototype: \-\-check\-proof); the in\-process checker dispatch is the Phase 12 completeness slice. Combining it with \fB\-\-diagnose\fR is refused with its own message (exit 2).
+.TP
+.BI \-\-competitive-threads "N"
+Cap competitive lane threads (0 = auto). Deferred in this build (exit 2, Phase 11 competitive portfolio).
+.TP
+.B \-\-router-shadow
+Log the router fingerprint tier label (observability only). Deferred in this build (exit 2, Phase 11 competitive portfolio).
+.TP
+.B \-\-specialists
+Run the competitive specialists lane. Deferred in this build (exit 2, Phase 11 competitive portfolio).
+.TP
+.B \-\-iterative-symmetry
+Run the competitive iterative\-symmetry lane. Deferred in this build (exit 2, Phase 11 competitive portfolio).
+.TP
+.B \-\-preprocess-race
+Run the competitive preprocess race (cascade). Deferred in this build (exit 2, Phase 11 competitive portfolio).
+.TP
+.B \-\-sharing-portfolio
+Run the competitive sharing portfolio. Deferred in this build (exit 2, Phase 11 competitive portfolio).
+.TP
+.B \-\-competitive
+Run all competitive strategies (specialists, iterative symmetry, preprocess race, sharing portfolio). Deferred in this build (exit 2, Phase 11 competitive portfolio).
+.TP
+.BI \-\-cubes "N"
+Cube\-and\-conquer search with N worker threads. Deferred in this build (exit 2, Phase 11 cube\-and\-conquer).
+.TP
+.BI \-\-cube-split-seconds "S"
+Minimum run time before a cube may be split. Deferred in this build (exit 2, Phase 11 cube\-and\-conquer).
+.TP
+.BI \-\-cube-depth "D"
+Maximum cube depth (1..40). Deferred in this build (exit 2, Phase 11 cube\-and\-conquer).
+.TP
+.BI \-\-cube-lookahead "K"
+Cube lookahead candidates (1..1024). Deferred in this build (exit 2, Phase 11 cube\-and\-conquer).
+.TP
+.BI \-\-cube-memory "GB"
+Process memory budget in GB (0 = automatic). Deferred in this build (exit 2, Phase 11 cube\-and\-conquer).
+.TP
+.B \-\-no-cube-share
+Disable cube worker clause sharing. Deferred in this build (exit 2, Phase 11 cube\-and\-conquer).
+.TP
+.B \-\-no-cube-root
+All cube workers take cubes (no whole\-formula root worker). Deferred in this build (exit 2, Phase 11 cube\-and\-conquer).
+.TP
+.B \-\-cube-inprocess
+Run inprocessing on cube workers too. Deferred in this build (exit 2, Phase 11 cube\-and\-conquer).
+.TP
+.BI \-\-cube-lrup "FILE"
+Write a binary cube LRUP package for UNSAT (needs \fB\-\-cubes\fR; check with lrat_isa \fB\-\-cube\-lrup\fR). Deferred in this build (exit 2, Phase 11 cube\-and\-conquer).
+.TP
+.B \-\-synthesis-branching
+Enable synthesis branching. Deferred in this program (exit 2); the synthesis program synsat_synth_c accepts it.
+.SH "TRUST TIERS"
+.PP
+Every run reports a trust tier in \fB\-\-stats\-json\fR
+(trust_tier) and, for unverified verdicts, prints a
+\fBc UNVERIFIED:\fR explanation line on stdout. The tiers are:
+.TP
+.B proof\-backed
+SAT with a complete emitted model, or UNSAT with a recorded
+proof (\fB\-\-proof\fR/\fB\-\-lrup\fR/\fB\-\-lrup\-binary\fR recording on any
+path that counts as recorded), or an xor\-gauss Tier\-C bound
+verified against the original formula.
+.TP
+.B unverified
+SAT with \fB\-\-no\-model\fR suppressing the model (or a model
+truncated at the variable cap), or UNSAT from a path whose
+rewrite has no proof against the original clauses
+(sequential \fB\-\-symmetry\fR/\fB\-\-feature\-transform\fR/\fB\-\-binary\-factor\fR
+refutations, xor\-gauss elimination without a certified LRUP
+builder, kissat\-wrapper kissat\-slice UNSAT), or UNSAT
+without proof recording and without \fB\-\-certified\fR/
+\fB\-\-require\-proof\fR (both deferred, see above).
+.TP
+.B unknown
+No verdict was reached (limit stop).
+.PP
+Proof recording is on only when a proof file is requested
+(\fB\-\-proof\fR/\fB\-\-lrup\fR/\fB\-\-lrup\-binary\fR); there is no file\-less
+internal recording path in this build, so a plain UNSAT answer
+without a proof file is unverified even though the same run
+with \fB\-\-lrup\fR would be proof\-backed. DRUP recording disables
+inprocessing; LRUP recording keeps it.
 .SH "EXIT STATUS"
 .TP
 .B 10
-Formula is satisfiable (a model is printed).
+Formula is satisfiable (a model is printed, unless \fB\-\-no\-model\fR).
 .TP
 .B 20
 Formula is unsatisfiable.
 .TP
 .B 0
-Unknown result (e.g. time limit), or a successful \-\-help/\-\-version.
-.TP
-.B 1
-Only from \-\-check\-proof mode: the proof was rejected.
+Unknown result (e.g. time or conflict limit), or a successful
+\fB\-\-help\fR/\fB\-\-version\fR/\fB\-\-print\-config\fR/\fB\-\-diagnose\fR.
 .TP
 .B 2
-Usage or input/output error.
+Usage or input/output error, including every unsupported flag
+in UNSUPPORTED FLAGS (message: unsupported in cfull
+prototype: flag) and unknown options.
+.PP
+Exit 1 (proof rejected) exists in the registry's \fB\-\-help\fR
+trailer for the deferred \fB\-\-check\-proof\fR mode only; it is not
+reachable in this build, where \fB\-\-check\-proof\fR exits 2.
 .SH SYNTHESIS
 See
 .BR synsat_synth (1)
@@ -456,7 +401,6 @@ certificate workflows).
 .SH "SEE ALSO"
 .BR drup_check (1),
 .BR lrup_check (1),
-.BR math_certificate (1),
 .BR synsat_synth (1)
 .PP
 Completion files are installed under share/synsat/completions (conventional
