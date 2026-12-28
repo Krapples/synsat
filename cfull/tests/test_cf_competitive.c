@@ -1,17 +1,45 @@
-/* test_cf_competitive.c - Phase 11A competitive portfolio tests:
+/* test_cf_competitive.c - Phase 11A+B competitive portfolio tests:
  * specialists (2-SAT/Horn), cascade race verdicts + model validity,
  * router shadow fingerprint fields/log, thread budget derivation,
  * --competitive-threads=1-style sequential equivalence on random
  * small CNFs vs brute force, and a time-limit UNKNOWN with lane
  * summaries. Detector-prologue log-order lives in
- * test_cf_detector_prologue.c. */
+ * test_cf_detector_prologue.c. Part B adds: sharing-portfolio verdict
+ * identity, solver clause export, binary/feature sequential
+ * specialists + race lanes, sequential Farkas lane, xor Tier-C and
+ * GF(2) builder retain, and the kissat factored/seed/proof lanes +
+ * proof preference over the deterministic fake helper. */
+#if !defined(_WIN32)
+#define _POSIX_C_SOURCE 200809L /* setenv/unsetenv under -std=c17 */
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(_WIN32)
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 
 #include "cf_competitive.h"
+#include "cf_kissat_wrapper.h" /* vendored-IPASIR availability (part B) */
 #include "cf_mt64.h"
 #include "cf_solver.h"
+
+#ifdef CF_FAKE_HELPER_EXE
+static char g_fake_helper[4096] = {0};
+#endif
+
+static void set_fake_env(const char* name, const char* value) {
+#if defined(_WIN32)
+  _putenv_s(name, value != NULL ? value : "");
+#else
+  if (value != NULL)
+    setenv(name, value, 1);
+  else
+    unsetenv(name);
+#endif
+}
 
 static int checks = 0, fails = 0;
 #define CHECK(cond, ...)                                       \
@@ -400,6 +428,345 @@ int main(void) {
     cf_competitive_result_free(&r);
     cf_cnf_formula_free(&f);
   }
+
+  /* ---- Phase 11B: sharing portfolio verdict identity ---- */
+  {
+    CfMt64 rng;
+    int trial;
+    cf_mt64_seed(&rng, 0x5EEDB00ULL);
+    for (trial = 0; trial < 8; trial++) {
+      CfCnfFormula f;
+      CfCompetitiveOptions opts;
+      CfCompetitiveResult r1, r2;
+      int32_t vars = 12;
+      int i;
+      cf_cnf_formula_init(&f);
+      for (i = 0; i < 50; i++) {
+        int32_t cl[3];
+        int j;
+        for (j = 0; j < 3; j++) {
+          int32_t v = 1 + (int32_t)(cf_mt64_next(&rng) % (uint64_t)vars);
+          cl[j] = (cf_mt64_next(&rng) & 1u) ? v : -v;
+        }
+        push_clause(&f, cl, 3);
+      }
+      memset(&opts, 0, sizeof(opts));
+      opts.cascade = true;
+      opts.sharing_portfolio = true;
+      opts.specialists = true;
+      opts.xor_gauss = true;
+      opts.feature_transform = true;
+      opts.binary_factor = true;
+      opts.max_threads = 4;
+      CHECK(run_competitive(&f, vars, &opts, &r1), "sharing run ok t%d", trial);
+      memset(&opts, 0, sizeof(opts));
+      opts.cascade = true;
+      opts.specialists = true;
+      opts.max_threads = 4;
+      CHECK(run_competitive(&f, vars, &opts, &r2), "no-sharing run ok t%d",
+            trial);
+      CHECK(r1.status == r2.status,
+            "sharing verdict identity t%d (%d vs %d)", trial, r1.status,
+            r2.status);
+      if (r1.status == CF_RESULT_SAT)
+        CHECK(cf_competitive_valid_model(&f, r1.model.data, r1.model.len, vars),
+              "sharing model valid t%d", trial);
+      cf_competitive_result_free(&r1);
+      cf_competitive_result_free(&r2);
+      cf_cnf_formula_free(&f);
+    }
+  }
+  /* Solver-level clause export (Phase 11B hook): a PHP solve with the
+   * upstream export window queues learned clauses for take. */
+  {
+    CfCnfFormula f;
+    CfSolver* s;
+    CfOptions base = cli_base();
+    CfExportedClause* batch = NULL;
+    size_t batch_len = 0, i;
+    int status;
+    build_php(&f, 6, 5);
+    s = cf_new();
+    CHECK(s != NULL, "export solver new");
+    CHECK(cf_configure(s, &base) == CF_OK, "export configure");
+    for (i = 0; i < f.len; i++)
+      cf_add_clause(s, f.clauses[i].data, f.clauses[i].len);
+    cf_set_clause_export(s, 30, 8);
+    cf_set_clause_export_window(s, 2, 1500);
+    status = cf_solve(s);
+    CHECK(status == CF_RESULT_UNSAT, "export php unsat %d", status);
+    CHECK(cf_take_exported_clauses(s, &batch, &batch_len),
+          "take_exported returns true");
+    CHECK(batch_len > 0, "exported clauses queued (%zu)", batch_len);
+    CHECK(s->stats.exported_clauses == batch_len,
+          "exported counter matches (%llu vs %zu)",
+          (unsigned long long)s->stats.exported_clauses, batch_len);
+    cf_free_exported_clauses(batch, batch_len);
+    cf_free(s);
+    cf_cnf_formula_free(&f);
+  }
+  /* Binary-factor sequential specialist (K23 SAT + UNSAT twins) */
+  {
+    CfCnfFormula f;
+    CfCompetitiveOptions opts;
+    CfCompetitiveResult r;
+    int i, j;
+    cf_cnf_formula_init(&f);
+    for (i = 0; i < 2; i++)
+      for (j = 0; j < 3; j++) {
+        int32_t cl[2] = {i + 1, 3 + j};
+        push_clause(&f, cl, 2);
+      }
+    memset(&opts, 0, sizeof(opts));
+    opts.binary_factor = true;
+    opts.binary_factor_gate_pct = 0;
+    CHECK(run_competitive(&f, 5, &opts, &r), "binfact seq sat run ok");
+    CHECK(r.status == CF_RESULT_SAT, "binfact seq sat %d (%s)", r.status,
+          r.method);
+    CHECK(strcmp(r.method, "binary-factor") == 0, "binfact method %s",
+          r.method);
+    CHECK(r.binary_factor_aux == 1, "binfact aux %zu", r.binary_factor_aux);
+    CHECK(cf_competitive_valid_model(&f, r.model.data, r.model.len, 5),
+          "binfact seq sat model valid");
+    cf_competitive_result_free(&r);
+    {
+      static const int32_t units[5] = {-1, -2, -3, -4, -5};
+      for (i = 0; i < 5; i++) push_clause(&f, &units[i], 1);
+    }
+    CHECK(run_competitive(&f, 5, &opts, &r), "binfact seq unsat run ok");
+    CHECK(r.status == CF_RESULT_UNSAT, "binfact seq unsat %d (%s)", r.status,
+          r.method);
+    CHECK(strcmp(r.method, "binary-factor") == 0, "binfact unsat method %s",
+          r.method);
+    cf_competitive_result_free(&r);
+    cf_cnf_formula_free(&f);
+  }
+  /* Feature-transform sequential specialist (planted XOR block) */
+  {
+    CfCnfFormula f;
+    CfCompetitiveOptions opts;
+    CfCompetitiveResult r;
+    int mask;
+    cf_cnf_formula_init(&f);
+    for (mask = 0; mask < 64; mask++) {
+      int code = 0, k, i;
+      int32_t cl[6];
+      for (k = 0; k < 3; k++) {
+        int a = (mask >> (2 * k)) & 1, b = (mask >> (2 * k + 1)) & 1;
+        if (a ^ b) code |= 1 << k;
+      }
+      if (code != 7) continue; /* forbid only feature pattern 111 */
+      for (i = 0; i < 6; i++)
+        cl[i] = ((mask >> i) & 1) ? -(i + 1) : (i + 1);
+      push_clause(&f, cl, 6);
+    }
+    memset(&opts, 0, sizeof(opts));
+    opts.feature_transform = true;
+    CHECK(run_competitive(&f, 6, &opts, &r), "feature seq sat run ok");
+    CHECK(r.status == CF_RESULT_SAT, "feature seq sat %d (%s)", r.status,
+          r.method);
+    CHECK(strcmp(r.method, "feature-transform") == 0, "feature method %s",
+          r.method);
+    CHECK(cf_competitive_valid_model(&f, r.model.data, r.model.len, 6),
+          "feature seq sat model valid");
+    cf_competitive_result_free(&r);
+    {
+      static const int32_t units[6] = {1, -2, 3, -4, 5, -6};
+      int i;
+      for (i = 0; i < 6; i++) push_clause(&f, &units[i], 1);
+    }
+    CHECK(run_competitive(&f, 6, &opts, &r), "feature seq unsat run ok");
+    CHECK(r.status == CF_RESULT_UNSAT, "feature seq unsat %d (%s)", r.status,
+          r.method);
+    CHECK(strcmp(r.method, "feature-transform") == 0,
+          "feature unsat method %s", r.method);
+    cf_competitive_result_free(&r);
+    cf_cnf_formula_free(&f);
+  }
+  /* Sequential Farkas lane (PHP 4,3 partition refutation) */
+  {
+    CfCnfFormula f;
+    CfCompetitiveOptions opts;
+    CfCompetitiveResult r;
+    char id[65] = "";
+    build_php(&f, 4, 3);
+    cf_cnf_formula_id_hex(&f, 12, id);
+    memset(&opts, 0, sizeof(opts));
+    opts.farkas_lane = true;
+    opts.farkas_formula_id_original = id;
+    CHECK(run_competitive(&f, 12, &opts, &r), "farkas seq run ok");
+    CHECK(r.status == CF_RESULT_UNSAT, "farkas seq unsat %d (%s)", r.status,
+          r.method);
+    CHECK(strcmp(r.method, "farkas-lane") == 0, "farkas method %s", r.method);
+    CHECK(r.farkas_verified, "farkas verified");
+    CHECK(strcmp(r.farkas_formula_id, id) == 0, "farkas id bound");
+    cf_competitive_result_free(&r);
+    cf_cnf_formula_free(&f);
+  }
+  /* Xor Tier-C + GF(2) builder retain (triangle prim system) */
+  {
+    static const int32_t tri[6][2] = {{1, 2}, {-1, -2}, {1, 3},
+                                      {-1, -3}, {2, 3}, {-2, -3}};
+    CfCnfFormula f;
+    CfCompetitiveOptions opts;
+    CfCompetitiveResult r;
+    char id[65] = "";
+    int i;
+    cf_cnf_formula_init(&f);
+    for (i = 0; i < 6; i++) push_clause(&f, tri[i], 2);
+    cf_cnf_formula_id_hex(&f, 3, id);
+    memset(&opts, 0, sizeof(opts));
+    opts.xor_gauss = true;
+    opts.gf2_formula_id_original = id;
+    CHECK(run_competitive(&f, 3, &opts, &r), "xor tierc run ok");
+    CHECK(r.status == CF_RESULT_UNSAT, "xor tierc unsat %d (%s)", r.status,
+          r.method);
+    CHECK(strcmp(r.method, "xor-gauss") == 0, "xor tierc method %s", r.method);
+    CHECK(r.gf2_verified, "xor tierc verified (reason %s)",
+          r.gf2_abstain_reason);
+    cf_competitive_result_free(&r);
+    memset(&opts, 0, sizeof(opts));
+    opts.xor_gauss = true;
+    opts.proof_requested = true;
+    opts.gf2_proof_mode = 1;
+    CHECK(run_competitive(&f, 3, &opts, &r), "xor retain run ok");
+    CHECK(r.status == CF_RESULT_UNSAT, "xor retain unsat %d (%s)", r.status,
+          r.method);
+    CHECK(r.gf2_proof_retained, "xor retain retained (failure %s)",
+          r.gf2_proof_failure);
+    CHECK(r.gf2_proof_inputs == 6, "xor retain inputs %zu",
+          r.gf2_proof_inputs);
+    cf_competitive_result_free(&r);
+    cf_cnf_formula_free(&f);
+  }
+#ifdef CF_FAKE_HELPER_EXE
+  /* Kissat lanes over the fake helper. The deterministic wins use a
+   * conflict-limit-1 base: every solver lane stops UNKNOWN after one
+   * conflict, leaving the external semantics to decide alone (PHP(4,3)
+   * is UNSAT with the canned binary DRUP proof in the fake helper;
+   * its preprocessing rounds cannot refute it either). */
+  {
+    CfCnfFormula f;
+    CfOptions base_lim = cli_base();
+    CfCompetitiveOptions opts;
+    CfCompetitiveResult r;
+    snprintf(g_fake_helper, sizeof(g_fake_helper), "%s", CF_FAKE_HELPER_EXE);
+    base_lim.conflict_limit = 1;
+    build_php(&f, 4, 3);
+
+    set_fake_env("CF_FAKE_KISSAT_MODE", "proof_unsat");
+    /* factored lane */
+    memset(&opts, 0, sizeof(opts));
+    opts.sharing_portfolio = true;
+    opts.kissat_lane = true;
+    opts.kissat_path = g_fake_helper;
+    opts.max_threads = 16;
+    cf_competitive_result_init(&r);
+    CHECK(cf_competitive_search(&f, 12, &opts, &base_lim, stderr, &r),
+          "kissat factored run ok");
+    CHECK(r.status == CF_RESULT_UNSAT, "kissat factored unsat %d (%s)",
+          r.status, r.method);
+    CHECK(strcmp(r.method, "kissat-lane") == 0, "kissat factored method %s",
+          r.method);
+    cf_competitive_result_free(&r);
+    /* seed lane */
+    memset(&opts, 0, sizeof(opts));
+    opts.sharing_portfolio = true;
+    opts.kissat_seed_lane = true;
+    opts.kissat_seed = 7;
+    opts.kissat_path = g_fake_helper;
+    opts.max_threads = 16;
+    cf_competitive_result_init(&r);
+    CHECK(cf_competitive_search(&f, 12, &opts, &base_lim, stderr, &r),
+          "kissat seed run ok");
+    CHECK(r.status == CF_RESULT_UNSAT, "kissat seed unsat %d (%s)", r.status,
+          r.method);
+    CHECK(strcmp(r.method, "kissat-seed-lane") == 0, "kissat seed method %s",
+          r.method);
+    CHECK(r.kissat_seed == 7, "kissat seed value %lld",
+          (long long)r.kissat_seed);
+    cf_competitive_result_free(&r);
+    /* proof lane verified in-lane */
+    memset(&opts, 0, sizeof(opts));
+    opts.sharing_portfolio = true;
+    opts.kissat_proof_lane = true;
+    opts.kissat_path = g_fake_helper;
+    opts.max_threads = 16;
+    cf_competitive_result_init(&r);
+    CHECK(cf_competitive_search(&f, 12, &opts, &base_lim, stderr, &r),
+          "kissat proof run ok");
+    CHECK(r.status == CF_RESULT_UNSAT, "kissat proof unsat %d (%s)", r.status,
+          r.method);
+    CHECK(strcmp(r.method, "kissat-proof-lane") == 0, "kissat proof method %s",
+          r.method);
+    CHECK(r.proof_verified, "kissat proof verified in-lane");
+    cf_competitive_result_free(&r);
+    /* proof lane retain mode: text carried, verified deferred */
+    opts.kissat_proof_retain_text = true;
+    cf_competitive_result_init(&r);
+    CHECK(cf_competitive_search(&f, 12, &opts, &base_lim, stderr, &r),
+          "kissat proof retain run ok");
+    CHECK(r.status == CF_RESULT_UNSAT, "kissat retain unsat %d (%s)", r.status,
+          r.method);
+    CHECK(!r.proof_verified, "kissat retain defers verification");
+    CHECK(r.proof_text != NULL && r.proof_text_len > 0,
+          "kissat retain text present (%zu)", r.proof_text_len);
+    cf_competitive_result_free(&r);
+    /* preference wait converts (factored sleeps 6s, proof 7s) */
+    set_fake_env("CF_FAKE_KISSAT_MODE", "pref_convert");
+    memset(&opts, 0, sizeof(opts));
+    opts.sharing_portfolio = true;
+    opts.kissat_lane = true;
+    opts.kissat_proof_lane = true;
+    opts.kissat_proof_preference = true;
+    opts.kissat_path = g_fake_helper;
+    opts.max_threads = 16;
+    opts.time_limit_seconds = 60;
+    cf_competitive_result_init(&r);
+    CHECK(cf_competitive_search(&f, 12, &opts, &base_lim, stderr, &r),
+          "kissat preference run ok");
+    CHECK(r.status == CF_RESULT_UNSAT, "kissat preference unsat %d (%s)",
+          r.status, r.method);
+    if (cf_kissat_wrapper_have_inprocess()) {
+      /* Vendored build: the factored lane takes the IPASIR in-process
+       * path (finite deadline present) and wins instantly, so the
+       * >=5s preference wait correctly never engages. */
+      CHECK(strcmp(r.method, "kissat-lane") == 0,
+            "kissat preference vendored factored method %s", r.method);
+    } else {
+      CHECK(strcmp(r.method, "kissat-proof-lane") == 0,
+            "kissat preference converted method %s", r.method);
+      CHECK(r.proof_verified, "kissat preference proof verified");
+      CHECK(r.kissat_pref_waited && r.kissat_pref_converted,
+            "kissat preference flags waited=%d converted=%d fell_back=%d",
+            (int)r.kissat_pref_waited, (int)r.kissat_pref_converted,
+            (int)r.kissat_pref_fell_back);
+    }
+    cf_competitive_result_free(&r);
+    set_fake_env("CF_FAKE_KISSAT_MODE", "");
+    set_fake_env("CF_FAKE_SATSUMA_MODE", "");
+    cf_cnf_formula_free(&f);
+  }
+  /* Satsuma lane verdict safety (fake identity fix) */
+  {
+    CfCnfFormula f;
+    CfCompetitiveOptions opts;
+    CfCompetitiveResult r;
+    build_dp(&f);
+    memset(&opts, 0, sizeof(opts));
+    opts.cascade = true;
+    opts.satsuma_lane = true;
+    opts.satsuma_path = g_fake_helper;
+    opts.max_threads = 8;
+    CHECK(run_competitive(&f, 4, &opts, &r), "satsuma lane run ok");
+    CHECK(r.status == CF_RESULT_SAT, "satsuma lane sat %d (%s)", r.status,
+          r.method);
+    CHECK(cf_competitive_valid_model(&f, r.model.data, r.model.len, 4),
+          "satsuma lane model valid");
+    cf_competitive_result_free(&r);
+    cf_cnf_formula_free(&f);
+  }
+#endif
 
   printf("test_cf_competitive: %d checks, %d failures\n", checks, fails);
   return fails != 0;

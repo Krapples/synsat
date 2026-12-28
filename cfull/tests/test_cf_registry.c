@@ -161,8 +161,8 @@ static void test_name_inventory(void) {
           "registry names differ from the parser inventory at %zu: %s vs %s",
           i, got[i], kExpectedNames[i]);
   /* cf_main.c accepted/deferred split pinned by the registry status. */
-  CHECK(accepted == 81, "accepted count %d != 81", accepted);
-  CHECK(deferred == 12, "deferred count %d != 12", deferred);
+  CHECK(accepted == 83, "accepted count %d != 83", accepted);
+  CHECK(deferred == 10, "deferred count %d != 10", deferred);
   CHECK(cf_registry_find("--inprocess") != NULL &&
             cf_registry_find("--inprocess")->status == CF_OPT_ACCEPTED,
         "--inprocess accepted (Phase 9)");
@@ -274,13 +274,12 @@ static void test_name_inventory(void) {
             cf_registry_find("--router-shadow")->status == CF_OPT_ACCEPTED,
         "--router-shadow accepted (Phase 11A)");
   CHECK(cf_registry_find("--sharing-portfolio") != NULL &&
-            cf_registry_find("--sharing-portfolio")->status ==
-                CF_OPT_DEFERRED,
-        "--sharing-portfolio deferred (Phase 11B)");
+            cf_registry_find("--sharing-portfolio")->status == CF_OPT_ACCEPTED,
+        "--sharing-portfolio accepted (Phase 11B)");
   CHECK(cf_registry_find("--iterative-symmetry") != NULL &&
             cf_registry_find("--iterative-symmetry")->status ==
-                CF_OPT_DEFERRED,
-        "--iterative-symmetry deferred (lane flag; set by --competitive)");
+                CF_OPT_ACCEPTED,
+        "--iterative-symmetry accepted (Phase 11B)");
   CHECK(cf_registry_find("--stats=json") == NULL,
         "--stats=json is an alias, not a registry entry");
   CHECK(cf_registry_find("--no-such-flag") == NULL, "unknown lookup NULL");

@@ -1,20 +1,28 @@
 /* cf_competitive.h - C port of cdcl/competitive_search.{hpp,cpp}
- * Phase 11 part A (framework + baseline/specialist/cascade lanes):
- * lane threads on cf_thread, thread-budget admission, atomic cancel
- * (stop-all/interrupt, first-finish-wins), per-lane CfSolver instances,
- * detector prologue ordering (baseline lanes launch BEFORE the
- * synchronous detectors; detector_seconds logged after them), 2-SAT/
- * Horn specialists, xor-gauss prologue verdict, feature/binary-factor
- * prologue DETECTS (transform lanes are Phase 11B), router
+ * Phase 11 parts A+B: lane threads on cf_thread, thread-budget
+ * admission, atomic cancel (stop-all/interrupt, first-finish-wins),
+ * per-lane CfSolver instances, detector prologue ordering (baseline
+ * lanes launch BEFORE the synchronous detectors; detector_seconds
+ * logged after them), 2-SAT/Horn specialists, xor-gauss prologue
+ * verdict (with Tier-C / LRUP-builder retain, part B), feature/
+ * binary-factor prologue detects feeding race LANES (part B), router
  * fingerprint/shadow (observability only), cascade lanes
  * (preprocessed-cdcl, original-cdcl, symmetry-preprocessed-cdcl,
  * reassigned-cdcl via local search + reduced formula).
  *
- * Deferred to Phase 11B (this header deliberately carries no fields
- * for them): sharing-portfolio live clause exchange, xor/feature/
- * binary-factor race LANES, satsuma lane, kissat factored/proof/seed
- * lanes + proof preference, farkas lane. Callers keep those flags
- * refused/documented at the CLI layer (cf_main.c).
+ * Part B adds: the sharing portfolio (portfolio-stable/original +
+ * portfolio-focused/alternate peers with live clause exchange through
+ * the cf_solver export/exchange hooks), the binary-factor (+inprocess
+ * experiment) and feature-transform race lanes with the upstream
+ * *_finish projection/repair semantics, the external satsuma lane,
+ * the kissat factored / seed / proof lanes (subprocess binary path;
+ * the factored lane additionally uses the vendored-IPASIR in-process
+ * path when compiled in and a finite deadline bounds it -- the seed
+ * and proof lanes always use the binary path, the proof lane because
+ * IPASIR has no proof sink) with the proof preference wait, and the
+ * partition/staged/weighted Farkas lane (present upstream; launched
+ * with the baselines, proof-eligible). Cube sharing / cube search
+ * remain Phase 11b, not this header.
  *
  * Concurrency contract: lanes run on cf_thread threads, each owning
  * one private CfSolver created and configured on the calling thread
@@ -43,11 +51,11 @@ typedef struct {
   bool specialists;          /* 2-SAT/Horn prologue specialist */
   bool iterative_symmetry;   /* sequential symmetry-preprocess path */
   bool cascade;              /* preprocess race (preprocessed lanes) */
-  bool sharing_portfolio;    /* Phase 11B: ignored in part A */
+  bool sharing_portfolio;    /* portfolio peers + live exchange */
   double time_limit_seconds; /* 0: none; <0 or >=1e9 is invalid */
   bool xor_gauss;            /* OR-pair XOR prologue specialist */
-  bool feature_transform;    /* pair-feature prologue detect (A) */
-  bool binary_factor;        /* binary-factor prologue detect (A) */
+  bool feature_transform;    /* pair-feature transform lane */
+  bool binary_factor;        /* binary-factor transform lane */
   int max_threads;           /* 0/negative: auto (hardware, else 4) */
   bool router_shadow;        /* fingerprint tier label only */
   bool proof_requested;      /* fences specialists + router ABSTAIN */
@@ -56,6 +64,27 @@ typedef struct {
   double binary_factor_gate_pct; /* CLI default 5; 0 admits all */
   bool elimsub_lane;         /* SYNSAT_EXPERIMENT_ELIMSUB_LANE */
   bool combo_lane;           /* SYNSAT_EXPERIMENT_COMBO_LANE */
+  /* Part B: external/helper lane wiring (all pointer fields may be
+   * NULL = unset; empty string == NULL). kissat_proof_preference is
+   * caller-set (upstream library default ON when both kissat lanes
+   * are enabled; the CLI wires it from the env kill switches). */
+  const char* satsuma_path;
+  bool satsuma_lane;
+  const char* kissat_path;
+  bool kissat_lane;
+  bool kissat_proof_lane;
+  const char* kissat_input_path; /* passthrough (see upstream contract) */
+  bool kissat_proof_preference;
+  bool kissat_seed_lane;
+  int64_t kissat_seed;           /* kissat range [0, 2147483647] */
+  bool kissat_proof_retain_text; /* caller-emission mode (256 MiB cap) */
+  bool kissat_proof_emit_eligible;
+  bool binary_factor_inprocess_lane; /* SYNSAT_EXPERIMENT_FACTOR_ELIM */
+  bool farkas_lane;
+  const char* farkas_formula_id_original; /* race-CNF id (65-byte hex) */
+  const char* gf2_formula_id_original;    /* race-CNF id for Tier-C */
+  bool farkas_retain_cert_text;
+  int gf2_proof_mode; /* 0 none, 1 LRUP text, 2 LRUP binary (builder retain) */
 } CfCompetitiveOptions;
 
 /* Per-lane work summary (upstream CompetitiveLaneSummary): outcome is
@@ -65,6 +94,11 @@ typedef struct {
   uint64_t conflicts;
   double wall_s;
   char outcome[16];
+  /* Satsuma telemetry (0 unless the satsuma lane loaded a formula). */
+  uint64_t satsuma_vars_before;
+  uint64_t satsuma_vars_after;
+  uint64_t satsuma_clauses_before;
+  uint64_t satsuma_clauses_after;
 } CfCompetitiveLaneSummary;
 
 typedef struct {
@@ -77,12 +111,49 @@ typedef struct {
   /* xor-gauss specialist outcome (method == "xor-gauss" only) */
   size_t xor_blocks, xor_super_vars, xor_rank;
   size_t xor_prim_blocks, xor_prim_vars, xor_prim_rank;
-  /* feature/binary detect values (winner-method fields upstream:
-   * set only when that lane won; part A reports the prologue detect
-   * only through the router aux/feat values and stderr logging) */
+  /* feature/binary lane values (set only when that lane won) */
   size_t feature_blocks, feature_supers;
   size_t binary_factor_aux, binary_factor_binary_before,
       binary_factor_binary_after;
+  /* Part B lane outcomes (set only on the corresponding win). */
+  bool proof_verified;        /* kissat-proof-lane verified UNSAT */
+  char* proof_text;           /* retained transcoded DRUP (owned) */
+  size_t proof_text_len;
+  bool kissat_pref_waited, kissat_pref_converted, kissat_pref_fell_back;
+  double kissat_pref_wait_seconds, kissat_pref_estimated_seconds;
+  char formula_id_solved[65]; /* transformed-CNF id of a transform lane */
+  int64_t kissat_seed;        /* set only for kissat-seed-lane wins */
+  bool farkas_verified, farkas_staged, farkas_weighted;
+  char farkas_formula_id[65];
+  char farkas_formula_id_original[65];
+  uint64_t farkas_cited, farkas_nnz;
+  int64_t farkas_margin;
+  double farkas_seconds;
+  char farkas_abstain_reason[256];
+  uint64_t farkas_abstain_n;
+  uint64_t farkas_rows, farkas_bits, farkas_eff_nnz, farkas_work;
+  char farkas_weighted_reason[256];
+  size_t farkas_weighted_coordinates;
+  uint64_t farkas_weighted_work;
+  char* farkas_cert_text;     /* retained certificate (owned) */
+  size_t farkas_cert_text_len;
+  char farkas_cert_format[16];
+  bool gf2_verified;
+  char gf2_formula_id[65];
+  char gf2_formula_id_original[65];
+  char gf2_system[8];
+  size_t gf2_dependency_size;
+  uint64_t gf2_work;
+  char gf2_abstain_reason[256];
+  bool gf2_proof_retained;
+  char gf2_proof_kind[8];     /* "prim" | "super" */
+  void* gf2_proof_log;        /* owned CfLrupLog* for prim retains */
+  size_t gf2_proof_inputs;
+  char* gf2_super_text;       /* owned DEFINE+GAUSS text for super */
+  size_t gf2_super_text_len;
+  char gf2_proof_failure[256];
+  uint64_t satsuma_vars_before, satsuma_vars_after;
+  uint64_t satsuma_clauses_before, satsuma_clauses_after;
   /* Router shadow label + fingerprint (empty/zero unless requested) */
   bool has_router;
   char router_strategy[16];

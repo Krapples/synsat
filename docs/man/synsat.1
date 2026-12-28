@@ -15,8 +15,8 @@ the default
 .B synsat
 executable in a current build is the native C solver (\fBcfull/\fR).
 This page documents that program. Of the 93 names in its option
-registry (cfull/cf_registry.h), 81 are accepted and implemented;
-the remaining 12 are listed under UNSUPPORTED FLAGS below and
+registry (cfull/cf_registry.h), 83 are accepted and implemented;
+the remaining 10 are listed under UNSUPPORTED FLAGS below and
 exit 2 with the message \fBunsupported in cfull prototype:\fR \fIflag\fR.
 The \fB\-\-help\fR text lists all 93 names unmarked; this page is
 the record of which names the built executable actually accepts.
@@ -201,11 +201,17 @@ Symmetry preprocessing time limit in seconds (must be positive; default: a quart
 .B \-\-specialists
 Run the competitive specialists lane: a binary formula is solved as 2\-SAT, otherwise as Horn; a specialist verdict ends the race early (formulas above 250000 variables skip the lane). Fenced off under a proof request (\fB\-\-proof\fR/\fB\-\-lrup\fR/\fB\-\-lrup\-binary\fR/\fB\-\-certified\fR) with a \fBc proof\-backed:\fR notice. Part of \fB\-\-competitive\fR.
 .TP
+.B \-\-iterative-symmetry
+Run the competitive iterative\-symmetry shape: with no race running, the formula is symmetry\-preprocessed (internal solver symmetry cuts) and solved on the reduced formula, falling back to a plain solve when the projected model fails validation; fenced off under a proof request. Part of \fB\-\-competitive\fR.
+.TP
 .B \-\-preprocess-race
 Run the competitive preprocess race (cascade): the preprocessed\-cdcl lane runs probe/vivify/subsume/eliminate inprocessing with the VMTF variant in the race. Part of \fB\-\-competitive\fR.
 .TP
+.B \-\-sharing-portfolio
+Run the competitive sharing portfolio: two peer lanes exchange short learned clauses live (exported clauses of at most 8 literals under an adaptive LBD window and a 1500\-literal exchange budget, exchanged every 256 conflicts; the shared queue is capped at 32768 clauses). Part of \fB\-\-competitive\fR.
+.TP
 .B \-\-competitive
-Run the competitive portfolio race (Phase 11A): baseline CDCL lanes race the specialist and cascade lanes under a common thread budget (see \fB\-\-competitive\-threads\fR), and the first lane to finish wins; SAT models are verified in\-lane. Sets the specialists, preprocess\-race, and iterative\-symmetry shapes internally. Explicit \fB\-\-xor\-gauss\fR/\fB\-\-feature\-transform\fR/\fB\-\-binary\-factor\fR, \fB\-\-kissat\-wrapper\fR, \fB\-\-conflicts\fR, and \fB\-\-initial\-phases\fR are refused with it (exit 2). Under a proof request (\fB\-\-proof\fR/\fB\-\-lrup\fR/\fB\-\-lrup\-binary\fR/\fB\-\-certified\fR) specialist lanes are fenced off and a competitive UNSAT winner is discarded and re\-solved sequentially with proof recording; SAT winners are used as\-is. The live sharing portfolio (\fB\-\-sharing\-portfolio\fR) and the satsuma/kissat/Farkas race lanes are not in this build (Phase 11B); \fB\-\-competitive\fR races without them. Equivalent to \fB\-\-strategy competitive\fR (or \fBauto\fR, which additionally logs the router shadow label).
+Run the competitive portfolio race (Phase 11A): baseline CDCL lanes race the specialist and cascade lanes under a common thread budget (see \fB\-\-competitive\-threads\fR), and the first lane to finish wins; SAT models are verified in\-lane. Sets the specialists, preprocess\-race, and iterative\-symmetry shapes internally. Explicit \fB\-\-xor\-gauss\fR/\fB\-\-feature\-transform\fR/\fB\-\-binary\-factor\fR, \fB\-\-kissat\-wrapper\fR, \fB\-\-conflicts\fR, and \fB\-\-initial\-phases\fR are refused with it (exit 2). Under a proof request (\fB\-\-proof\fR/\fB\-\-lrup\fR/\fB\-\-lrup\-binary\fR/\fB\-\-certified\fR) specialist lanes are fenced off and a competitive UNSAT winner is discarded and re\-solved sequentially with proof recording; SAT winners are used as\-is. The race also includes the live sharing portfolio (\fB\-\-sharing\-portfolio\fR), the xor\-gauss/feature/binary\-factor transform lanes, the satsuma lane, the kissat factored/seed/proof lanes (with proof preference), and the Farkas lane. Equivalent to \fB\-\-strategy competitive\fR (or \fBauto\fR, which additionally logs the router shadow label).
 .TP
 .B \-\-blocking-literals
 Enable blocking literals (the default; kept for old scripts).
@@ -307,12 +313,6 @@ with \fBunsupported in cfull prototype:\fR \fIflag\fR (for
 \fB\-\-strategy\fR, \fBunsupported in cfull prototype: \-\-strategy\fR \fIVALUE\fR
 for the value cubes). They are grouped
 by the phase that owns the implementation.
-.TP
-.B \-\-iterative-symmetry
-Run the competitive iterative\-symmetry lane. Deferred in this build (exit 2, Phase 11B); the sequential iterative\-symmetry shape is reached internally via \fB\-\-competitive\fR, but this CLI spelling exits 2.
-.TP
-.B \-\-sharing-portfolio
-Run the competitive sharing portfolio (live clause exchange). Deferred in this build (exit 2, Phase 11B); \fB\-\-competitive\fR races without the sharing pair.
 .TP
 .BI \-\-cubes "N"
 Cube\-and\-conquer search with N worker threads. Deferred in this build (exit 2, Phase 11 cube\-and\-conquer).

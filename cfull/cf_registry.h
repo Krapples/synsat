@@ -19,9 +19,9 @@
  * --dump-transformed-cnf/--kissat/--kissat-wrapper since Phase 10b,
  * --certified/--require-proof/--check-proof since Phase 12,
  * --competitive/--competitive-threads/--specialists/
- * --preprocess-race/--router-shadow since Phase 11A (sharing
- * portfolio, iterative-symmetry lane flag and cubes stay deferred),
- * 12 deferred exit-2).
+ * --preprocess-race/--router-shadow since Phase 11A,
+ * --sharing-portfolio/--iterative-symmetry since Phase 11B (cubes
+ * stay deferred), 10 deferred exit-2).
  * "--stats=json"
  * is an alias spelling of --stats-json, not a separate entry
  * (same convention as the C++ table).
@@ -744,7 +744,7 @@ static const CfOption cf_registry_table[CF_REGISTRY_COUNT] = {
         -1,
         "strategies",
         "--iterative-symmetry",
-        1, CF_OPT_DEFERRED},
+        1, CF_OPT_ACCEPTED},
     {
         "--preprocess-race", CF_ARG_NONE,
         "",
@@ -764,7 +764,7 @@ static const CfOption cf_registry_table[CF_REGISTRY_COUNT] = {
         -1,
         "strategies",
         "--sharing-portfolio",
-        3, CF_OPT_DEFERRED},
+        3, CF_OPT_ACCEPTED},
     {
         "--competitive", CF_ARG_NONE,
         "",

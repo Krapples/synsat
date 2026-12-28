@@ -43,7 +43,16 @@
 #include "cf_symmetry.h"
 #include "cf_tempfile.h"
 #include "cf_check_proof.h" /* Phase 12 --check-proof dispatch (cf_cnf.h too) */
-#include "cf_competitive.h" /* Phase 11A competitive portfolio */
+#include "cf_competitive.h" /* Phase 11 competitive portfolio */
+#include "cf_farkas.h"      /* Phase 11B farkas-lane cert recheck (cfcert) */
+#include "cf_lrup_log.h"    /* Phase 11B GF(2) retain emission */
+/* DRUP checker for retained kissat-proof rechecks: the exe target
+ * renames cf_check_drup to the cfull_lib cf_compdrup_* copy (see
+ * cfull/CMakeLists.txt); CfDrupStep collides with cf_solver.h's type. */
+#define CfDrupStep CfDrupStepView
+#include "cf_drup.h"
+#undef CfDrupStep
+#include "cf_lrup.h" /* cf_check_lrup{,_binary} (renamed cf_xgchk_* in exe) */
 
 /* Injected by CMake for --version (synsat_cfull target only, mirroring
  * cdcl/main.cpp); fallbacks keep cf_main.c buildable standalone. */
@@ -345,6 +354,59 @@ static bool cf_env_equals(const char* name, const char* expected) {
   free(value);
   return eq;
 }
+
+/* Existence probe for the upstream bogus-helper-path diagnostics
+ * (main.cpp:2926-2932, 2994-3001): fopen-for-read; directories open on
+ * POSIX but fail reads -- treat a successful fopen as existence here,
+ * matching std::filesystem::exists for regular paths. */
+static bool cf_path_exists(const char* path) {
+  FILE* f = NULL;
+#if defined(_WIN32)
+  if (fopen_s(&f, path, "rb") != 0) return false;
+#else
+  f = fopen(path, "rb");
+  if (f == NULL) return false;
+#endif
+  fclose(f);
+  return true;
+}
+
+/* Plain-DIMACS passthrough eligibility (main.cpp:538-565): no '%'
+ * byte anywhere, no gzip/xz magic, non-empty readable file. */
+static bool cf_is_plain_dimacs_passthrough(const char* path) {
+  FILE* f = NULL;
+  unsigned char magic[6] = {0};
+  size_t magic_count = 0;
+  bool ok = true;
+#if defined(_WIN32)
+  if (fopen_s(&f, path, "rb") != 0) return false;
+#else
+  f = fopen(path, "rb");
+  if (f == NULL) return false;
+#endif
+  for (;;) {
+    unsigned char buf[65536];
+    size_t got = fread(buf, 1, sizeof(buf), f);
+    if (got == 0) break;
+    if (memchr(buf, '%', got) != NULL) {
+      ok = false;
+      break;
+    }
+    if (magic_count < sizeof(magic)) {
+      size_t take = sizeof(magic) - magic_count;
+      if (take > got) take = got;
+      memcpy(magic + magic_count, buf, take);
+      magic_count += take;
+    }
+  }
+  if (ferror(f)) ok = false;
+  fclose(f);
+  if (!ok || magic_count == 0) return false;
+  if (magic_count == 6 && memcmp(magic, "\xfd\x37\x7a\x58\x5a\x00", 6) == 0)
+    return false;
+  if (magic_count >= 2 && magic[0] == 0x1f && magic[1] == 0x8b) return false;
+  return true;
+}
 static bool cf_stderr_is_terminal(void) {
 #if defined(_WIN32)
   return _isatty(_fileno(stderr)) != 0;
@@ -626,6 +688,192 @@ done:
   cf_free(repair);
   free(present);
   return rc;
+}
+
+/* ---- Phase 11B competitive retained-proof rechecks ---- */
+
+static bool cf_build_ccnf(const CfCnfFormula* f, int32_t declared, CfCnf* out) {
+  const int32_t** ptrs = NULL;
+  size_t* lens = NULL;
+  size_t i;
+  memset(out, 0, sizeof(*out));
+  if (f->len != 0) {
+    ptrs = (const int32_t**)malloc(f->len * sizeof(*ptrs));
+    lens = (size_t*)malloc(f->len * sizeof(*lens));
+    if (ptrs == NULL || lens == NULL) {
+      free(ptrs);
+      free(lens);
+      return false;
+    }
+  }
+  for (i = 0; i < f->len; i++) {
+    ptrs[i] = f->clauses[i].data;
+    lens[i] = f->clauses[i].len;
+  }
+  if (!cf_cnf_from_clauses(ptrs, lens, f->len, declared, out)) {
+    free(ptrs);
+    free(lens);
+    return false;
+  }
+  free(ptrs);
+  free(lens);
+  return true;
+}
+
+static bool cf_write_text_file(const char* path, const char* text, size_t len) {
+  FILE* f = NULL;
+  bool ok;
+#if defined(_WIN32)
+  if (fopen_s(&f, path, "wb") != 0) return false;
+#else
+  f = fopen(path, "wb");
+  if (f == NULL) return false;
+#endif
+  ok = len == 0 || fwrite(text, 1, len, f) == len;
+  if (fclose(f) != 0) ok = false;
+  return ok;
+}
+
+static char* cf_read_whole_file_main(const char* path, size_t* len_out) {
+  FILE* f = NULL;
+  char* buf = NULL;
+  size_t len = 0, cap = 0;
+  *len_out = 0;
+#if defined(_WIN32)
+  if (fopen_s(&f, path, "rb") != 0) return NULL;
+#else
+  f = fopen(path, "rb");
+  if (f == NULL) return NULL;
+#endif
+  for (;;) {
+    size_t got;
+    if (len + 65536 + 1 > cap) {
+      size_t ncap = cap != 0 ? cap * 2 : 65536;
+      char* next = (char*)realloc(buf, ncap);
+      if (next == NULL) {
+        free(buf);
+        fclose(f);
+        return NULL;
+      }
+      buf = next;
+      cap = ncap;
+    }
+    got = fread(buf + len, 1, cap - len - 1, f);
+    len += got;
+    if (got < cap - len - 1) break;
+  }
+  fclose(f);
+  if (buf == NULL) {
+    buf = (char*)malloc(1);
+    if (buf == NULL) return NULL;
+  }
+  buf[len] = '\0';
+  *len_out = len;
+  return buf;
+}
+
+/* DRUP-recheck a proof FILE*/ /* (written bytes) against the formula. */
+static bool cf_recheck_drup_file(const CfCnfFormula* f, int32_t declared,
+                                 const char* proof_path, size_t* lemmas_out,
+                                 size_t* failed_out, char* msg, size_t msg_cap) {
+  CfCnf ccnf;
+  FILE* pf = NULL;
+  CfDrupResult res;
+  bool ok = false;
+  if (lemmas_out != NULL) *lemmas_out = 0;
+  if (failed_out != NULL) *failed_out = 0;
+  if (!cf_build_ccnf(f, declared, &ccnf)) {
+    snprintf(msg, msg_cap, "out of memory");
+    return false;
+  }
+#if defined(_WIN32)
+  if (fopen_s(&pf, proof_path, "rb") != 0) pf = NULL;
+#else
+  pf = fopen(proof_path, "rb");
+#endif
+  if (pf == NULL) {
+    snprintf(msg, msg_cap, "cannot reopen written proof");
+    cf_cnf_free(&ccnf);
+    return false;
+  }
+  res = cf_check_drup(&ccnf, pf, CF_NO_DEADLINE);
+  fclose(pf);
+  if (lemmas_out != NULL) *lemmas_out = res.lemmas;
+  if (failed_out != NULL) *failed_out = res.failed_lemma;
+  snprintf(msg, msg_cap, "%s", res.message);
+  ok = res.ok && res.refuted;
+  cf_cnf_free(&ccnf);
+  return ok;
+}
+
+/* DRUP-recheck retained in-memory text via a tmpfile stream. */
+static bool cf_recheck_drup_text(const CfCnfFormula* f, int32_t declared,
+                                 const char* text, size_t len,
+                                 size_t* lemmas_out, size_t* failed_out,
+                                 char* msg, size_t msg_cap) {
+  CfCnf ccnf;
+  FILE* pf = tmpfile();
+  CfDrupResult res;
+  bool ok = false;
+  if (lemmas_out != NULL) *lemmas_out = 0;
+  if (failed_out != NULL) *failed_out = 0;
+  if (pf == NULL) {
+    snprintf(msg, msg_cap, "out of memory");
+    return false;
+  }
+  if (len != 0 && fwrite(text, 1, len, pf) != len) {
+    snprintf(msg, msg_cap, "out of memory");
+    fclose(pf);
+    return false;
+  }
+  rewind(pf);
+  if (!cf_build_ccnf(f, declared, &ccnf)) {
+    snprintf(msg, msg_cap, "out of memory");
+    fclose(pf);
+    return false;
+  }
+  res = cf_check_drup(&ccnf, pf, CF_NO_DEADLINE);
+  fclose(pf);
+  if (lemmas_out != NULL) *lemmas_out = res.lemmas;
+  if (failed_out != NULL) *failed_out = res.failed_lemma;
+  snprintf(msg, msg_cap, "%s", res.message);
+  ok = res.ok && res.refuted;
+  cf_cnf_free(&ccnf);
+  return ok;
+}
+
+/* LRUP-recheck a written proof file (gf2 retain acceptance). */
+static bool cf_recheck_lrup_file(const CfCnfFormula* f, int32_t declared,
+                                 const char* proof_path, bool binary,
+                                 size_t* lemmas_out, char* msg,
+                                 size_t msg_cap) {
+  CfCnf ccnf;
+  FILE* pf = NULL;
+  CfLrupResult res;
+  bool ok = false;
+  if (lemmas_out != NULL) *lemmas_out = 0;
+  if (!cf_build_ccnf(f, declared, &ccnf)) {
+    snprintf(msg, msg_cap, "out of memory");
+    return false;
+  }
+#if defined(_WIN32)
+  if (fopen_s(&pf, proof_path, "rb") != 0) pf = NULL;
+#else
+  pf = fopen(proof_path, "rb");
+#endif
+  if (pf == NULL) {
+    snprintf(msg, msg_cap, "cannot reopen written proof");
+    cf_cnf_free(&ccnf);
+    return false;
+  }
+  res = binary ? cf_check_lrup_binary(&ccnf, pf, NULL, 0)
+               : cf_check_lrup(&ccnf, pf, NULL, 0, CF_NO_DEADLINE);
+  fclose(pf);
+  if (lemmas_out != NULL) *lemmas_out = res.lemmas;
+  snprintf(msg, msg_cap, "%s", res.message);
+  ok = res.ok && res.refuted;
+  cf_cnf_free(&ccnf);
+  return ok;
 }
 
 /* json_escape (main.cpp:144-168) for the diagnose input display. */
@@ -972,7 +1220,12 @@ static void cf_print_config(const char* input_path, const CfOptions* opt,
                             bool certified_mode, bool require_proof_mode,
                             bool comp_any, bool comp_specialists,
                             bool comp_iterative, bool comp_cascade,
-                            bool comp_xor, bool comp_feature, bool comp_binary,
+                            bool comp_sharing, bool comp_xor, bool comp_feature,
+                            bool comp_binary, bool satsuma_lane_preview,
+                            bool kissat_lane_preview,
+                            bool kissat_proof_lane_preview,
+                            bool kissat_seed_lane_preview,
+                            bool kissat_pref_preview,
                             int comp_threads, bool router_on) {
   const char* reduce_name =
       opt->reduce_policy == CF_RED_LBD          ? "lbd"
@@ -1087,21 +1340,24 @@ static void cf_print_config(const char* input_path, const CfOptions* opt,
   printf("competitive_iterative_symmetry=%s\n", cf_bool_str(comp_iterative));
   printf("competitive_cascade=%s\n", cf_bool_str(comp_cascade));
   printf("competitive_preprocess_race=%s\n", cf_bool_str(comp_cascade));
-  printf("competitive_sharing_portfolio=false\n");
+  printf("competitive_sharing_portfolio=%s\n", cf_bool_str(comp_sharing));
   printf("competitive_xor_gauss=%s\n", cf_bool_str(comp_xor));
   printf("competitive_feature_transform=%s\n", cf_bool_str(comp_feature));
   printf("competitive_binary_factor=%s\n", cf_bool_str(comp_binary));
-  printf("competitive_satsuma_lane=false\n");
+  printf("competitive_satsuma_lane=%s\n", cf_bool_str(satsuma_lane_preview));
   printf("competitive_satsuma_path=%s\n", satsuma_path);
-  printf("competitive_kissat_lane=false\n");
+  printf("competitive_kissat_lane=%s\n", cf_bool_str(kissat_lane_preview));
   printf("competitive_kissat_path=%s\n", kissat_path);
-  printf("competitive_kissat_proof_lane=false\n");
+  printf("competitive_kissat_proof_lane=%s\n",
+         cf_bool_str(kissat_proof_lane_preview));
   printf("competitive_kissat_proof_path=%s\n", kissat_path);
-  printf("competitive_kissat_seed_lane=false\n");
+  printf("competitive_kissat_seed_lane=%s\n",
+         cf_bool_str(kissat_seed_lane_preview));
   printf("competitive_kissat_seed_path=%s\n", kissat_path);
   printf("competitive_kissat_seed=%s\n",
          (seed_raw != NULL && seed_raw[0] != '\0') ? seed_raw : "1");
-  printf("competitive_kissat_proof_preference=false\n");
+  printf("competitive_kissat_proof_preference=%s\n",
+         cf_bool_str(kissat_pref_preview));
   printf("kissat_wrapper=%s\n", cf_bool_str(kissat_wrapper));
   printf("kissat_wrapper_path=%s\n", kissat_path);
   snprintf(double_buf, sizeof(double_buf), "%.15g", kwrap_gf2_slice);
@@ -1457,12 +1713,11 @@ int main(int argc, char** argv) {
   double symmetry_limit = 0;         /* --symmetry-limit S (0: default) */
   const char* dump_transformed_cnf_path = NULL; /* --dump-transformed-cnf FILE */
   /* Competitive portfolio (main.cpp CompetitiveSearchOptions wiring,
-   * Phase 11A): --sharing-portfolio stays deferred exit-2 (Phase 11B),
-   * so comp_sharing is never set here; --competitive sets every part-A
-   * lane flag (sharing excluded, documented divergence). */
+   * Phase 11A+B): --competitive sets every lane flag including sharing. */
   bool comp_specialists = false;
   bool comp_iterative = false;
   bool comp_cascade = false;
+  bool comp_sharing = false;
   bool comp_xor = false;
   bool comp_feature = false;
   bool comp_binary = false;
@@ -1841,17 +2096,24 @@ int main(int argc, char** argv) {
     } else if (strcmp(arg, "--specialists") == 0) {
       /* main.cpp:1750-1751 */
       comp_specialists = true;
+    } else if (strcmp(arg, "--iterative-symmetry") == 0) {
+      /* main.cpp:1752-1753 */
+      comp_iterative = true;
     } else if (strcmp(arg, "--preprocess-race") == 0) {
       /* main.cpp:1754-1755 */
       comp_cascade = true;
+    } else if (strcmp(arg, "--sharing-portfolio") == 0) {
+      /* main.cpp:1756-1757 */
+      comp_sharing = true;
     } else if (strcmp(arg, "--competitive") == 0) {
-      /* main.cpp:1758-1763 (part A: sharing portfolio excluded --
-       * --sharing-portfolio itself stays deferred, Phase 11B). The
-       * reset also preserves a --competitive-threads seen so far via
-       * comp_threads_arg, exactly as upstream. */
+      /* main.cpp:1758-1763: {specialists, iterative, cascade, sharing}
+       * + xor/feature/binary. The reset also preserves a
+       * --competitive-threads seen so far via comp_threads_arg,
+       * exactly as upstream. */
       comp_specialists = true;
       comp_iterative = true;
       comp_cascade = true;
+      comp_sharing = true;
       comp_xor = true;
       comp_feature = true;
       comp_binary = true;
@@ -1920,13 +2182,15 @@ int main(int argc, char** argv) {
    * Explicit specialist flags force the router off (upstream:
    * explicit_specialist covers cubes too, deferred here). Only the
    * shadow label exists: tiers are logged, never acted on. */
-  bool any_competitive = comp_specialists || comp_iterative || comp_cascade;
+  bool any_competitive =
+      comp_specialists || comp_iterative || comp_cascade || comp_sharing;
   if (strategy_arg != NULL) {
     if (strcmp(strategy_arg, "auto") == 0 ||
         strcmp(strategy_arg, "competitive") == 0) {
       comp_specialists = true;
       comp_iterative = true;
       comp_cascade = true;
+      comp_sharing = true;
       comp_xor = true;
       comp_feature = true;
       comp_binary = true;
@@ -1934,11 +2198,13 @@ int main(int argc, char** argv) {
       comp_specialists = false;
       comp_iterative = false;
       comp_cascade = false;
+      comp_sharing = false;
       comp_xor = false;
       comp_feature = false;
       comp_binary = false;
     }
-    any_competitive = comp_specialists || comp_iterative || comp_cascade;
+    any_competitive =
+        comp_specialists || comp_iterative || comp_cascade || comp_sharing;
   }
   {
     bool explicit_specialist =
@@ -1955,6 +2221,61 @@ int main(int argc, char** argv) {
          (strategy_arg != NULL && strcmp(strategy_arg, "auto") == 0)) &&
         !explicit_specialist && !strategy_blocks_router;
   }
+
+  /* Auto external/detector lanes (main.cpp:1954-2087, Phase 11B):
+   * a competitive race auto-requests the satsuma lane (unless killed
+   * or explicit --symmetry), the three kissat lanes (independent kill
+   * switches; seed value parsed from SYNSAT_KISSAT_SEED), the proof
+   * preference, and the Farkas lane (default ON in competitive).
+   * Banners print here (pre --print-config) exactly where upstream
+   * prints the elimsub/bin-inprocess/farkas ones. */
+  const bool competitive_race = any_competitive;
+  const bool satsuma_lane_killed = cf_env_equals("SYNSAT_NO_SATSUMA_LANE", "1") ||
+                                   cf_env_equals("SYNSAT_EXPERIMENT_NO_SATSUMA_LANE", "1");
+  const bool auto_satsuma_lane =
+      !symmetry && competitive_race && !satsuma_lane_killed;
+  const bool kissat_lane_killed = cf_env_equals("SYNSAT_NO_KISSAT_LANE", "1") ||
+                                  cf_env_equals("SYNSAT_EXPERIMENT_NO_KISSAT_LANE", "1");
+  const bool auto_kissat_lane = competitive_race && !kissat_lane_killed;
+  const bool kissat_proof_lane_killed =
+      cf_env_equals("SYNSAT_NO_KISSAT_PROOF_LANE", "1") ||
+      cf_env_equals("SYNSAT_EXPERIMENT_NO_KISSAT_PROOF_LANE", "1");
+  const bool auto_kissat_proof_lane =
+      competitive_race && !kissat_proof_lane_killed;
+  const bool kissat_seed_lane_killed =
+      cf_env_equals("SYNSAT_NO_KISSAT_SEED_LANE", "1") ||
+      cf_env_equals("SYNSAT_EXPERIMENT_NO_KISSAT_SEED_LANE", "1");
+  const char* kissat_seed_raw = getenv("SYNSAT_KISSAT_SEED");
+  bool kissat_seed_valid = true;
+  long long kissat_seed_env = 1;
+  if (kissat_seed_raw != NULL && kissat_seed_raw[0] != '\0') {
+    char* seed_end = NULL;
+    long long parsed = strtoll(kissat_seed_raw, &seed_end, 10);
+    if (seed_end == kissat_seed_raw || *seed_end != '\0' || parsed < 0 ||
+        parsed > 2147483647LL) {
+      kissat_seed_valid = false;
+    } else {
+      kissat_seed_env = parsed;
+    }
+  }
+  const bool auto_kissat_seed_lane =
+      competitive_race && !kissat_seed_lane_killed && kissat_seed_valid;
+  const bool kissat_proof_preference_killed =
+      cf_env_equals("SYNSAT_NO_KISSAT_PROOF_PREFERENCE", "1") ||
+      cf_env_equals("SYNSAT_EXPERIMENT_NO_KISSAT_PROOF_PREFERENCE", "1");
+  const bool farkas_lane_default =
+      !cf_env_equals("SYNSAT_NO_FARKAS_LANE", "1");
+  if (cf_env_equals("SYNSAT_EXPERIMENT_FACTOR_ELIM", "1"))
+    fprintf(stderr,
+            "c binary-factor-inprocess lane enabled "
+            "(SYNSAT_EXPERIMENT_FACTOR_ELIM=1)\n");
+  if (cf_env_equals("SYNSAT_EXPERIMENT_ELIMSUB_LANE", "1"))
+    fprintf(stderr,
+            "c elimsub-cdcl lane enabled (SYNSAT_EXPERIMENT_ELIMSUB_LANE=1)\n");
+  if (farkas_lane_default && competitive_race)
+    fprintf(stderr,
+            "c farkas-lane enabled (competitive default; "
+            "SYNSAT_NO_FARKAS_LANE=1 kills)\n");
 
   /* --check-proof standalone dispatch (main.cpp:2142-2301): runs
    * after --diagnose and before --print-config / proof-conflict /
@@ -2036,7 +2357,14 @@ int main(int argc, char** argv) {
      * still mirrors upstream). */
     bool symmetry_preview =
         symmetry &&
-        !((proof_path != NULL || lrup_path != NULL || certified) && !comp_cascade);
+        !((proof_path != NULL || lrup_path != NULL || certified) &&
+          !(comp_cascade || comp_sharing));
+    const bool satsuma_lane_preview =
+        ((symmetry && (comp_cascade || comp_sharing)) || auto_satsuma_lane) &&
+        proof_path == NULL && lrup_path == NULL && !certified;
+    const bool kissat_pref_preview = auto_kissat_lane &&
+                                     auto_kissat_proof_lane &&
+                                     !kissat_proof_preference_killed;
     bool feature_transform_preview =
         feature_transform && proof_path == NULL && lrup_path == NULL && !certified;
     bool binary_factor_preview =
@@ -2050,8 +2378,10 @@ int main(int argc, char** argv) {
                     kwrap_gf2_proof, kwrap_satsuma_slice, kwrap_feature_slice,
                     dump_transformed_cnf_path, certified, require_proof,
                     any_competitive, comp_specialists, comp_iterative,
-                    comp_cascade, comp_xor, comp_feature, comp_binary,
-                    comp_threads_arg, comp_router_shadow);
+                    comp_cascade, comp_sharing, comp_xor, comp_feature,
+                    comp_binary, satsuma_lane_preview, auto_kissat_lane,
+                    auto_kissat_proof_lane, auto_kissat_seed_lane,
+                    kissat_pref_preview, comp_threads_arg, comp_router_shadow);
     free(initial_phases);
     return 0;
   }
@@ -2081,18 +2411,10 @@ int main(int argc, char** argv) {
     return 2;
   }
 
-  /* --symmetry with a competitive race is the satsuma-LANE shape
-   * upstream (concurrent lane, proof-ineligible). That lane is Phase
-   * 11B; part A refuses the combination explicitly instead of silently
-   * dropping the lane (upstream has no refusal text here -- this
-   * deferred message is a part-A divergence, documented). */
-  if (symmetry && any_competitive) {
-    fprintf(stderr,
-            "synsat: --symmetry with a competitive race needs the satsuma "
-            "lane (Phase 11B, unsupported in cfull prototype)\n");
-    free(initial_phases);
-    return 2;
-  }
+  /* --symmetry with a cascade/sharing race is the satsuma-LANE shape
+   * upstream (Phase 11B): the sequential rewrite below is skipped and
+   * the lane wiring further down hands the resolved satsuma path to
+   * the race (proof-ineligible; proof options disable the lane). */
 
   /* --kissat-wrapper fencing (main.cpp:2551-2585): sequential
    * one-core mode; competing selectors refused up front. The
@@ -2209,10 +2531,12 @@ int main(int argc, char** argv) {
     }
     /* Sequential --symmetry fence (main.cpp:2689-2693): the satsuma
      * rewrite adds clauses with no proof against the original, so a
-     * proof request or --certified fences the sequential shape off
-     * (the competitive satsuma-lane shape is Phase 11;
-     * --competitive stays deferred). */
-    if (symmetry && (proof_path != NULL || lrup_path != NULL || certified)) {
+     * proof request or --certified fences the sequential shape off.
+     * The competitive satsuma-lane shape (cascade/sharing race) is
+     * not fenced here; the lane itself is disabled by proof options
+     * at wiring time below. */
+    if (symmetry && !(comp_cascade || comp_sharing) &&
+        (proof_path != NULL || lrup_path != NULL || certified)) {
       symmetry = false;
       fprintf(stderr,
               "%s--symmetry (sequential) fenced off (no proof "
@@ -2235,7 +2559,12 @@ int main(int argc, char** argv) {
   CfSatsumaFixResult symmetry_run;
   char satsuma_resolved_path_buf[1024] = "";
   cf_satsuma_fix_result_init(&symmetry_run);
-  if (symmetry) {
+  /* Competitive satsuma-lane shape (main.cpp:2771-2781): with a
+   * cascade/sharing race, --symmetry (and the auto lane) run as a
+   * concurrent lane instead of preprocessing sequentially. */
+  const bool satsuma_as_lane =
+      (symmetry && (comp_cascade || comp_sharing)) || auto_satsuma_lane;
+  if (symmetry && !satsuma_as_lane) {
     if (input_path == NULL) {
       fprintf(stderr, "--symmetry needs an input file\n");
       free(initial_phases);
@@ -2298,6 +2627,104 @@ int main(int argc, char** argv) {
             "c gf2-proof retain enabled (--lrup requested; "
             "SYNSAT_NO_GF2_PROOF_RETAIN=1 kills)\n");
   }
+  if (cf_env_equals("SYNSAT_EXPERIMENT_COMBO_LANE", "1"))
+    fprintf(stderr,
+            "c combo-lane enabled (SYNSAT_EXPERIMENT_COMBO_LANE=1): "
+            "preprocessed-cdcl lane = FLAG-ABL combo (modes-vmtf "
+            "reuse-trail bump-reasons inprocess substitute)\n");
+
+  /* Satsuma/kissat lane wiring (main.cpp:2916-3056, Phase 11B):
+   * resolve helpers once (satsuma beside-exe/$SYNSAT_SATSUMA/PATH;
+   * kissat likewise), emit deterministic bogus-path diagnostics and
+   * the requested/disabled banners. The competitive branch below
+   * consumes satsuma_lane_wired/kissat_*_wired. */
+  const bool proof_backed_required_w =
+      proof_path != NULL || lrup_path != NULL || certified;
+  char satsuma_lane_path_buf[1024] = "";
+  bool satsuma_lane_wired = false;
+  char kissat_lane_path_buf[1024] = "";
+  bool kissat_lane_wired = false, kissat_proof_lane_wired = false,
+       kissat_seed_lane_wired = false;
+  if (satsuma_as_lane) {
+    const bool satsuma_resolved = cf_resolve_satsuma(
+        satsuma_path, argv[0], satsuma_lane_path_buf,
+        sizeof(satsuma_lane_path_buf));
+    satsuma_lane_wired = satsuma_resolved && !proof_backed_required_w;
+    if (satsuma_resolved &&
+        strpbrk(satsuma_lane_path_buf, "/\\") != NULL &&
+        !cf_path_exists(satsuma_lane_path_buf))
+      fprintf(stderr, "c satsuma-lane error: satsuma path does not exist: %s\n",
+              satsuma_lane_path_buf);
+    fprintf(stderr, "c satsuma-lane %s satsuma %s%s\n",
+            satsuma_lane_wired
+                ? "requested (admission pending: small_formula + thread "
+                  "budget in competitive_search)"
+                : (proof_path != NULL || lrup_path != NULL)
+                      ? "disabled (proof requested)"
+                      : certified ? "disabled (certified)"
+                                  : "disabled (satsuma not resolved)",
+            satsuma_lane_path_buf,
+            satsuma_resolved
+                ? ""
+                : " (not found (searched beside exe, $SYNSAT_SATSUMA, PATH))");
+  }
+  if (auto_kissat_lane || auto_kissat_proof_lane || auto_kissat_seed_lane) {
+    const bool kissat_resolved = cf_resolve_kissat(
+        kissat_path, argv[0], kissat_lane_path_buf,
+        sizeof(kissat_lane_path_buf));
+    kissat_lane_wired = auto_kissat_lane && kissat_resolved;
+    kissat_proof_lane_wired = auto_kissat_proof_lane && kissat_resolved;
+    kissat_seed_lane_wired = auto_kissat_seed_lane && kissat_resolved;
+    if (kissat_resolved && strpbrk(kissat_lane_path_buf, "/\\") != NULL &&
+        !cf_path_exists(kissat_lane_path_buf))
+      fprintf(stderr, "c kissat-lane error: kissat path does not exist: %s\n",
+              kissat_lane_path_buf);
+    if (auto_kissat_lane)
+      fprintf(stderr, "c kissat-lane %s kissat %s%s\n",
+              kissat_lane_wired
+                  ? "requested (admission pending: thread budget in "
+                    "competitive_search)"
+                  : "disabled (kissat not resolved)",
+              kissat_lane_path_buf,
+              kissat_resolved
+                  ? ""
+                  : " (not found (searched beside exe, $SYNSAT_KISSAT, PATH))");
+    if (auto_kissat_proof_lane)
+      fprintf(stderr, "c kissat-proof-lane %s kissat %s%s\n",
+              kissat_proof_lane_wired
+                  ? "requested (admission pending: thread budget in "
+                    "competitive_search)"
+                  : "disabled (kissat not resolved)",
+              kissat_lane_path_buf,
+              kissat_resolved
+                  ? ""
+                  : " (not found (searched beside exe, $SYNSAT_KISSAT, PATH))");
+    if (auto_kissat_seed_lane)
+      fprintf(stderr, "c kissat-seed-lane %s kissat %s seed %lld%s\n",
+              kissat_seed_lane_wired
+                  ? "requested (admission pending: thread budget in "
+                    "competitive_search)"
+                  : "disabled (kissat not resolved)",
+              kissat_lane_path_buf, kissat_seed_env,
+              kissat_resolved
+                  ? ""
+                  : " (not found (searched beside exe, $SYNSAT_KISSAT, PATH))");
+  }
+  if (competitive_race && kissat_lane_killed)
+    fprintf(stderr, "c kissat-lane disabled (SYNSAT_NO_KISSAT_LANE=1)\n");
+  if (competitive_race && kissat_proof_lane_killed)
+    fprintf(stderr, "c kissat-proof-lane disabled (SYNSAT_NO_KISSAT_PROOF_LANE=1)\n");
+  if (competitive_race && kissat_seed_lane_killed)
+    fprintf(stderr, "c kissat-seed-lane disabled (SYNSAT_NO_KISSAT_SEED_LANE=1)\n");
+  else if (competitive_race && !kissat_seed_valid)
+    fprintf(stderr,
+            "c kissat-seed-lane disabled (invalid SYNSAT_KISSAT_SEED '%s': "
+            "expected an integer in [0, 2147483647])\n",
+            kissat_seed_raw != NULL ? kissat_seed_raw : "");
+  if (competitive_race && kissat_proof_preference_killed)
+    fprintf(stderr,
+            "c kissat-proof-preference disabled "
+            "(SYNSAT_NO_KISSAT_PROOF_PREFERENCE=1)\n");
 
   uint64_t started_ns = cf_now_ns();
 
@@ -2501,6 +2928,19 @@ int main(int argc, char** argv) {
   bool competitive_used = false;
   bool competitive_unproved_refuted = false;
   char competitive_method[40] = "";
+  /* Phase 11B competitive verified-win carry (main.cpp candidate
+   * exceptions): set inside the competitive branch, consumed by
+   * verdict/proof emission below. comp_keep holds the race result
+   * fields needed for verdict lines/stats (transferred ownership,
+   * freed after the stdout verdict block). */
+  bool competitive_proof_verified = false;
+  bool competitive_kissat_emitted = false;
+  bool competitive_farkas_emitted = false;
+  bool competitive_gf2_emitted = false;
+  bool competitive_farkas_bound = false;
+  bool competitive_gf2_bound = false;
+  CfCompetitiveResult comp_keep;
+  memset(&comp_keep, 0, sizeof(comp_keep));
   bool transform_oom = false;
   bool transform_load_oom = false;
   bool transform_ids = false;
@@ -3431,7 +3871,7 @@ int main(int argc, char** argv) {
         copts.specialists = comp_specialists;
         copts.iterative_symmetry = comp_iterative;
         copts.cascade = comp_cascade;
-        copts.sharing_portfolio = false; /* Phase 11B */
+        copts.sharing_portfolio = comp_sharing;
         copts.xor_gauss = comp_xor;
         copts.feature_transform = comp_feature;
         copts.binary_factor = comp_binary;
@@ -3443,6 +3883,42 @@ int main(int argc, char** argv) {
         copts.binary_factor_gate_pct = binary_factor_gate;
         copts.elimsub_lane = cf_env_equals("SYNSAT_EXPERIMENT_ELIMSUB_LANE", "1");
         copts.combo_lane = cf_env_equals("SYNSAT_EXPERIMENT_COMBO_LANE", "1");
+        copts.binary_factor_inprocess_lane =
+            cf_env_equals("SYNSAT_EXPERIMENT_FACTOR_ELIM", "1");
+        copts.satsuma_lane = satsuma_lane_wired;
+        copts.satsuma_path =
+            satsuma_lane_wired ? satsuma_lane_path_buf : NULL;
+        copts.kissat_lane = kissat_lane_wired;
+        copts.kissat_proof_lane = kissat_proof_lane_wired;
+        copts.kissat_seed_lane = kissat_seed_lane_wired;
+        copts.kissat_path =
+            (kissat_lane_wired || kissat_proof_lane_wired ||
+             kissat_seed_lane_wired)
+                ? kissat_lane_path_buf
+                : NULL;
+        copts.kissat_seed = (int64_t)kissat_seed_env;
+        copts.kissat_proof_preference =
+            auto_kissat_lane && auto_kissat_proof_lane &&
+            !kissat_proof_preference_killed;
+        copts.kissat_input_path =
+            (input_path != NULL && !symmetry_applied &&
+             cf_is_plain_dimacs_passthrough(input_path))
+                ? input_path
+                : NULL;
+        copts.kissat_proof_retain_text =
+            (proof_path != NULL && lrup_path == NULL) ||
+            (certified && proof_path == NULL && lrup_path == NULL);
+        copts.kissat_proof_emit_eligible = copts.kissat_proof_retain_text;
+        copts.farkas_lane = farkas_lane_default;
+        copts.farkas_formula_id_original = transform_id_original;
+        copts.gf2_formula_id_original = transform_id_original;
+        copts.farkas_retain_cert_text =
+            !lrup_binary && (proof_path != NULL || lrup_path != NULL) &&
+            !cf_env_equals("SYNSAT_NO_FARKAS_CERT_RETAIN", "1");
+        copts.gf2_proof_mode =
+            cf_env_equals("SYNSAT_NO_GF2_PROOF_RETAIN", "1")
+                ? 0
+                : (lrup_path != NULL ? (lrup_binary ? 2 : 1) : 0);
         if (time_limit > 0) {
           double elapsed_s =
               (double)(cf_now_ns() - started_ns) / 1000000000.0;
@@ -3464,11 +3940,257 @@ int main(int argc, char** argv) {
           bool used = cres.status == CF_RESULT_SAT ||
                       (cres.status == CF_RESULT_UNSAT &&
                        !proof_backed_required_c);
+          /* Verified-win acceptance exceptions (main.cpp:4161-4418):
+           * farkas-lane, kissat-proof-lane and GF(2) builder-retain
+           * UNSAT wins under proof_backed_required are kept only via
+           * the upstream emit/recheck paths; everything else discards
+           * and re-solves below. */
+          if (!used && cres.status == CF_RESULT_UNSAT &&
+              proof_backed_required_c && !symmetry_applied &&
+              strcmp(cres.method, "farkas-lane") == 0 && cres.farkas_verified &&
+              cres.farkas_formula_id[0] != '\0' &&
+              strcmp(cres.farkas_formula_id, transform_id_original) == 0 &&
+              strcmp(cres.farkas_formula_id_original, transform_id_original) ==
+                  0) {
+            if (proof_path == NULL && lrup_path == NULL) {
+              used = true;
+              competitive_farkas_bound = true;
+              fprintf(stderr,
+                      "c farkas-lane certified: verified UNSAT accepted "
+                      "without sequential re-solve\n");
+            } else if (!lrup_binary && cres.farkas_cert_text != NULL) {
+              const char* cert_path =
+                  proof_path != NULL ? proof_path : lrup_path;
+              bool emitted = cf_write_text_file(
+                  cert_path, cres.farkas_cert_text, cres.farkas_cert_text_len);
+              bool rechecked = false;
+              char recheck_failure[256] = "";
+              if (emitted) {
+                size_t written_len = 0;
+                char* written =
+                    cf_read_whole_file_main(cert_path, &written_len);
+                if (written != NULL) {
+                  CfCnf ccnf;
+                  if (cf_build_ccnf(&transform_original, declared_variables,
+                                    &ccnf)) {
+                    if (strcmp(cres.farkas_cert_format, "farkas-staged") == 0) {
+                      CfFarkasStagedCheckResult r = cf_check_farkas_staged_text(
+                          &ccnf, written, written_len, transform_id_original);
+                      rechecked = r.ok && r.refuted;
+                      snprintf(recheck_failure, sizeof(recheck_failure), "%s",
+                               r.message);
+                    } else {
+                      CfFarkasCheckResult r = cf_check_farkas_text(
+                          &ccnf, written, written_len, transform_id_original);
+                      rechecked = r.ok && r.refuted;
+                      snprintf(recheck_failure, sizeof(recheck_failure), "%s",
+                               r.message);
+                    }
+                    cf_cnf_free(&ccnf);
+                  }
+                  free(written);
+                } else {
+                  snprintf(recheck_failure, sizeof(recheck_failure),
+                           "cannot reopen written proof");
+                }
+              }
+              if (emitted && rechecked) {
+                used = true;
+                competitive_farkas_bound = true;
+                competitive_farkas_emitted = true;
+                fprintf(stderr,
+                        "c farkas-lane cert emitted to %s bytes %zu format=%s; "
+                        "verified win accepted without sequential re-solve "
+                        "(proof_emitted=false: Farkas cert, not DRUP/LRUP)\n",
+                        cert_path, cres.farkas_cert_text_len,
+                        cres.farkas_cert_format[0] != '\0'
+                            ? cres.farkas_cert_format
+                            : "farkas-v1");
+              } else {
+                fprintf(stderr,
+                        "c farkas-lane cert emit failed (%s); discarding win "
+                        "and re-solving sequentially\n",
+                        !emitted ? "write error" : recheck_failure);
+              }
+            } else {
+              fprintf(stderr,
+                      "c farkas-lane UNSAT discarded (proof file requested; "
+                      "Farkas certificate is not DRUP/LRUP): re-solving "
+                      "sequentially\n");
+            }
+          }
+          if (!used && cres.status == CF_RESULT_UNSAT &&
+              proof_backed_required_c &&
+              strcmp(cres.method, "kissat-proof-lane") == 0 &&
+              (cres.proof_verified || cres.proof_text != NULL)) {
+            if (proof_path == NULL && lrup_path == NULL) {
+              if (cres.proof_verified) {
+                used = true;
+                competitive_proof_verified = true;
+                fprintf(stderr,
+                        "c kissat-proof-lane certified: verified UNSAT "
+                        "accepted without sequential re-solve\n");
+              } else {
+                size_t lemmas = 0, failed = 0;
+                char msg[256] = "";
+                if (cf_recheck_drup_text(&transform_original, declared_variables,
+                                         cres.proof_text, cres.proof_text_len,
+                                         &lemmas, &failed, msg,
+                                         sizeof(msg))) {
+                  used = true;
+                  competitive_proof_verified = true;
+                  fprintf(stderr,
+                          "c kissat-proof-lane certified: retained proof "
+                          "checked by caller (lemmas %zu); verified UNSAT "
+                          "accepted without sequential re-solve\n",
+                          lemmas);
+                } else {
+                  fprintf(stderr,
+                          "c kissat-proof-lane certified: retained proof "
+                          "failed caller check (failed_lemma=%zu message=%s); "
+                          "discarding win and re-solving sequentially\n",
+                          failed, msg);
+                }
+              }
+            } else if (proof_path != NULL && lrup_path == NULL) {
+              if (cres.proof_text != NULL) {
+                bool emitted = cf_write_text_file(proof_path, cres.proof_text,
+                                                  cres.proof_text_len);
+                bool rechecked = false;
+                size_t lemmas = 0, failed = 0;
+                char msg[256] = "cannot reopen written proof";
+                if (emitted)
+                  rechecked = cf_recheck_drup_file(
+                      &transform_original, declared_variables, proof_path,
+                      &lemmas, &failed, msg, sizeof(msg));
+                if (emitted && rechecked) {
+                  used = true;
+                  competitive_kissat_emitted = true;
+                  competitive_proof_verified = true;
+                  fprintf(stderr,
+                          "c kissat-proof-lane proof emitted to %s bytes %zu "
+                          "rechecked_lemmas %zu; verified win accepted "
+                          "without sequential re-solve\n",
+                          proof_path, cres.proof_text_len, lemmas);
+                } else {
+                  fprintf(stderr,
+                          "c kissat-proof-lane proof emit failed (%s); "
+                          "discarding win and re-solving sequentially\n",
+                          !emitted ? "write error" : msg);
+                }
+              } else {
+                fprintf(stderr,
+                        "c kissat-proof-lane proof emit skipped (no retained "
+                        "proof text: over cap or retention unavailable); "
+                        "discarding win and re-solving sequentially\n");
+              }
+            } else {
+              fprintf(stderr,
+                      "c kissat-proof-lane UNSAT discarded (LRUP/cube-LRUP "
+                      "format requested; DRUP text does not convert): "
+                      "re-solving sequentially\n");
+            }
+          }
+          if (!used && cres.status == CF_RESULT_UNSAT &&
+              proof_backed_required_c && !symmetry_applied &&
+              strcmp(cres.method, "xor-gauss") == 0 &&
+              cres.gf2_proof_retained && lrup_path != NULL &&
+              proof_path == NULL) {
+            bool emitted = false;
+            size_t emitted_bytes = 0;
+            {
+              FILE* pf = NULL;
+#if defined(_WIN32)
+              if (fopen_s(&pf, lrup_path, "wb") == 0) {
+#else
+              pf = fopen(lrup_path, "wb");
+              if (pf != NULL) {
+#endif
+                char werr[256] = "";
+                if (strcmp(cres.gf2_proof_kind, "prim") == 0) {
+                  /* Standalone absolute-ID writers (the cf_lrup_log
+                   * chunk writers use the cube-package framing). */
+                  CfXorGaussPrimProofResult shim;
+                  memset(&shim, 0, sizeof(shim));
+                  shim.proof_log = cres.gf2_proof_log;
+                  emitted = lrup_binary
+                                ? cf_xor_gauss_prim_proof_write_binary(
+                                      pf, &shim,
+                                      (uint64_t)cres.gf2_proof_inputs, werr,
+                                      sizeof(werr))
+                                : cf_xor_gauss_prim_proof_write_text(
+                                      pf, &shim,
+                                      (uint64_t)cres.gf2_proof_inputs, werr,
+                                      sizeof(werr));
+                } else if (strcmp(cres.gf2_proof_kind, "super") == 0 &&
+                           !lrup_binary) {
+                  emitted = cres.gf2_super_text_len == 0 ||
+                            fwrite(cres.gf2_super_text, 1,
+                                   cres.gf2_super_text_len, pf) ==
+                                cres.gf2_super_text_len;
+                }
+                if (fclose(pf) != 0) emitted = false;
+              }
+            }
+            {
+              size_t wl = 0;
+              char* wt = cf_read_whole_file_main(lrup_path, &wl);
+              if (wt != NULL) {
+                emitted_bytes = wl;
+                free(wt);
+              }
+            }
+            {
+              bool rechecked = false;
+              size_t lemmas = 0;
+              char msg[256] = "cannot reopen written proof";
+              char failbuf[300] = "";
+              if (emitted)
+                rechecked = cf_recheck_lrup_file(
+                    &transform_original, declared_variables, lrup_path,
+                    lrup_binary && strcmp(cres.gf2_proof_kind, "prim") == 0,
+                    &lemmas, msg, sizeof(msg));
+              if (emitted && rechecked) {
+                used = true;
+                competitive_gf2_emitted = true;
+                fprintf(stderr,
+                        "c xor-gauss competitive proof emitted to %s kind=%s "
+                        "bytes %zu rechecked_lemmas %zu; verified win accepted "
+                        "without sequential re-solve\n",
+                        lrup_path, cres.gf2_proof_kind, emitted_bytes, lemmas);
+              } else {
+                snprintf(failbuf, sizeof(failbuf), "%s",
+                         !emitted ? "write error" : msg);
+                fprintf(stderr,
+                        "c xor-gauss competitive proof emit failed (%s); "
+                        "discarding win and re-solving sequentially\n",
+                        failbuf);
+              }
+            }
+          }
+          if (used && cres.status == CF_RESULT_UNSAT &&
+              strcmp(cres.method, "farkas-lane") == 0 && cres.farkas_verified &&
+              strcmp(cres.farkas_formula_id, transform_id_original) == 0 &&
+              strcmp(cres.farkas_formula_id_original, transform_id_original) ==
+                  0)
+            competitive_farkas_bound = true;
+          if (used && cres.status == CF_RESULT_UNSAT &&
+              strcmp(cres.method, "xor-gauss") == 0 && cres.gf2_verified &&
+              strcmp(cres.gf2_formula_id, transform_id_original) == 0 &&
+              strcmp(cres.gf2_formula_id_original, transform_id_original) == 0)
+            competitive_gf2_bound = true;
+          if (used && cres.status == CF_RESULT_UNSAT &&
+              strcmp(cres.method, "kissat-proof-lane") == 0 &&
+              cres.proof_verified)
+            competitive_proof_verified = true;
           transform_preset = true;
           if (used) {
             competitive_used = true;
             solver->stats = cres.stats;
             preset_result = cres.status;
+            if (cres.formula_id_solved[0] != '\0')
+              memcpy(transform_id_solved, cres.formula_id_solved,
+                     sizeof(transform_id_solved));
             if (cres.status == CF_RESULT_UNSAT)
               competitive_unproved_refuted = true;
             if (cres.status == CF_RESULT_SAT) {
@@ -3521,6 +4243,10 @@ int main(int argc, char** argv) {
             preset_result = CF_RESULT_UNKNOWN;
           }
         }
+        /* Transfer the race result snapshot for verdict/stats emission
+         * below (owned pointers move; the freed husk is empty). */
+        comp_keep = cres;
+        memset(&cres, 0, sizeof(cres));
         cf_competitive_result_free(&cres);
       }
     }
@@ -4569,7 +5295,8 @@ int main(int argc, char** argv) {
                           !feature_transformed_refuted && !symmetry_applied &&
                           !kwrap_satsuma_refuted && !kwrap_kissat_refuted &&
                           !competitive_unproved_refuted) ||
-                         xor_prim_proved || xor_super_proved);
+                         xor_prim_proved || xor_super_proved ||
+                         competitive_gf2_emitted);
   /* Tier-C bound (main.cpp:4973-4977 sequential site): proof-backed
    * only from a checker PASS bound to formula_id_original. */
   bool xor_tierc_bound = result == CF_RESULT_UNSAT &&
@@ -4579,7 +5306,11 @@ int main(int argc, char** argv) {
   if (result == CF_RESULT_UNKNOWN) trust_tier = "unknown";
   else if (result == CF_RESULT_SAT)
     trust_tier = (no_model || model_truncated || !model_emitted) ? "unverified" : "proof-backed";
-  else trust_tier = (proof_recorded || xor_tierc_bound) ? "proof-backed" : "unverified";
+  else trust_tier = (proof_recorded || xor_tierc_bound ||
+                     competitive_proof_verified || competitive_farkas_bound ||
+                     competitive_gf2_bound)
+                        ? "proof-backed"
+                        : "unverified";
 
   /* Demote guard (main.cpp:5007-5022, R4a): under --certified/
    * --require-proof an UNSAT verdict is emitted only with a
@@ -4637,6 +5368,79 @@ int main(int argc, char** argv) {
                "main slice) has no proof against the original formula\n");
         specific_printed = true;
       }
+      /* Competitive lane wins (main.cpp:5049-5200): path-specific
+       * lines keyed on the winning method; comp_keep carries the
+       * race result fields. */
+      if (competitive_used && strcmp(competitive_method, "xor-gauss") == 0) {
+        printf("c xor-gauss blocks=%zu super_vars=%zu rank=%zu "
+               "prim_blocks=%zu prim_vars=%zu prim_rank=%zu inconsistent=1\n",
+               comp_keep.xor_blocks, comp_keep.xor_super_vars, comp_keep.xor_rank,
+               comp_keep.xor_prim_blocks, comp_keep.xor_prim_vars,
+               comp_keep.xor_prim_rank);
+        printf("c UNVERIFIED: xor-gauss equations have no DRUP proof\n");
+        if (comp_keep.gf2_abstain_reason[0] != '\0')
+          printf("c xor-gauss tierc unavailable: %s\n",
+                 comp_keep.gf2_abstain_reason);
+        specific_printed = true;
+      }
+      if (competitive_used &&
+          strcmp(competitive_method, "feature-transform") == 0) {
+        printf("c feature-transform blocks=%zu supers=%zu\n",
+               comp_keep.feature_blocks, comp_keep.feature_supers);
+        printf("c UNVERIFIED: feature-transform (pair features) transformed clauses "
+               "have no proof against the original formula\n");
+        specific_printed = true;
+      }
+      if (competitive_used &&
+          strcmp(competitive_method, "binary-factor") == 0) {
+        printf("c binary-factor aux=%zu binary_clauses=%zu->%zu\n",
+               comp_keep.binary_factor_aux, comp_keep.binary_factor_binary_before,
+               comp_keep.binary_factor_binary_after);
+        printf("c UNVERIFIED: binary-factor (auxiliary divider variables) transformed "
+               "clauses have no proof against the original formula\n");
+        specific_printed = true;
+      }
+      if (competitive_used &&
+          strcmp(competitive_method, "binary-factor-inprocess") == 0) {
+        printf("c binary-factor-inprocess aux=%zu binary_clauses=%zu->%zu\n",
+               comp_keep.binary_factor_aux, comp_keep.binary_factor_binary_before,
+               comp_keep.binary_factor_binary_after);
+        printf("c UNVERIFIED: binary-factor + inprocessing transformed clauses "
+               "have no proof against the original formula\n");
+        specific_printed = true;
+      }
+      if (competitive_used &&
+          strcmp(competitive_method, "satsuma-lane") == 0) {
+        printf("c UNVERIFIED: satsuma symmetry-breaking clauses have no proof "
+               "against the original formula\n");
+        specific_printed = true;
+      }
+      if (competitive_used && strcmp(competitive_method, "kissat-lane") == 0) {
+        printf("c UNVERIFIED: kissat subprocess verdict has no proof "
+               "against the original formula\n");
+        specific_printed = true;
+      }
+      if (competitive_used &&
+          strcmp(competitive_method, "kissat-proof-lane") == 0 &&
+          !competitive_proof_verified) {
+        printf("c UNVERIFIED: kissat-proof-lane UNSAT proof was not checked "
+               "within budget; no verified proof against the original formula\n");
+        specific_printed = true;
+      }
+      if (competitive_used &&
+          strcmp(competitive_method, "kissat-seed-lane") == 0) {
+        printf("c UNVERIFIED: kissat-seed-lane subprocess verdict (seed %lld) "
+               "has no proof against the original formula\n",
+               (long long)comp_keep.kissat_seed);
+        specific_printed = true;
+      }
+      if (competitive_used &&
+          strcmp(competitive_method, "farkas-lane") == 0 &&
+          !competitive_farkas_bound) {
+        printf("c UNVERIFIED: farkas-lane verdict not bound to the "
+               "original formula id; no verified Farkas certificate\n");
+        specific_printed = true;
+      }
       if (!specific_printed) {
         printf("c UNVERIFIED: UNSAT without proof recording (no --proof/--lrup certificate "
                "emitted and --certified/--require-proof not given)\n");
@@ -4648,6 +5452,35 @@ int main(int argc, char** argv) {
            " formula_id_original=%s\n",
            xor_tierc_result.system, xor_tierc_result.dependency_size,
            xor_tierc_result.work, formula_id_original);
+  }
+  /* Competitive verified-win lines (main.cpp:5049-5081, 5171-5180). */
+  if (result == CF_RESULT_UNSAT && competitive_used &&
+      strcmp(competitive_method, "xor-gauss") == 0 &&
+      (competitive_gf2_emitted || competitive_gf2_bound)) {
+    printf("c xor-gauss blocks=%zu super_vars=%zu rank=%zu "
+           "prim_blocks=%zu prim_vars=%zu prim_rank=%zu inconsistent=1\n",
+           comp_keep.xor_blocks, comp_keep.xor_super_vars, comp_keep.xor_rank,
+           comp_keep.xor_prim_blocks, comp_keep.xor_prim_vars,
+           comp_keep.xor_prim_rank);
+    if (competitive_gf2_emitted) {
+      printf("c xor-gauss competitive proof verified kind=%s dependency=%zu "
+             "formula_id_original=%s\n",
+             comp_keep.gf2_proof_kind, comp_keep.gf2_dependency_size,
+             formula_id_original);
+    } else {
+      printf("c xor-gauss tierc verified system=%s dependency=%zu W=%" PRIu64
+             " formula_id_original=%s\n",
+             comp_keep.gf2_system, comp_keep.gf2_dependency_size,
+             comp_keep.gf2_work, formula_id_original);
+    }
+  }
+  if (result == CF_RESULT_UNSAT && competitive_used &&
+      strcmp(competitive_method, "farkas-lane") == 0 &&
+      competitive_farkas_bound) {
+    printf("c farkas-lane verified D=%" PRIu64 " Z=%" PRIu64 " margin=%" PRId64
+           " seconds=%g formula_id_original=%s\n",
+           comp_keep.farkas_cited, comp_keep.farkas_nnz, comp_keep.farkas_margin,
+           comp_keep.farkas_seconds, formula_id_original);
   }
   if (result == CF_RESULT_SAT && no_model) {
     printf("s SATISFIABLE\n");
@@ -4686,6 +5519,8 @@ int main(int argc, char** argv) {
     printf("s UNKNOWN\n");
   }
   fflush(stdout);
+  /* comp_keep is freed after stats emission below (its fields feed
+   * the competitive stats-json blocks). */
 
   /* ---- proof file (main.cpp:5292-5312) ----
    * Written only on UNSAT (SAT/UNKNOWN create no file); open/finish
@@ -4693,7 +5528,13 @@ int main(int argc, char** argv) {
    * proof_emitted (main.cpp:4938-4940) requires a recorded UNSAT and
    * a named output path. */
   bool proof_emitted = false;
-  if (result == CF_RESULT_UNSAT && proof_output_path != NULL) {
+  if (result == CF_RESULT_UNSAT &&
+      (competitive_kissat_emitted || competitive_gf2_emitted)) {
+    /* Retained lane proof already written + rechecked in the branch
+     * (main.cpp:4938-4940 kissat_proof_emitted / gf2_candidate_proved). */
+    proof_emitted = true;
+  } else if (result == CF_RESULT_UNSAT && proof_output_path != NULL &&
+             !competitive_farkas_emitted) {
     FILE* proof_out = NULL;
 #if defined(_WIN32)
     if (fopen_s(&proof_out, proof_output_path, "wb") != 0) proof_out = NULL;
@@ -4986,6 +5827,58 @@ int main(int argc, char** argv) {
               proof_recorded ? "true" : "false", proof_emitted ? "true" : "false");
       if (competitive_used)
         fprintf(stderr, ",\"search_method\":\"%s\"", competitive_method);
+      /* Phase 11B competitive fields (main.cpp:5653-5732), each gated
+       * exactly as upstream so killed/absent lanes stay byte-identical. */
+      if (competitive_used &&
+          strcmp(competitive_method, "kissat-proof-lane") == 0)
+        fprintf(stderr, ",\"proof_verified\":%s",
+                competitive_proof_verified ? "true" : "false");
+      if (competitive_gf2_bound) {
+        fprintf(stderr, ",\"gf2_verified\":true");
+        fprintf(stderr, ",\"gf2_system\":\"%s\"", comp_keep.gf2_system);
+        JNUM("gf2_dependency", comp_keep.gf2_dependency_size);
+        JNUM("gf2_work", comp_keep.gf2_work);
+      }
+      if (competitive_used &&
+          strcmp(competitive_method, "kissat-seed-lane") == 0) {
+        fprintf(stderr, ",\"kissat_seed\":%lld", (long long)comp_keep.kissat_seed);
+      }
+      if (competitive_used &&
+          (comp_keep.kissat_pref_waited || comp_keep.kissat_pref_converted ||
+           comp_keep.kissat_pref_fell_back)) {
+        fprintf(stderr, ",\"kissat_proof_preference_waited\":%s",
+                comp_keep.kissat_pref_waited ? "true" : "false");
+        fprintf(stderr, ",\"kissat_proof_preference_converted\":%s",
+                comp_keep.kissat_pref_converted ? "true" : "false");
+        fprintf(stderr, ",\"kissat_proof_preference_fell_back\":%s",
+                comp_keep.kissat_pref_fell_back ? "true" : "false");
+        JNUMD("kissat_proof_preference_wait_seconds",
+              comp_keep.kissat_pref_wait_seconds);
+        JNUMD("kissat_proof_preference_estimated_seconds",
+              comp_keep.kissat_pref_estimated_seconds);
+      }
+      if (competitive_used && comp_keep.farkas_abstain_n > 0) {
+        const char* fr = comp_keep.farkas_abstain_reason;
+        JNUM("farkas_abstain_n", comp_keep.farkas_abstain_n);
+        fprintf(stderr, ",\"farkas_abstain_reason\":\"%s\"", fr);
+        JNUM("farkas_abstain_cap_literals", strcmp(fr, "cap_literals") == 0);
+        JNUM("farkas_abstain_no_expected_id", strcmp(fr, "no_expected_id") == 0);
+        JNUM("farkas_abstain_empty_cnf", strcmp(fr, "empty_cnf") == 0);
+        JNUM("farkas_abstain_no_primary_family",
+             strcmp(fr, "no_primary_family") == 0);
+        JNUM("farkas_abstain_cap_primary_literals",
+             strcmp(fr, "cap_primary_literals") == 0);
+        JNUM("farkas_abstain_alo_not_literal_partition",
+             strcmp(fr, "alo_not_literal_partition") == 0);
+        JNUM("farkas_abstain_alo_repeated_variable",
+             strcmp(fr, "alo_repeated_variable") == 0);
+        JNUM("farkas_abstain_cap_bk", strcmp(fr, "cap_bk") == 0);
+        JNUM("farkas_abstain_cap_bk_work", strcmp(fr, "cap_bk_work") == 0);
+        JNUM("farkas_abstain_cap_bk_cliques", strcmp(fr, "cap_bk_cliques") == 0);
+        JNUM("farkas_abstain_rhs_nonpositive",
+             strcmp(fr, "rhs_nonpositive") == 0);
+        JNUM("farkas_abstain_no_partition", strcmp(fr, "no_partition") == 0);
+      }
       fprintf(stderr, ",\"model_emitted\":%s,\"model_truncated\":%s",
               model_emitted ? "true" : "false", model_truncated ? "true" : "false");
       if (require_proof_demoted)
@@ -5010,7 +5903,13 @@ int main(int argc, char** argv) {
          * original and solved files at emission time. */
         uint32_t satsuma_vars_before = 0, satsuma_vars_after = 0,
                  satsuma_clauses_before = 0, satsuma_clauses_after = 0;
-        if (symmetry_applied && input_path != NULL) {
+        if (competitive_used && comp_keep.satsuma_vars_before > 0) {
+          /* Competitive satsuma-lane telemetry (main.cpp:5823-5827). */
+          satsuma_vars_before = (uint32_t)comp_keep.satsuma_vars_before;
+          satsuma_vars_after = (uint32_t)comp_keep.satsuma_vars_after;
+          satsuma_clauses_before = (uint32_t)comp_keep.satsuma_clauses_before;
+          satsuma_clauses_after = (uint32_t)comp_keep.satsuma_clauses_after;
+        } else if (symmetry_applied && input_path != NULL) {
           cf_cnf_file_counts(input_path, &satsuma_vars_before,
                              &satsuma_clauses_before);
           cf_cnf_file_counts(symmetry_run.output_path, &satsuma_vars_after,
@@ -5052,6 +5951,7 @@ int main(int argc, char** argv) {
                                &xor_tierc_result);
   cf_free(solver);
   free(initial_phases);
+  cf_competitive_result_free(&comp_keep);
   return result == CF_RESULT_SAT ? 10 : result == CF_RESULT_UNSAT ? 20 : 0;
 }
 

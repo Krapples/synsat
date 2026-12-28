@@ -99,6 +99,11 @@ add_library(cfull_lib STATIC
   # the root synsat_synth_c binary, which links cfull_lib.
   ../cfcert/cf_lrup.c
   ../cfcert/cf_gf2dep.c
+  # Phase 11B kissat-proof lane verification: DRUP checker copy bound
+  # to the cf_xgchk_* LRUP copy above (deadline poll) under
+  # cf_compdrup_* names, so the exe's own cf_drup.c (original names)
+  # never collides. cf_competitive.c declares the renamed entry point.
+  ../cfcert/cf_drup.c
   # Phase 9 diagnose Farkas scout (same direct-source precedent):
   # cf_detect_partition_farkas under its own names; cf_xor_gauss.c
   # provides the cf_cnf_* link symbols it needs. No binary
@@ -107,6 +112,8 @@ add_library(cfull_lib STATIC
 )
 set_source_files_properties(../cfcert/cf_lrup.c PROPERTIES
   COMPILE_DEFINITIONS "cf_cancel_flag_init=cf_xgchk_cancel_flag_init;cf_cancel_set=cf_xgchk_cancel_set;cf_cancel_is_set=cf_xgchk_cancel_is_set;cf_now_ms=cf_xgchk_now_ms;cf_deadline_from_now_ms=cf_xgchk_deadline_from_now_ms;cf_deadline_poll=cf_xgchk_deadline_poll;cf_lrup_clause_id=cf_xgchk_lrup_clause_id;cf_lrup_result_init=cf_xgchk_lrup_result_init;cf_check_lrup=cf_xgchk_check_lrup;cf_check_lrup_binary=cf_xgchk_check_lrup_binary;cf_check_lrup_steps=cf_xgchk_check_lrup_steps;cf_check_lrup_steps_source=cf_xgchk_check_lrup_steps_source")
+set_source_files_properties(../cfcert/cf_drup.c PROPERTIES
+  COMPILE_DEFINITIONS "cf_drup_result_init=cf_compdrup_result_init;cf_check_drup=cf_compdrup_check_drup;cf_check_drup_backward=cf_compdrup_check_drup_backward;cf_check_drup_steps=cf_compdrup_check_drup_steps;cf_deadline_poll=cf_xgchk_deadline_poll")
 target_include_directories(cfull_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_include_directories(cfull_lib PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../cfcert)
 # Native .xz input (Phase 3 PLT, plan R5): SYNSAT_WITH_XZ retargeted from
@@ -187,7 +194,10 @@ endif()
 # both build modes.
 add_executable(synsat_cfull cf_main.c
   ../cfcert/cf_check_proof.c
-  ../cfcert/cf_drup.c
+  # cf_drup.c is no longer compiled here: Phase 11B moved the DRUP
+  # checker into cfull_lib as the cf_compdrup_* renamed copy (above),
+  # and this target binds to it via the definitions below, exactly
+  # like the cf_xgchk_* LRUP copy.
 )
 target_include_directories(synsat_cfull PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../cfcert)
 target_compile_definitions(synsat_cfull PRIVATE
@@ -202,7 +212,9 @@ target_compile_definitions(synsat_cfull PRIVATE
   cf_check_lrup=cf_xgchk_check_lrup
   cf_check_lrup_binary=cf_xgchk_check_lrup_binary
   cf_check_lrup_steps=cf_xgchk_check_lrup_steps
-  cf_check_lrup_steps_source=cf_xgchk_check_lrup_steps_source)
+  cf_check_lrup_steps_source=cf_xgchk_check_lrup_steps_source
+  cf_check_drup=cf_compdrup_check_drup
+  cf_drup_result_init=cf_compdrup_result_init)
 target_link_libraries(synsat_cfull PRIVATE cfull_lib)
 # Real --version (Phase 2b): mirror the root C++ synsat target's defines
 # (root CMakeLists.txt SYNSAT_PROJECT_VERSION/SYNSAT_GIT_HASH/
@@ -669,7 +681,7 @@ if(BUILD_TESTING)
   add_executable(test_cf_check_proof
     tests/test_cf_check_proof.c
     ../cfcert/cf_check_proof.c
-    ../cfcert/cf_drup.c
+    # cf_drup.c binds to cfull_lib's cf_compdrup_* copy (Phase 11B).
   )
   target_include_directories(test_cf_check_proof PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../cfcert)
   target_compile_definitions(test_cf_check_proof PRIVATE
@@ -684,7 +696,9 @@ if(BUILD_TESTING)
     cf_check_lrup=cf_xgchk_check_lrup
     cf_check_lrup_binary=cf_xgchk_check_lrup_binary
     cf_check_lrup_steps=cf_xgchk_check_lrup_steps
-    cf_check_lrup_steps_source=cf_xgchk_check_lrup_steps_source)
+    cf_check_lrup_steps_source=cf_xgchk_check_lrup_steps_source
+    cf_check_drup=cf_compdrup_check_drup
+    cf_drup_result_init=cf_compdrup_result_init)
   target_link_libraries(test_cf_check_proof PRIVATE cfull_lib)
   set_target_properties(test_cf_check_proof PROPERTIES
     INTERPROCEDURAL_OPTIMIZATION OFF
@@ -705,6 +719,9 @@ if(BUILD_TESTING)
   # cascade race, router shadow (test_cf_competitive) and the
   # detector-prologue log-order port of tests/detector_prologue.cmake.
   add_executable(test_cf_competitive tests/test_cf_competitive.c)
+  add_dependencies(test_cf_competitive cf_fake_helper_child)
+  target_compile_definitions(test_cf_competitive PRIVATE
+    CF_FAKE_HELPER_EXE="$<TARGET_FILE:cf_fake_helper_child>")
   target_link_libraries(test_cf_competitive PRIVATE cfull_lib)
   set_target_properties(test_cf_competitive PROPERTIES
     INTERPROCEDURAL_OPTIMIZATION OFF

@@ -178,6 +178,26 @@ typedef struct {
 } CfProgressSnapshot;
 typedef void (*CfProgressObserver)(void* ctx, CfProgressSnapshot snapshot);
 
+/* Clause-sharing export (Phase 11B; cdcl Solver::ExportedClause /
+ * set_clause_export{,_window} / set_clause_exchange / take_exported_clauses,
+ * synsat.hpp:567-583, synsat.cpp:1700-1732,3967-3980,4090-4107). Learned
+ * clauses within the configured size/LBD/literal-budget window over
+ * variables 1..export_variable_limit are queued with their LRUP addition
+ * number (0 without LRUP); the exchange callbacks run on the solver
+ * thread: poll (every `conflict_interval` conflicts, 256 by default in
+ * the competitive portfolio) drains exports and reports whether inbound
+ * clauses were collected, whereupon the solver cancels to level 0,
+ * imports, and re-applies the assumptions exactly like cdcl's
+ * reapply_assumptions jump. Neither callback may reenter cf_solve on the
+ * same solver (guarded, CF_PROP_CONFIG), matching cdcl's logic_error. */
+typedef struct {
+  CfIntVec literals;
+  uint64_t addition;
+} CfExportedClause;
+typedef struct CfSolver CfSolver;
+typedef bool (*CfClauseExchangePoll)(CfSolver* s, void* ctx);
+typedef void (*CfClauseExchangeImport)(CfSolver* s, void* ctx);
+
 /* Proof-recording types (Phase 5; cdcl DrupStep / LrupReference).
  * CfI64Vec mirrors the cf_vec.h typed-vec idiom for signed proof
  * references (positive = 1-based input clause ordinal, negative =
@@ -372,6 +392,23 @@ typedef struct CfSolver {
   void* progress_observer_ctx;
   uint64_t next_progress_at;
   bool in_progress_callback; /* reentrancy guard, solver thread only */
+
+  /* Clause-sharing export/exchange (synsat.hpp:919-926,934): default
+   * (calloc) values disable export completely (export_max_size 0), so
+   * the per-learned-clause check is a single int compare. */
+  int32_t export_variable_limit;
+  int32_t export_max_size;
+  int32_t export_max_lbd;
+  size_t export_literals;
+  size_t export_literal_budget;
+  CfClauseExchangePoll clause_exchange_poll;
+  CfClauseExchangeImport clause_exchange_import;
+  void* clause_exchange_ctx;
+  bool in_clause_exchange; /* reentrancy guard, solver thread only */
+  uint64_t next_clause_poll;
+  uint64_t clause_poll_interval;
+  CfExportedClause* exported_clauses;
+  size_t exported_len, exported_cap;
 
   /* clause-subsumption / binary-implication gates (synsat.hpp:933-935,
    * 1006). Occurrences are CSR over literal_index: segment i covers
@@ -603,6 +640,27 @@ void cf_set_limits(CfSolver* s, uint64_t conflict_limit, uint64_t propagation_li
  * is a copy, so nothing needs to be retained. Observability must never
  * change the verdict: the CLI observer only formats to stderr. */
 void cf_set_progress_observer(CfSolver* s, CfProgressObserver observer, void* ctx);
+
+/* Clause sharing (Solver::set_clause_export{,_window}/set_clause_exchange/
+ * take_exported_clauses, synsat.cpp:1700-1732): export window setters
+ * clamp negatives to 0 (0 disables that bound). cf_set_clause_exchange
+ * requires BOTH callbacks non-NULL or both NULL (clearing; cdcl throws
+ * std::invalid_argument otherwise -- here a mismatched pair is ignored,
+ * leaving the previous registration untouched); conflict_interval 0
+ * reads as 1; the next poll is armed at conflicts + interval (clamped).
+ * cf_take_exported_clauses transfers the queued exports (ownership of
+ * each literals vector passes to the caller; free with
+ * cf_free_exported_clauses), resets the literal budget counter, and
+ * returns false with *out == NULL / *out_len == 0 on a NULL solver or
+ * NULL out-params. Export allocation failure inside the search sets the
+ * sticky terminal_error (no verdict), like the other recording hooks. */
+void cf_set_clause_export(CfSolver* s, int32_t variable_limit, int32_t max_size);
+void cf_set_clause_export_window(CfSolver* s, int32_t max_lbd, size_t literal_budget);
+void cf_set_clause_exchange(CfSolver* s, CfClauseExchangePoll poll,
+                            CfClauseExchangeImport import, void* ctx,
+                            uint64_t conflict_interval);
+bool cf_take_exported_clauses(CfSolver* s, CfExportedClause** out, size_t* out_len);
+void cf_free_exported_clauses(CfExportedClause* clauses, size_t n);
 
 /* Variable active flag (Solver::set_variable_active, synsat.cpp:1846):
  * 1-based; ensures the variable first. A Referenced variable (occurring

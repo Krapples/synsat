@@ -3901,6 +3901,9 @@ static int cf_solve_internal(CfSolver* s, const int32_t* assumptions, size_t n_a
   s->assumption_by_level.data[0] = 0;
   uint64_t start_conflicts = s->stats.conflicts;
   cf_ip_arm_stall(s); /* synsat.cpp:3781-3794 (no-op while stall off) */
+  uint64_t start_propagations = s->stats.propagations;
+  bool reapplied_after_exchange = false;
+reapply_assumptions: /* synsat.cpp:3796 (clause-exchange jump target) */
   /* Pending root units learned under assumptions at a backtrack level
    * above 0 (synsat.cpp:3804-3818): consequences of the clauses alone,
    * re-enqueued at the root; a false one refutes the clause set itself
@@ -3922,7 +3925,7 @@ static int cf_solve_internal(CfSolver* s, const int32_t* assumptions, size_t n_a
       return CF_PROP_OOM;
   }
   s->pending_len = 0;
-  uint64_t start_propagations = s->stats.propagations;
+  if (!reapplied_after_exchange) start_propagations = s->stats.propagations;
   int32_t conflict = cf_propagate_now(s);
   if (conflict == CF_ABORTED) return CF_RESULT_UNKNOWN;
   if (conflict == CF_PROP_OOM) return CF_PROP_OOM;
@@ -4100,6 +4103,53 @@ static int cf_solve_internal(CfSolver* s, const int32_t* assumptions, size_t n_a
                                             proof_ref);
       if (learned_id < 0) return CF_PROP_OOM;
       if (!cf_record_learned_lbd(s, lbd)) return CF_PROP_OOM;
+      /* Clause-sharing export (synsat.cpp:3967-3980): queue the learned
+       * clause when it fits the configured window. Disabled (the
+       * default) this is one int compare. A queueing allocation failure
+       * is terminal, like a recording failure (no verdict). */
+      if (s->export_max_size > 0 &&
+          s->learned_scratch.len <= (size_t)s->export_max_size &&
+          (s->export_max_lbd == 0 || lbd <= s->export_max_lbd) &&
+          (s->export_literal_budget == 0 ||
+           (s->export_literals < s->export_literal_budget &&
+            s->learned_scratch.len <=
+                s->export_literal_budget - s->export_literals)) &&
+          (!s->lrup_enabled || proof_ref < 0)) {
+        bool in_range = true;
+        size_t li;
+        for (li = 0; li < s->learned_scratch.len; li++) {
+          if (cf_abs_lit(s->learned_scratch.data[li]) > s->export_variable_limit) {
+            in_range = false;
+            break;
+          }
+        }
+        if (in_range) {
+          CfExportedClause packet;
+          memset(&packet, 0, sizeof(packet));
+          if (s->exported_len == s->exported_cap) {
+            size_t ncap = s->exported_cap != 0 ? s->exported_cap * 2 : 64;
+            void* next = cf_grow_bytes(s->exported_clauses, &s->exported_cap, ncap,
+                                       sizeof(CfExportedClause));
+            if (next == NULL) {
+              s->terminal_error = true;
+              return CF_PROP_OOM;
+            }
+            s->exported_clauses = (CfExportedClause*)next;
+          }
+          packet.addition =
+              s->lrup_enabled && proof_ref < 0 ? (uint64_t)(-proof_ref) : 0;
+          if (!CfIntVec_reserve(&packet.literals, s->learned_scratch.len)) {
+            s->terminal_error = true;
+            return CF_PROP_OOM;
+          }
+          memcpy(packet.literals.data, s->learned_scratch.data,
+                 s->learned_scratch.len * sizeof(int32_t));
+          packet.literals.len = s->learned_scratch.len;
+          s->exported_clauses[s->exported_len++] = packet;
+          s->export_literals += s->learned_scratch.len;
+          s->stats.exported_clauses++;
+        }
+      }
       int32_t asserting = cf_clause_lit(s, learned_id, 0);
       if (cf_clause_size(s, learned_id) == 1 && cf_decision_level(s) > 0) {
         CfPendingUnit unit;
@@ -4216,6 +4266,40 @@ static int cf_solve_internal(CfSolver* s, const int32_t* assumptions, size_t n_a
       }
       if (s->stall_inprocess && s->stats.conflicts >= s->next_stall_sample_at)
         cf_ip_sample_stall(s);
+      /* Clause exchange (synsat.cpp:4090-4107): every poll interval, the
+       * poll callback drains this solver's exports and collects inbound
+       * clauses from peers; when it reports work, cancel to level 0,
+       * import at the root, reset the assumption stack, and re-apply
+       * the assumptions from the reapply label (which also re-enqueues
+       * pending root units and re-propagates). Disabled (NULL poll, the
+       * default) this is one pointer compare per conflict. */
+      if (s->clause_exchange_poll != NULL &&
+          s->stats.conflicts >= s->next_clause_poll) {
+        CfClauseExchangePoll poll_cb = s->clause_exchange_poll;
+        CfClauseExchangeImport import_cb = s->clause_exchange_import;
+        void* exchange_ctx = s->clause_exchange_ctx;
+        s->next_clause_poll =
+            s->stats.conflicts > UINT64_MAX - s->clause_poll_interval
+                ? UINT64_MAX
+                : s->stats.conflicts + s->clause_poll_interval;
+        s->in_clause_exchange = true;
+        if (poll_cb(s, exchange_ctx)) {
+          cf_cancel_until(s, 0);
+          import_cb(s, exchange_ctx);
+          if (!CfIntVec_reserve(&s->assumption_by_level, 1)) {
+            s->in_clause_exchange = false;
+            s->callback_oom = true;
+            s->terminal_error = true;
+            return CF_PROP_OOM;
+          }
+          s->assumption_by_level.len = 1;
+          s->assumption_by_level.data[0] = 0;
+          reapplied_after_exchange = true;
+          s->in_clause_exchange = false;
+          goto reapply_assumptions;
+        }
+        s->in_clause_exchange = false;
+      }
       /* Progress observer (synsat.cpp:4108-4127): invoked on this
        * (solver) thread every CF_PROGRESS_INTERVAL conflicts with a
        * by-value snapshot. Disabled (NULL observer, the default) this
@@ -4276,6 +4360,7 @@ static int cf_solve_common(CfSolver* s, const int32_t* assumptions, size_t n) {
   /* synsat.cpp:3651-3652: progress callbacks run inside the solve on
    * this thread; reentering from one would corrupt the search, so the
    * reentrant call is rejected before any state change. */
+  if (s->in_clause_exchange) return CF_PROP_CONFIG;
   if (s->in_progress_callback) return CF_PROP_CONFIG;
   if (s->terminal_error) return CF_PROP_OOM;
   if (!s->diag_timing_active) {
@@ -4382,6 +4467,50 @@ void cf_set_progress_observer(CfSolver* s, CfProgressObserver observer, void* ct
   s->next_progress_at = s->stats.conflicts > UINT64_MAX - (uint64_t)CF_PROGRESS_INTERVAL
                             ? UINT64_MAX
                             : s->stats.conflicts + (uint64_t)CF_PROGRESS_INTERVAL;
+}
+/* Solver::set_clause_export{,_window} (synsat.cpp:1700-1708): clamp
+ * negatives to 0 exactly as cdcl's std::max(0, ...). */
+void cf_set_clause_export(CfSolver* s, int32_t variable_limit, int32_t max_size) {
+  if (s == NULL) return;
+  s->export_variable_limit = variable_limit > 0 ? variable_limit : 0;
+  s->export_max_size = max_size > 0 ? max_size : 0;
+}
+void cf_set_clause_export_window(CfSolver* s, int32_t max_lbd, size_t literal_budget) {
+  if (s == NULL) return;
+  s->export_max_lbd = max_lbd > 0 ? max_lbd : 0;
+  s->export_literal_budget = literal_budget;
+}
+/* Solver::set_clause_exchange (synsat.cpp:1710-1718): a mismatched pair
+ * is ignored here (cdcl throws; documented in cf_solver.h). */
+void cf_set_clause_exchange(CfSolver* s, CfClauseExchangePoll poll,
+                            CfClauseExchangeImport import, void* ctx,
+                            uint64_t conflict_interval) {
+  if (s == NULL) return;
+  if ((poll == NULL) != (import == NULL)) return;
+  s->clause_exchange_poll = poll;
+  s->clause_exchange_import = import;
+  s->clause_exchange_ctx = poll != NULL ? ctx : NULL;
+  s->clause_poll_interval = conflict_interval > 0 ? conflict_interval : 1;
+  s->next_clause_poll = s->stats.conflicts > UINT64_MAX - s->clause_poll_interval
+                            ? UINT64_MAX
+                            : s->stats.conflicts + s->clause_poll_interval;
+}
+/* Solver::take_exported_clauses (synsat.cpp:1729-1732). */
+bool cf_take_exported_clauses(CfSolver* s, CfExportedClause** out, size_t* out_len) {
+  if (s == NULL || out == NULL || out_len == NULL) return false;
+  *out = s->exported_clauses;
+  *out_len = s->exported_len;
+  s->exported_clauses = NULL;
+  s->exported_len = 0;
+  s->exported_cap = 0;
+  s->export_literals = 0;
+  return true;
+}
+void cf_free_exported_clauses(CfExportedClause* clauses, size_t n) {
+  size_t i;
+  if (clauses == NULL) return;
+  for (i = 0; i < n; i++) CfIntVec_free(&clauses[i].literals);
+  cfp_free(clauses); /* array grew via cf_grow_bytes (cfp_* indirection) */
 }
 void cf_set_synthesis_branching(CfSolver* s, bool enabled) {
   if (s == NULL || s->synthesis_branching == enabled) return;
@@ -5101,6 +5230,7 @@ void cf_free(CfSolver* s) {
   CfU32Vec_free(&s->assumption_seen);
   CfIntVec_free(&s->core_stack);
   CfIntVec_free(&s->model);
+  cf_free_exported_clauses(s->exported_clauses, s->exported_len);
   CfIntVec_free(&s->vmtf_prev);
   CfIntVec_free(&s->vmtf_next);
   CfU64Vec_free(&s->vmtf_stamp);

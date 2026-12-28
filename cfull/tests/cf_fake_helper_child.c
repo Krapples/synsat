@@ -25,10 +25,18 @@
  *   garbage       "hello\n", exit 0 (parse failure upstream)
  *   exit_mismatch "s SATISFIABLE\nv -1 2 0\n", exit 20
  *   sleep         sleep 30 s
+ *   proof_unsat   UNSATISFIABLE exit 20; with --factor=false writes the
+ *                 canned binary DRUP proof of PHP(4,3) (see
+ *                 cf_write_canned_proof) to the proof path (last argv),
+ *                 for the Phase 11B competitive kissat-proof-lane tests
+ *   pref_convert  factored argv (no --factor=false): sleep 6 s then
+ *                 UNSAT; proof argv: sleep 7 s, canned proof, UNSAT
+ *                 (Phase 11B preference-wait conversion test)
  * Output is binary mode on Windows (byte-identical everywhere). */
 #if !defined(_WIN32)
 #define _POSIX_C_SOURCE 200809L
 #endif
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -134,8 +142,53 @@ static int run_satsuma(int argc, char** argv) {
   return cf_copy_file(in_path, out_path);
 }
 
-static int run_kissat(void) {
+static void cf_sleep_seconds(int seconds) {
+#if defined(_WIN32)
+  Sleep((DWORD)seconds * 1000);
+#else
+  struct timespec ts;
+  ts.tv_sec = seconds;
+  ts.tv_nsec = 0;
+  while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {
+  }
+#endif
+}
+
+/* Canned binary DRUP proof of PHP(4,3) (lemmas (-2 7 4), (-6 10 7),
+ * (-1), (-9 7), (-8 6), (-12 6), (-5 8 12), (6), () -- the synsat
+ * solver's own --proof output for that CNF, transcoded offline). */
+static int cf_write_canned_proof(const char* path) {
+  static const unsigned char proof[] = {97, 5, 14, 8, 0,  97, 13, 20, 14, 0,
+                                        97, 3, 0,  97, 19, 14, 0, 97, 17, 12,
+                                        0,  97, 25, 12, 0, 97,  11, 16, 24, 0,
+                                        97, 12, 0, 97, 0};
+  FILE* file = cf_open_file(path, "wb");
+  if (file == NULL) return 4;
+  if (fwrite(proof, 1, sizeof(proof), file) != sizeof(proof)) {
+    fclose(file);
+    return 4;
+  }
+  if (fclose(file) != 0) return 4;
+  return 0;
+}
+
+static int run_kissat(int argc, char** argv) {
   const char* mode = cf_mode_env("CF_FAKE_KISSAT_MODE", "unknown");
+  bool proof_argv = false;
+  int i;
+  for (i = 1; i < argc; i++)
+    if (strcmp(argv[i], "--factor=false") == 0) proof_argv = true;
+  if (strcmp(mode, "proof_unsat") == 0 || strcmp(mode, "pref_convert") == 0) {
+    if (strcmp(mode, "pref_convert") == 0)
+      cf_sleep_seconds(proof_argv ? 7 : 6);
+    if (proof_argv && argc >= 2) {
+      int rc = cf_write_canned_proof(argv[argc - 1]);
+      if (rc != 0) return rc;
+    }
+    fputs("s UNSATISFIABLE\n", stdout);
+    fflush(stdout);
+    return 20;
+  }
   if (strcmp(mode, "sleep") == 0) {
     cf_sleep_30();
     return 0;
@@ -177,6 +230,6 @@ int main(int argc, char** argv) {
   _setmode(_fileno(stderr), _O_BINARY);
 #endif
   if (argc >= 2 && strcmp(argv[1], "fix") == 0) return run_satsuma(argc, argv);
-  if (argc >= 2 && strcmp(argv[1], "-q") == 0) return run_kissat();
+  if (argc >= 2 && strcmp(argv[1], "-q") == 0) return run_kissat(argc, argv);
   return 3;
 }
