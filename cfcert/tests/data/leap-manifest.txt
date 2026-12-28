@@ -1,0 +1,80 @@
+# leap-manifest.txt - frozen bench inputs for the LRUP required-exclusion
+# index (team-audit R0 leap fix). Frozen BEFORE the cf_lrup.c edit.
+# Recorded 2026-12-27 at HEAD cd160fdb4914575dfdf1b2d0e70ed814ecbd935c
+# (cf_lrup.c/cf_cube.c byte-identical since 930a020; git diff 930a020..HEAD
+# over those files is empty, per r1-leap.md / r1-deletion.md R2.1).
+#
+# Sources (read-only, Temp artifacts):
+#   Temp/opencode/fullc-astra/leap-930a020/  (k7/k8/shallow packages)
+#   Temp/opencode/fullc-astra/               (xor3 + php9 controls)
+#   Temp/opencode/fullc-astra/leap-930a020/native/synsat_synth.exe (C++ oracle)
+#
+# Fixtures >256 KiB are manifest+regen-command only (not checked in):
+#   k7  5,956,469 B, k8 33,747,144 B, shallow 20,472,962 B, php9 above.
+# The one package <=256 KiB is checked in alongside this manifest:
+#   xor3.k5.cube-lrupb 112,320 B (see below).
+#
+# --- deep cases (acceptance: >=2x both, both batches) ---
+# file=current4k7w4d3.k7.cube-lrupb
+# bytes=5956469
+# sha256=a0e7da6776053c11bd32e981f6e4e3ef04bdbf21e736b17ffda852b759516f4f
+# producer=native/synsat_synth.exe --n 4 --tt 6996 --start 7 --max 7 --cubes 4 --cube-depth 3 --no-cube-split --lrup-binary-prefix current4k7w4d3
+# producer_output=current4k7w4d3.k7.cube-lrupb (per current4k7w4d3.producer.txt:1-3)
+# cubes=45360 workers=4 depth=3
+# file=current4k8w8d3.k8.cube-lrupb
+# bytes=33747144
+# sha256=e75b61f21cb6ab965e1e2742d7009ed06bc489f595a5eb6893f84422abbd875b
+# producer=native/synsat_synth.exe --n 4 --tt 6996 --start 8 --max 8 --cubes 8 --cube-depth 3 --no-cube-split --lrup-binary-prefix current4k8w8d3
+# producer_output=current4k8w8d3.k8.cube-lrupb (per current4k8w8d3.producer.txt:1-3)
+# cubes=89100 workers=8 depth=3
+#
+# --- shallow control (must not regress >3%) ---
+# file=current4k8w4d2.k8.cube-lrupb
+# bytes=20472962
+# sha256=2293b0f9e2d6f3acc004aee48f5240871f6a0d59fb5f1abe013a49fd094b394f
+# producer=native/synsat_synth.exe --n 4 --tt 6996 --start 8 --max 8 --cubes 4 --cube-depth 2 --no-cube-split --lrup-binary-prefix current4k8w4d2
+# producer_output=current4k8w4d2.k8.cube-lrupb (per current4k8w4d2.producer.txt:1-3)
+# cubes=2475 workers=4 depth=2
+#
+# --- XOR3 shallow control (checked in, <=256 KiB) ---
+# file=xor3.k5.cube-lrupb (checked in as cfcert/tests/data/leap-xor3.k5.cube-lrupb.bin
+#   because .gitignore ignores *.cube-lrupb; bytes identical, hash below)
+# bytes=112320
+# sha256=6e8b4b8fc820321abffab6fcbce239a4c8b775bd7e562c5632e3b3a02e5b8a6e
+# sha256_corroborated_by=Temp/opencode/fullc-astra/leap-930a020/paired-cubes.jsonl (same hash, both batches)
+# provenance=Temp/opencode/cube-fixtures/xor3.k5.cube-lrupb (identical copy in
+#   Temp/opencode/fullc-astra/xor3.k5.cube-lrupb); C++ synsat_synth cube-LRUP
+#   output, k=5, 335 cubes solved / 333 covered (cube-fixtures/synth_out.txt).
+#   Exact original synth command not preserved in the artifact dir; treat the
+#   checked-in bytes (hash-pinned above) as the frozen input, not a regen target.
+# cubes=335 covered=333
+#
+# --- PHP9 LRUP controls (text + binary, must not regress >3%) ---
+# file=php9.cnf bytes=3344
+# sha256=a9b1fafbc4a4ae169b719e28dcb3f273cec01f503d52c566e44d11ed052fbb9b
+# file=php9.lrup bytes=1651598
+# sha256=6d1edb4a86d947f18eac0bb1beb68792914c476828d05d70a01fc15b329da2b4
+# file=php9.lratb bytes=709206
+# sha256=0444dbd67bd414c3ced9941d5fe48792d69283d0b81fd6b42f9d6de77ba1fc7f
+# location=Temp/opencode/fullc-astra/{php9.cnf,php9.lrup,php9.lratb}
+# invocation=lrup_check_cf php9.cnf php9.lrup ; lrup_check_cf --binary php9.cnf php9.lratb
+#
+# --- oracle / baseline exes at freeze time (for provenance comparison) ---
+# native/synsat_synth.exe (leap-930a020/native, C++ producer)
+#   bytes=1307648 sha256=f16216d577aeb888861f569a1e815c6c69623e5b2ed5944a931696516ef50145
+# build-fullc-zoo2b/cfcert/cube_certificate_cf.exe bytes=84992
+#   sha256=91aa002184b322c076a7a45406091d37b6d32d4b7436306c7f5dddd6c10de1a8
+# build-fullc-zoo2b/cube_certificate.exe (C++) bytes=184320
+#   sha256=aa9a63939fe476473ac5b7494abefccf0529cea2d52e418c28764b73076b5ef5
+# NOTE: acceptance baseline is a FRESH HEAD build (build-fullc-leap-base),
+# not the zoo2b exes above; zoo2b TUs are source-identical for cf_lrup.c.
+#
+# --- regeneration caveat ---
+# Parallel cube scheduling can change part sizes on rerun (leap-report.md:
+# "Reruns with parallel scheduling can give different part sizes: reuse the
+# saved bytes"). The regen commands above are therefore provenance, not a
+# byte-identical guarantee for w4/w8. Regen attempt 2026-12-27 with the
+# native oracle exe above (k7 command verbatim, prefix redirected to
+# Temp/opencode/leapfix-regen/): produced current4k7w4d3.k7.cube-lrupb
+# 6,038,481 B sha256=c0200103ebda5a8a0516ce1d918d844dedcd46355a203f07e83cc57a813cf637
+# != frozen 5,956,469 B (a0e7da67...). Frozen bytes above are authoritative.

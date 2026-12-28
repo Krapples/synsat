@@ -341,6 +341,143 @@ static void test_required(void) {
   cf_cnf_free(&cnf);
 }
 
+/* Indexed required-exclusion path (n_required > 256): duplicates are
+ * collapsed per distinct key, discharge decrements only on the 1->0
+ * pending transition (re-adding a discharged key is a no-op), deletion
+ * steps never resurrect a discharged key, definitional additions never
+ * discharge, and the finish gate still rejects a pending exclusion.
+ * The n_required == 256 case pins the untouched linear path. */
+static void test_required_indexed(void) {
+  bool loaded = false;
+  CfCnf cnf = load_cnf_from_string("p cnf 1 2\n1 0\n-1 0\n", &loaded);
+  CHECK(loaded, "indexed required cnf load");
+  static const int32_t one[] = {1};
+  static const int32_t two[] = {2};
+  static const int32_t zero[] = {0};
+  CfClauseRef req[512];
+  CfLrupResult r;
+  FILE* f;
+
+  /* boundary: exactly 256 duplicates stay linear; 257 take the index */
+  for (size_t n = 256; n <= 257; n++) {
+    for (size_t i = 0; i < n; i++) req[i].lits = one, req[i].len = 1;
+    f = tmp_from_string("3 1 0 1 0\n");
+    r = cf_check_lrup(&cnf, f, req, n, CF_NO_DEADLINE);
+    if (f) fclose(f);
+    CHECK(r.ok && !r.refuted && r.lemmas == 1,
+          "dup-collapse n=%zu ok msg=%s", n, r.message);
+  }
+
+  /* duplicates collapsed: 300 copies of (1), one lemma discharges */
+  for (size_t i = 0; i < 300; i++) req[i].lits = one, req[i].len = 1;
+  f = tmp_from_string("3 1 0 1 0\n");
+  r = cf_check_lrup(&cnf, f, req, 300, CF_NO_DEADLINE);
+  if (f) fclose(f);
+  CHECK(r.ok && !r.refuted, "indexed dup discharge ok msg=%s", r.message);
+
+  /* re-adding an already-discharged key is a no-op (no underflow) */
+  f = tmp_from_string("3 1 0 1 0\n4 1 0 1 0\n");
+  r = cf_check_lrup(&cnf, f, req, 300, CF_NO_DEADLINE);
+  if (f) fclose(f);
+  CHECK(r.ok && !r.refuted && r.lemmas == 2,
+        "indexed re-add discharged ok lemmas=%zu msg=%s", r.lemmas, r.message);
+
+  /* deletion of the discharging lemma does not resurrect the key */
+  f = tmp_from_string("3 1 0 1 0\n3 d 3 0\n");
+  r = cf_check_lrup(&cnf, f, req, 300, CF_NO_DEADLINE);
+  if (f) fclose(f);
+  CHECK(r.ok && !r.refuted && r.deletions == 1,
+        "indexed deletion no-resurrect ok deletions=%zu msg=%s", r.deletions, r.message);
+
+  /* a distinct pending key still fails the finish gate (indexed) */
+  req[300].lits = two;
+  req[300].len = 1;
+  f = tmp_from_string("3 1 0 1 0\n");
+  r = cf_check_lrup(&cnf, f, req, 301, CF_NO_DEADLINE);
+  if (f) fclose(f);
+  CHECK(!r.ok && r.failed_line == 1 &&
+            strcmp(r.message, "proof is missing a required exclusion") == 0,
+        "indexed pending rejects msg=%s line=%zu", r.message, r.failed_line);
+
+  /* empty required clause (len 0, lits NULL) sorts/searches safely */
+  req[300].lits = NULL;
+  req[300].len = 0;
+  f = tmp_from_string("3 1 0 1 0\n");
+  r = cf_check_lrup(&cnf, f, req, 301, CF_NO_DEADLINE);
+  if (f) fclose(f);
+  CHECK(!r.ok && strcmp(r.message, "proof is missing a required exclusion") == 0,
+        "indexed empty-required pending rejects msg=%s", r.message);
+  f = tmp_from_string("3 0 1 2 0\n");
+  r = cf_check_lrup(&cnf, f, req, 301, CF_NO_DEADLINE);
+  if (f) fclose(f);
+  CHECK(r.ok && r.refuted, "indexed empty-required refuted ok msg=%s", r.message);
+
+  /* invalid literal late in the indexed list fails closed at init */
+  for (size_t i = 0; i < 300; i++) req[i].lits = one, req[i].len = 1;
+  req[250].lits = zero;
+  req[250].len = 1;
+  f = tmp_from_string("3 1 0 1 0\n");
+  r = cf_check_lrup(&cnf, f, req, 300, CF_NO_DEADLINE);
+  if (f) fclose(f);
+  CHECK(!r.ok && r.failed_line == 0 &&
+            strcmp(r.message, "invalid required exclusion literal") == 0,
+        "indexed invalid literal rejects msg=%s line=%zu", r.message, r.failed_line);
+  cf_cnf_free(&cnf);
+
+  /* sparse/large literal IDs through sort + search */
+  CfCnf big = load_cnf_from_string("p cnf 2000000 2\n2000000 0\n-2000000 0\n", &loaded);
+  CHECK(loaded, "indexed sparse cnf load");
+  static const int32_t big_pos[] = {2000000};
+  static const int32_t big_neg[] = {-2000000};
+  for (size_t i = 0; i < 150; i++) req[i].lits = big_pos, req[i].len = 1;
+  for (size_t i = 150; i < 300; i++) req[i].lits = big_neg, req[i].len = 1;
+  f = tmp_from_string("3 2000000 0 1 0\n4 -2000000 0 2 0\n");
+  r = cf_check_lrup(&big, f, req, 300, CF_NO_DEADLINE);
+  if (f) fclose(f);
+  CHECK(r.ok && !r.refuted && r.lemmas == 2,
+        "indexed sparse ids discharged ok msg=%s", r.message);
+  cf_cnf_free(&big);
+
+  /* DEFINE gate: a definitional addition equal to a required clause
+   * must not discharge it; a non-definitional one must */
+  CfCnf defcnf = load_cnf_from_string("p cnf 2 3\n1 0\n-1 0\n2 0\n", &loaded);
+  CHECK(loaded, "indexed define cnf load");
+  static const int32_t def_clause[] = {-3, 1, 2};
+  for (size_t i = 0; i < 300; i++) req[i].lits = def_clause, req[i].len = 3;
+  f = tmp_from_string("define 3 xor 1 2\n");
+  r = cf_check_lrup(&defcnf, f, req, 300, CF_NO_DEADLINE);
+  if (f) fclose(f);
+  CHECK(!r.ok && strcmp(r.message, "proof is missing a required exclusion") == 0,
+        "indexed definitional does not discharge msg=%s", r.message);
+  f = tmp_from_string("4 -3 1 2 0 1 0\n");
+  r = cf_check_lrup(&defcnf, f, req, 300, CF_NO_DEADLINE);
+  if (f) fclose(f);
+  CHECK(r.ok && !r.refuted, "indexed non-definitional discharges msg=%s", r.message);
+  cf_cnf_free(&defcnf);
+
+  /* in-memory steps path: re-added discharged key over the index */
+  static const int32_t clause1[] = {1};
+  static const int32_t clause2[] = {-1};
+  const int32_t* clauses[2] = {clause1, clause2};
+  size_t lens[2] = {1, 1};
+  CfCnf stepcnf;
+  CHECK(cf_cnf_from_clauses(clauses, lens, 2, 1, &stepcnf), "indexed steps cnf build");
+  static const int64_t hint1[] = {1};
+  CfLrupStep steps[2];
+  for (int s = 0; s < 2; s++) {
+    steps[s].literals = clause1;
+    steps[s].n_literals = 1;
+    steps[s].hints = hint1;
+    steps[s].n_hints = 1;
+    steps[s].deletion = 0;
+  }
+  for (size_t i = 0; i < 300; i++) req[i].lits = one, req[i].len = 1;
+  r = cf_check_lrup_steps(&stepcnf, steps, 2, req, 300, NULL, 0, CF_NO_DEADLINE);
+  CHECK(r.ok && !r.refuted && r.lemmas == 2,
+        "indexed steps re-add ok lemmas=%zu msg=%s", r.lemmas, r.message);
+  cf_cnf_free(&stepcnf);
+}
+
 static void test_steps_and_writers(void) {
   static const int32_t clause1[] = {1};
   static const int32_t clause2[] = {-1};
@@ -499,6 +636,7 @@ int main(int argc, char** argv) {
   test_define_gauss();
   test_malformed_and_edges();
   test_required();
+  test_required_indexed();
   test_steps_and_writers();
   test_varset_membership();
   printf("cfcert checks=%d failures=%d\n", checks, fails);

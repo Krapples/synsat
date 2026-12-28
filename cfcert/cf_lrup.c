@@ -299,8 +299,23 @@ typedef struct {
   size_t defines_len;
   size_t defines_cap;
   CfOwnedClause* missing;
+  /* Required-exclusion list. Single ownership invariant: the entries
+   * missing[0..missing_owned) are the only ones whose lits replay owns;
+   * cf_replay_free frees exactly those, exactly once, on every path.
+   * Linear path (n_required <= CF_MISSING_INDEX_THRESHOLD): missing_len
+   * is the owned count and discharge swap-erases (owned == len always).
+   * Indexed path: after sort+compaction missing_owned is the distinct
+   * count (entries at/after it are NULLed), missing_len is the
+   * *remaining* distinct count, and discharge only clears the pending
+   * bit and decrements missing_len on the 1->0 transition. The finish
+   * gate (missing_len != 0) therefore reads identically on both paths.
+   * Discharge retains lits until cf_replay_free; init already held all
+   * copies, so peak memory is unchanged. */
   size_t missing_len;
   size_t missing_cap;
+  size_t missing_owned;
+  uint8_t* missing_pending; /* packed pending bits, indexed path only */
+  bool missing_indexed;
   CfPhiRecord* phi_records;
   size_t phi_records_len;
   size_t phi_records_cap;
@@ -432,13 +447,68 @@ static bool cf_replay_erase(CfReplay* r, uint64_t id) {
   return cf_fail(r, "deletion refers to a missing clause");
 }
 
+/* Required-count threshold for the sorted index: at or below this the
+ * linear path below is used byte-for-byte as before. */
+#define CF_MISSING_INDEX_THRESHOLD 256u
+
+/* Context-free element-only comparator (len first, then memcmp): reads
+ * only the two CfOwnedClause elements, uses the same total order for
+ * sort and search, never dereferences NULL for len==0, and never forms
+ * a len difference in int. No TU-global sort context (correctness F4
+ * lesson: this TU is also compiled in the thread-safe cfull_lib copy). */
+static int cf_cmp_owned_clause(const CfOwnedClause* x, const CfOwnedClause* y) {
+  if (x->len != y->len) return x->len < y->len ? -1 : 1;
+  if (x->len == 0) return 0;
+  return memcmp(x->lits, y->lits, x->len * sizeof(int32_t));
+}
+
+static int cf_cmp_owned_clause_qsort(const void* a, const void* b) {
+  return cf_cmp_owned_clause((const CfOwnedClause*)a, (const CfOwnedClause*)b);
+}
+
+static bool cf_missing_pending_get(const CfReplay* r, size_t i) {
+  return (r->missing_pending[i >> 3] >> (i & 7u)) & 1u;
+}
+
+static void cf_missing_pending_clear(CfReplay* r, size_t i) {
+  r->missing_pending[i >> 3] &= (uint8_t)~(1u << (i & 7u));
+}
+
 static void cf_missing_erase_matching(CfReplay* r, const int32_t* lits, size_t len) {
+  if (r->missing_indexed) {
+    /* Binary search over the distinct sorted keys in
+     * missing[0..missing_owned); decrement only on the 1->0 pending
+     * transition, so re-adding a discharged key is a no-op. Deletion
+     * steps never touch this state (no resurrection). */
+    CfOwnedClause probe;
+    probe.lits = (int32_t*)lits;
+    probe.len = len;
+    size_t lo = 0;
+    size_t hi = r->missing_owned;
+    while (lo < hi) {
+      size_t mid = lo + (hi - lo) / 2;
+      int cmp = cf_cmp_owned_clause(&probe, &r->missing[mid]);
+      if (cmp == 0) {
+        if (cf_missing_pending_get(r, mid)) {
+          cf_missing_pending_clear(r, mid);
+          r->missing_len--;
+        }
+        return;
+      }
+      if (cmp < 0)
+        hi = mid;
+      else
+        lo = mid + 1;
+    }
+    return;
+  }
   for (size_t i = 0; i < r->missing_len; i++) {
     if (r->missing[i].len == len &&
         (len == 0 || memcmp(r->missing[i].lits, lits, len * sizeof(int32_t)) == 0)) {
       free(r->missing[i].lits);
       r->missing[i] = r->missing[r->missing_len - 1];
       r->missing_len--;
+      r->missing_owned = r->missing_len; /* linear: owned == len */
       return;
     }
   }
@@ -450,6 +520,7 @@ static bool cf_missing_insert(CfReplay* r, CfOwnedClause clause) /* takes owners
                    sizeof(CfOwnedClause)))
     return false;
   r->missing[r->missing_len++] = clause;
+  r->missing_owned++;
   return true;
 }
 
@@ -494,8 +565,9 @@ static void cf_replay_free(CfReplay* r) {
   cf_varset_free(&r->cnf_vars);
   cf_varset_free(&r->seen_vars);
   free(r->defines);
-  for (size_t i = 0; i < r->missing_len; i++) free(r->missing[i].lits);
+  for (size_t i = 0; i < r->missing_owned; i++) free(r->missing[i].lits);
   free(r->missing);
+  free(r->missing_pending);
   free(r->phi_records);
   free(r->phi_hints);
 }
@@ -512,37 +584,102 @@ static bool cf_replay_init(CfReplay* r, const CfCnf* cnf, const CfClauseRef* req
       return false;
     }
   }
-  for (size_t i = 0; i < n_required; i++) {
-    const CfClauseRef* req = &required[i];
-    if (req->len != 0 && req->lits == NULL) {
-      cf_fail(r, "invalid required exclusion literal");
+  if (n_required > CF_MISSING_INDEX_THRESHOLD) {
+    /* Indexed build: allocate pending bits first (sized by the input
+     * count, overflow-checked), copy every required clause (no dup
+     * check), then one in-place qsort over the owned array and one
+     * compaction pass freeing adjacent duplicates. missing_owned tracks
+     * the inserted count until compaction, so every failure exit below
+     * is freed exactly once by cf_replay_free. */
+    if (n_required > SIZE_MAX - 7u) {
+      cf_fail(r, "out of memory");
       return false;
     }
-    for (size_t j = 0; j < req->len; j++) {
-      if (!cfcert_valid_literal(req->lits[j])) {
+    size_t pending_bytes = (n_required + 7u) / 8u;
+    r->missing_pending = (uint8_t*)calloc(pending_bytes, 1);
+    if (r->missing_pending == NULL) {
+      cf_fail(r, "out of memory");
+      return false;
+    }
+    r->missing_indexed = true;
+    for (size_t i = 0; i < n_required; i++) {
+      const CfClauseRef* req = &required[i];
+      if (req->len != 0 && req->lits == NULL) {
         cf_fail(r, "invalid required exclusion literal");
         return false;
       }
-    }
-    CfOwnedClause owned;
-    if (!cf_copy_clause_sorted(req->lits, req->len, &owned)) {
-      cf_fail(r, "out of memory");
-      return false;
-    }
-    bool dup = false;
-    for (size_t k = 0; k < r->missing_len; k++) {
-      if (r->missing[k].len == owned.len &&
-          (owned.len == 0 || memcmp(r->missing[k].lits, owned.lits, owned.len * sizeof(int32_t)) == 0)) {
-        dup = true;
-        break;
+      for (size_t j = 0; j < req->len; j++) {
+        if (!cfcert_valid_literal(req->lits[j])) {
+          cf_fail(r, "invalid required exclusion literal");
+          return false;
+        }
+      }
+      CfOwnedClause owned;
+      if (!cf_copy_clause_sorted(req->lits, req->len, &owned)) {
+        cf_fail(r, "out of memory");
+        return false;
+      }
+      if (!cf_missing_insert(r, owned)) {
+        free(owned.lits);
+        cf_fail(r, "out of memory");
+        return false;
       }
     }
-    if (dup) {
-      free(owned.lits);
-    } else if (!cf_missing_insert(r, owned)) {
-      free(owned.lits);
-      cf_fail(r, "out of memory");
-      return false;
+    if (r->missing_len > 1)
+      qsort(r->missing, r->missing_len, sizeof(CfOwnedClause), cf_cmp_owned_clause_qsort);
+    size_t distinct = 0;
+    for (size_t i = 0; i < r->missing_owned; i++) {
+      if (distinct != 0 &&
+          cf_cmp_owned_clause(&r->missing[i], &r->missing[distinct - 1]) == 0) {
+        free(r->missing[i].lits);
+        r->missing[i].lits = NULL;
+        r->missing[i].len = 0;
+      } else {
+        if (i != distinct) r->missing[distinct] = r->missing[i];
+        distinct++;
+      }
+    }
+    for (size_t i = distinct; i < r->missing_owned; i++) {
+      r->missing[i].lits = NULL;
+      r->missing[i].len = 0;
+    }
+    r->missing_owned = distinct;
+    r->missing_len = distinct;
+    for (size_t i = 0; i < distinct; i++)
+      r->missing_pending[i >> 3] |= (uint8_t)(1u << (i & 7u));
+  } else {
+    for (size_t i = 0; i < n_required; i++) {
+      const CfClauseRef* req = &required[i];
+      if (req->len != 0 && req->lits == NULL) {
+        cf_fail(r, "invalid required exclusion literal");
+        return false;
+      }
+      for (size_t j = 0; j < req->len; j++) {
+        if (!cfcert_valid_literal(req->lits[j])) {
+          cf_fail(r, "invalid required exclusion literal");
+          return false;
+        }
+      }
+      CfOwnedClause owned;
+      if (!cf_copy_clause_sorted(req->lits, req->len, &owned)) {
+        cf_fail(r, "out of memory");
+        return false;
+      }
+      bool dup = false;
+      for (size_t k = 0; k < r->missing_len; k++) {
+        if (r->missing[k].len == owned.len &&
+            (owned.len == 0 || memcmp(r->missing[k].lits, owned.lits, owned.len * sizeof(int32_t)) == 0)) {
+          dup = true;
+          break;
+        }
+      }
+      if (dup) {
+        free(owned.lits);
+      } else if (!cf_missing_insert(r, owned)) {
+        free(owned.lits);
+        cf_fail(r, "out of memory");
+        return false;
+      }
     }
   }
   size_t n_input = cnf != NULL ? cnf->nclauses : 0;
