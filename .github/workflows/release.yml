@@ -107,7 +107,7 @@ jobs:
           DEBIAN_FRONTEND: noninteractive
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake ninja-build g++ git python3 clang
+          sudo apt-get install -y --no-install-recommends cmake ninja-build gcc git python3 clang
 
       - name: Configure (Release, CPU-only, Windows XZ static via vcpkg)
         if: runner.os == 'Windows'

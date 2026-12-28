@@ -11,7 +11,7 @@ any 0.x release). Release procedure: `docs/RELEASING.md`.
 ### Added
 
 - Per-phase ns timers behind opt-in `--phase-timing` (plain CDCL only;
-  default off, no search/default change): C++ `Stats` grows
+  default off, no search/default change): `CfStats` grows
   append-last 114 -> 119 with `propagate_ns`, `minimize_ns`,
   `reduce_database_ns` (inclusive of GC, exclusive of proof recording),
   `garbage_collect_ns` (subset of reduce; never sum the two), and the
@@ -36,6 +36,26 @@ any 0.x release). Release procedure: `docs/RELEASING.md`.
   (check `model_emitted:true` for a witness). No default or library/
   ABI change; no new exit codes.
 
+### Removed
+
+- The legacy C++ solver, libraries, checker programs, synthesis
+  frontend and tests (`cdcl/`, `certificates/`, `synthesis/`,
+  `bindings/synsat_c_api.cpp`, the C++ test files and examples) are
+  deleted; the build is C-only (`project(... LANGUAGES C)`).
+  `synsat.exe`, `synsat_synth` and all seven checkers are the C
+  implementations under their canonical names. The pre-deletion
+  tree remains on branch `legacy/cpp-synsat`.
+- Options removed: `SYNSAT_CPP_SOLVER`, `SYNSAT_CFULL`, `SYNSAT_CP_*`,
+  `SYNSAT_WERROR` (the C targets build warnings-as-errors by
+  default). `build.ps1 -CppSolver` / `-NoCfull` are deprecated
+  no-op stubs for one release (they warn and build the default).
+  Native at-most-one constraints are no longer offered (use the
+  pairwise CNF expansion); synthesis `--portfolio>1`, fence flags,
+  `--auto` and cube-proof packages remain unimplemented (exit 2,
+  as in the C build before this change). The standalone C++ fuzz
+  harness (`tools/fuzz/`) was dropped with the tree; hostile-parser
+  coverage is the `test_cf_io` vectors and cfcert malformed suites.
+
 ### Changed
 
 - Library export break (13A4): the exported CMake targets are now
@@ -46,15 +66,6 @@ any 0.x release). Release procedure: `docs/RELEASING.md`.
   version header is `<synsat/version.h>` (macros only). `build.ps1
   -CppSolver` / `-NoCfull` are deprecated no-op stubs (warn and build
   the default C-only build). See `docs/LIBRARY_API.md`.
-- The native C17 solver (`cfull/`) is now the default `synsat.exe`
-  (`SYNSAT_CFULL` default ON); the legacy C++ solver is opt-in only
-  (`SYNSAT_CPP_SOLVER=ON` / `build.ps1 -CppSolver`, built as
-  `synsat_cpp.exe`, with the C solver then named `synsat_cfull.exe`).
-  `-NoCfull` without `-CppSolver` builds no solver executable. The
-  C++ libraries, tools, tests and `synsat_synth` are unchanged; the
-  C++-only-feature tests are gated on `SYNSAT_CPP_SOLVER`. The
-  pre-swap C++-default state is preserved on branch
-  `legacy/cpp-synsat`.
 - Docs split: exploratory research findings moved verbatim from
   `docs/EVIDENCE.md` to new `docs/RESEARCH.md` (indexed from
   `docs/EVIDENCE.md`); the load-bearing ledger content is unchanged.

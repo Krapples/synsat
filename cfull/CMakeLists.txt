@@ -662,8 +662,8 @@ if(BUILD_TESTING)
   add_test(NAME test_cf_lp_guide COMMAND test_cf_lp_guide)
   # Phase 9 --diagnose scout computations (router fingerprint,
   # tier rules, AMO greedy cover, Farkas scout) as unit oracles;
-  # the byte-exact CLI stdout battery vs synsat_cpp is external
-  # gate evidence (see the Phase 9 diaglp report).
+  # the byte-exact CLI stdout battery vs the former C++ oracle exe
+  # is external gate evidence (see the Phase 9 diaglp report).
   add_executable(test_cf_diagnose tests/test_cf_diagnose.c)
   target_link_libraries(test_cf_diagnose PRIVATE cfull_lib)
   set_target_properties(test_cf_diagnose PROPERTIES

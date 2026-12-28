@@ -1,5 +1,15 @@
 # synsat_fuzz: standalone parser fuzz harness
 
+> **Status (Phase 13): retired.** The C++ harness source and the
+> `SYNSAT_BUILD_FUZZ` build block were deleted in 13A3 under the
+> plan §8b fallback (port to C deferred); passing
+> `-DSYNSAT_BUILD_FUZZ=ON` is now inert. Hostile-parser coverage is
+> carried, more weakly, by the `test_cf_io` vectors and the cfcert
+> malformed-input suites. The text below is retained as the
+> historical record of the former harness (recoverable from git
+> history / `legacy/cpp-synsat`); build and usage instructions in
+> it no longer apply to this tree.
+
 `synsat_fuzz` is a dependency-free mutational fuzzer for synsat's
 hostile-input parsers. libFuzzer is unavailable under MSVC, so this
 harness implements the same basic loop directly: an in-memory seed

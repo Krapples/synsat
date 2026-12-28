@@ -395,8 +395,7 @@ def main() -> int:
 
     # LRUP accessor: enable before clauses (instead of DRUP), copy is
     # repeatable/non-consuming, and the text verifies with the CLI
-    # checker (--check-proof) when a CLI is available. The same bytes
-    # are checker-verified in-process by tests/test_c_api.cpp.
+    # checker (--check-proof) when a CLI is available (checked below).
     with synsat.Solver(lib=lib) as s:
         s.enable_lrup()
         for clause in php:

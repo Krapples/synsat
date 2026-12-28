@@ -15,17 +15,16 @@ be run against this set and compared instance-by-instance.
 - Known-hard targets included (4): `adv_gc_n200_k12`, `clique_n5_k10`,
   `homer20`, `xor_op_n40_d3` (flagged `hard_target` in the manifest)
 
-Current-state note (added after the C-default swap): the baselines
-below were measured on 2026-12-10 with the then-default C++ `synsat`
-binary quoted in "How the baselines were measured". On current
-`master` the default `synsat.exe` is the C solver (`cfull/`), which
-rejects `--competitive` (exit 2, unsupported), and the C++ solver is
-opt-in (`SYNSAT_CPP_SOLVER=ON` / `build.ps1 -CppSolver`, built as
-`synsat_cpp.exe`). The competitive baseline therefore needs a C++
-solver build, and the "default" baseline is the historical plain
-C++ CDCL configuration — not a like-for-like measurement of the
-current default C executable. The measured table and manifest are
-unchanged.
+Historical-baseline label (Phase 13D): the baselines below are
+historical evidence measured on 2026-12-10/11 with the C++ 0.9.0
+`synsat` binary quoted in "How the baselines were measured". The
+C++ tree has since been deleted; `synsat.exe` is now the C solver
+(`cfull/`), which accepts the same `--competitive` / plain configs,
+but neither baseline is a like-for-like measurement of the current
+C executable and neither is a C gate target. Current C gates are
+`tools/counter_budgets.*` (`test_counter_budgets`) and the
+differential audit (`test_differential_audit`). The measured table
+and `manifest.json` are unchanged historical records.
 
 ## Files
 
@@ -178,9 +177,9 @@ precise (see Caveats).
 3. On a quiescent machine, sequentially for each instance: decompress to
    temp, run competitive and default with the same caps and
    median-of-3-for-<10 s protocol, verify SAT models, assert verdicts.
-   The competitive config needs the opt-in C++ solver executable
-   (`synsat_cpp.exe`); the current default C `synsat.exe` rejects
-   `--competitive`.
+   Use the current C `synsat.exe`; a re-baseline produced this way is
+   a new C-baseline corpus version, not a continuation of the
+   historical C++ numbers above.
 4. Update only the baseline/verdict/run fields and the measurement block
    (date, wall accounting, cap trims with reasons). Do not change instance
    files, hashes, or expected verdicts as part of a re-baseline; changing
@@ -226,9 +225,11 @@ present file yields exit 1 with a hash mismatch.
 [--only SUBSTR[,SUBSTR...]] [--cap-scale N] [--ratio N] [--strict]
 [--synsat PATH] [--manifest PATH] [--json-out PATH] [--md-out PATH]`
 
-(For the `competitive` config, pass `--synsat <path-to-synsat_cpp.exe>`
-from a `SYNSAT_CPP_SOLVER=ON` build; the script's default path,
-`build/synsat.exe`, is now the C solver and rejects `--competitive`.)
+(The `competitive` config runs the C `synsat.exe` with
+`--competitive`; the script's default path searches
+`build/cfull/synsat.exe` first, then `build/synsat.exe`. Baselines
+in the manifest remain the historical C++ measurements labelled
+above.)
 
 Sequentially reruns synsat over (a subset of) the corpus: decompresses each
 `.cnf.xz` to a temp file (deleted afterwards), verifies the decompressed

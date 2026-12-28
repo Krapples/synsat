@@ -167,6 +167,9 @@ As it applies to library use (CLI wording:
   [`docs/man/synsat.1`](man/synsat.1) for the CLI wording.
   Bound-conditional claims (archived bounds, caller-supplied
   `--start`) rest on an assumed lower bound, not a proof.
+- Native at-most-one constraints are not offered (the former C++
+  library API was dropped with the C++ tree); use a pairwise CNF
+  expansion instead.
 
 ## Thread safety
 
@@ -236,4 +239,7 @@ cold-restart seeding details, clause export/exchange
 (`first_mode_phase_conflicts`, `rephase_kissat` in `CfOptions`) are
 **experimental and not promised**: they may change
 or disappear in a minor release. Component-tier headers carry the
-same caveat.
+same caveat. In the synthesizer, the SD0 decision census and SOB
+arms are additionally exposed through environment knobs
+(`SYNSAT_DECISION_CENSUS`, `SYNSAT_SOB_ARM`, …) applied per encoder;
+those knobs are experimental on the same terms.

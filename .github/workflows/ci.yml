@@ -1,5 +1,5 @@
 # CI -- windows-latest: configure (Ninja + MSVC), build, ctest.
-#       ubuntu-24.04:   configure (Ninja + g++, SYNSAT_WERROR=ON), build, ctest.
+#       ubuntu-24.04:   configure (Ninja + gcc), build, ctest.
 #
 # STATUS: UNTESTED until first push. This workflow was authored in a local
 # environment without access to a GitHub-hosted runner, so every
@@ -8,7 +8,7 @@
 # first push to GitHub runs it. Treat the first CI failure as workflow
 # debugging, not necessarily a product-code failure. The Linux job's
 # configure/build/ctest commands were additionally replicated locally in a
-# WSL Debian clone (older g++/cmake than ubuntu-24.04 ships); see the
+# WSL Debian clone (older gcc/cmake than ubuntu-24.04 ships); see the
 # accompanying change report for what that did and did not cover.
 #
 # Toolchain notes (runner assumptions to confirm on first run):
@@ -99,7 +99,7 @@ jobs:
         run: ctest --test-dir build --output-on-failure --parallel
 
   build-and-test-linux:
-    name: Build and test (ubuntu-24.04, Ninja/g++, WERROR)
+    name: Build and test (ubuntu-24.04, Ninja/gcc)
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -111,34 +111,32 @@ jobs:
         with:
           python-version: "3.12"
 
-      # cmake/ninja/g++ are preinstalled on ubuntu-24.04 runners, but install
+      # cmake/ninja/gcc are preinstalled on ubuntu-24.04 runners, but install
       # them explicitly so the job does not depend on image contents. clang
       # is installed for toolchain completeness / future opt-in targets; this
-      # job compiles with g++ (see Configure). python3 is the interpreter
+      # job compiles with gcc (see Configure). python3 is the interpreter
       # CMake's find_package(Python3) looks for on Linux (setup-python above
       # also provides one); the differential-audit test is skipped silently
       # if neither is found, so having one present matters.
-      - name: Install toolchain (cmake, ninja, g++, clang)
+      - name: Install toolchain (cmake, ninja, gcc, clang)
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            cmake ninja-build g++ clang git python3
+            cmake ninja-build gcc clang git python3
 
-      # Release + warnings-as-errors for synsat_core (SYNSAT_WERROR adds
-      # -Werror -Wpedantic for GNU/Clang; see CMakeLists.txt). CPU-only build:
-      # SYNSAT_BUILD_LRAT_ISA defaults OFF and is spelled out so a future
-      # default change cannot silently turn this job into a clang-LLVM build.
-      # (GPU/CUDA targets were archived out of tree; see CMakeLists.txt.)
-      - name: Configure (CMake, Ninja, Release, WERROR, CPU-only)
+      # Release build; the C libraries compile warnings-as-errors by
+      # construction (-Werror; see the subdir CMakeLists.txt files).
+      # CPU-only build: SYNSAT_BUILD_LRAT_ISA defaults OFF and is spelled
+      # out so a future default change cannot silently turn this job into
+      # a clang-LLVM build.
+      - name: Configure (CMake, Ninja, Release, CPU-only)
         env:
           CC: gcc
-          CXX: g++
         run: |
           cmake -S . -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
-            -DSYNSAT_WERROR=ON \
             -DSYNSAT_BUILD_LRAT_ISA=OFF
 
       - name: Build
@@ -152,7 +150,7 @@ jobs:
         run: ctest --test-dir build --output-on-failure --parallel
 
   build-and-test-linux-ubsan:
-    name: Build and test (ubuntu-24.04, Ninja/g++, UBSan gating)
+    name: Build and test (ubuntu-24.04, Ninja/gcc, UBSan gating)
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -164,13 +162,13 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install toolchain (cmake, ninja, g++)
+      - name: Install toolchain (cmake, ninja, gcc)
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            cmake ninja-build g++ git python3
+            cmake ninja-build gcc git python3
 
       # UBSan-only gating job (verified locally in WSL: 21/21 clean, see
       # asan/report.md in evidence). ASan combined gating is BLOCKED on an
@@ -180,11 +178,9 @@ jobs:
       - name: Configure (CMake, Ninja, Debug, UBSan, CPU-only)
         env:
           CC: gcc
-          CXX: g++
         run: |
           cmake -S . -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Debug \
-            -DCMAKE_CXX_FLAGS='-fsanitize=undefined -fno-sanitize-recover=all' \
             -DCMAKE_C_FLAGS='-fsanitize=undefined -fno-sanitize-recover=all' \
             -DCMAKE_EXE_LINKER_FLAGS='-fsanitize=undefined' \
             -DCMAKE_SHARED_LINKER_FLAGS='-fsanitize=undefined' \
@@ -200,7 +196,7 @@ jobs:
         run: ctest --test-dir build --output-on-failure --parallel
 
   build-and-test-linux-asan:
-    name: Build and test (ubuntu-24.04, Ninja/g++, ASan+UBSan, non-gating)
+    name: Build and test (ubuntu-24.04, Ninja/gcc, ASan+UBSan, non-gating)
     # Non-gating until native-runner qualification: locally (WSL) ASan is
     # blocked by an environmental PIE/ASLR x sanitizer-shadow interaction
     # (hello-world reproduces; setarch/-no-pie clean; TSan zero races);
@@ -220,22 +216,20 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install toolchain (cmake, ninja, g++)
+      - name: Install toolchain (cmake, ninja, gcc)
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            cmake ninja-build g++ git python3
+            cmake ninja-build gcc git python3
 
       - name: Configure (CMake, Ninja, Debug, ASan+UBSan, CPU-only)
         env:
           CC: gcc
-          CXX: g++
         run: |
           cmake -S . -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Debug \
-            -DCMAKE_CXX_FLAGS='-fsanitize=address,undefined -fno-sanitize-recover=all' \
             -DCMAKE_C_FLAGS='-fsanitize=address,undefined -fno-sanitize-recover=all' \
             -DCMAKE_EXE_LINKER_FLAGS='-fsanitize=address,undefined' \
             -DCMAKE_SHARED_LINKER_FLAGS='-fsanitize=address,undefined' \
@@ -259,13 +253,13 @@ jobs:
       - name: Check out
         uses: actions/checkout@v4
 
-      - name: Install toolchain (cmake, ninja, g++)
+      - name: Install toolchain (cmake, ninja, gcc)
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            cmake ninja-build g++ git
+            cmake ninja-build gcc git
 
       # Library-only build (SYNSAT_BUILD_CLI=OFF), install to a scratch
       # prefix, then configure the standalone consumer in tests/consumer
@@ -275,7 +269,6 @@ jobs:
       - name: Configure (library only, Release)
         env:
           CC: gcc
-          CXX: g++
         run: |
           cmake -S . -B build-lib -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
@@ -291,7 +284,6 @@ jobs:
       - name: Configure consumer against prefix only
         env:
           CC: gcc
-          CXX: g++
         run: |
           cmake -S tests/consumer -B build-consumer -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \

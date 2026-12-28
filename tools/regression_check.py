@@ -20,7 +20,8 @@ Arguments:
                       under the repo root, i.e. this script's parent's
                       parent). Instance .cnf.xz files are resolved relative
                       to the manifest's directory.
-    --synsat PATH     synsat binary (default: <repo>/build/synsat.exe).
+    --synsat PATH     synsat binary (default: first existing of
+                      <repo>/build/cfull/synsat.exe, <repo>/build/synsat.exe).
     --config VALUE    competitive | default | both (default: both).
                       competitive adds --competitive; default omits it.
     --only LIST       Comma-separated substrings; an instance is selected
@@ -133,6 +134,21 @@ S_LINE_RE = re.compile(r"^s\s+(SATISFIABLE|UNSATISFIABLE|UNKNOWN)\b", re.M)
 
 def repo_root() -> Path:
     return Path(__file__).resolve().parent.parent
+
+
+def default_synsat_path(root: Path) -> Path:
+    # Root builds place the solver under build/cfull/; build/synsat.*
+    # is kept as a fallback for other layouts (Phase 13D).
+    candidates = [
+        root / "build" / "cfull" / "synsat.exe",
+        root / "build" / "cfull" / "synsat",
+        root / "build" / "synsat.exe",
+        root / "build" / "synsat",
+    ]
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return candidates[0]
 
 
 def is_number(value) -> bool:
@@ -580,7 +596,7 @@ def build_parser():
     ap.add_argument("--md-out", default=None, help="write a Markdown results table")
     # Fill repo-anchored defaults into help text after construction.
     ap.set_defaults(_manifest_default=str(root / "tools" / "frozen30" / "manifest.json"),
-                    _synsat_default=str(root / "build" / "synsat.exe"))
+                    _synsat_default=str(default_synsat_path(root)))
     for a in ap._actions:
         if a.dest == "manifest":
             a.help = a.help % {"default": ap.get_default("_manifest_default")}

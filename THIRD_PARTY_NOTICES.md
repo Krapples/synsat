@@ -6,10 +6,25 @@ texts are reproduced here as required. Helper binaries are NOT part of the
 synsat source tree and are never committed to this repository (`*.exe` is
 gitignored). Verbatim license texts are also vendored under
 `third_party/licenses/` (see `third_party/README.md` for provenance); this
-file is copied beside the C++ solver executable at build time
-whenever a helper is packaged (helper packaging happens only in
-`SYNSAT_CPP_SOLVER=ON` builds, beside `synsat_cpp`), so a packaged
-bundle carries these notices with it.
+file is copied beside the C solver executable (`synsat`) at build
+time whenever a helper is packaged (helper packaging lives in
+`cfull/CMakeLists.txt`, beside `synsat`), so a packaged bundle
+carries these notices with it.
+
+## Vendored Kissat (in-tree)
+
+When built with `SYNSAT_KISSAT_VENDORED=ON`, Kissat `rel-4.0.4` is
+built from the vendored sources under `third_party/kissat/` (MIT;
+see `third_party/kissat/LICENSE`, byte-exact with
+`third_party/licenses/kissat/LICENSE`). This is a separate path from
+the external-helper binary packaged beside `synsat` and described
+below; the vendored build is opt-in only.
+
+## lrat_isa (verified LRUP checker)
+
+The opt-in `SYNSAT_BUILD_LRAT_ISA=ON` build compiles the checked-in
+LLVM export under `cfcert/lrat_isa/`; its license text is in
+`cfcert/lrat_isa/LICENSE`.
 
 ## satsuma 1.4 (with dejavu 2.1 and tsl robin headers)
 

@@ -14,7 +14,7 @@ around it.
       build, run the (reduced) ctest subset.
 - [ ] Install smoke: `cmake --install build --prefix <prefix>`, then
       configure `tests/consumer/` with `-DCMAKE_PREFIX_PATH=<prefix>`
-      only, build, and run `cpp_solver` / `c_api` (version and
+      only, build, and run `cf_solver` / `c_api` (version and
       stats-size output must match the release version).
 - [ ] Shared C API spot-check (when the C API surface changed):
       `-DSYNSAT_BUILD_SHARED_C_API=ON`, list DLL exports
@@ -25,20 +25,18 @@ around it.
 ## 2. Version bump
 
 - [ ] `project(synsat VERSION X.Y.Z …)` in `CMakeLists.txt` (single
-      source; `<synsat/version.hpp>`, `synsat_version()`, the CMake
-      package version file, and CPack all derive from it).
-- [ ] Note the default `synsat.exe` is the C solver (`cfull/`), whose
-      `--version` output is a hardcoded string in `cfull/cf_main.c`
-      (`synsat version 0.1.0 git unknown build unknown`) that does NOT
-      derive from `project(... VERSION ...)`; the C++ solver's
-      (`synsat_cpp`) does. Decide whether the C string needs updating
-      for this release.
+      source; `<synsat/version.h>`, `synsat_version()`, the CMake
+      package version file, CPack, and the `synsat --version` /
+      `synsat_synth --version` output all derive from it — the C
+      executables receive the version through CMake compile defines,
+      so no hardcoded string needs updating).
 - [ ] Grep the tree for the old version string. Update live pins only;
       historical evidence (frozen-corpus manifest, evidence reports)
       stays as recorded.
-- [ ] If `Stats` fields were added/removed, bump
-      `kStatsFieldCount` for C++ `Stats` (the `static_assert`s enforce
-      the arity; `SYNSAT_STATS_FIELD_COUNT` stays at the frozen legacy
+- [ ] If `CfStats` fields were added/removed, bump
+      `CF_STATS_FIELD_COUNT` in `cfull/cf_stats.h` (the
+      `static_assert`s enforce the arity; the legacy
+      `SYNSAT_STATS_FIELD_COUNT` stays at the frozen legacy
       114), run `tools/check_stats_mirrors.py`
       (must PASS), classify any new field core/diag (sized-schema bump
       rules in `docs/LIBRARY_API.md`; legacy 114 never grows), and note

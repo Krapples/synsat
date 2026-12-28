@@ -8,7 +8,7 @@
 # the C and C++ checker targets exist:
 #   MODE=checker  (test_cf_differential_fuzz)
 #   MODE=solver   (test_cf_differential_fuzz_solver; requires CPP_EXE, the
-#                  synsat_cpp oracle. Without it this wrapper prints a
+#                  legacy C++ oracle exe. Without it this wrapper prints a
 #                  single SKIP line and CTest reports the test Skipped via
 #                  SKIP_REGULAR_EXPRESSION, never Failed.)
 if(NOT DEFINED MODE OR "${MODE}" STREQUAL "")
@@ -20,7 +20,7 @@ endif()
 
 if("${MODE}" STREQUAL "solver")
   if(NOT CPP_EXE OR NOT EXISTS "${CPP_EXE}")
-    message(STATUS "SKIP: synsat_cpp oracle exe absent (MODE=solver requires -DCPP_EXE from a legacy C++ build); solver differential mode not registered by cfull/CMakeLists.txt when the oracle target is absent")
+    message(STATUS "SKIP: legacy C++ oracle exe absent (MODE=solver requires -DCPP_EXE from a legacy C++ build); solver differential mode not registered by cfull/CMakeLists.txt when the oracle target is absent")
     set(_diff_fuzz_skip TRUE)
   endif()
 endif()

@@ -6,7 +6,12 @@ these are the instances used in the README quickstart. The end-to-end
 synthesis replay bundle (PARITY4: bounds, witness, proofs, tamper
 controls) lives in [`synthesis_bundle/`](synthesis_bundle/).
 
-Configure with `-DSYNSAT_BUILD_EXAMPLES=ON` (default OFF), then build Release.
-`cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSYNSAT_BUILD_EXAMPLES=ON`
-`cmake --build build`
-Run `./build/synsat_example_basic`, `./build/synsat_example_incremental`, and `./build/synsat_example_cpp_solver` (native C++ `synsat::Solver`; append `.exe` on Windows). With testing enabled the three examples also run as ctest tests (`*_run`). Against an installed package use `<synsat/synsat.hpp>` / `<synsat/synsat_c_api.h>` with `synsat::synsat_core`; see `docs/LIBRARY_API.md` and `tests/consumer/`.
+There are no built example programs in the C-only tree: the former
+C++ example sources were deleted with the C++ tree (the
+`-DSYNSAT_BUILD_EXAMPLES=ON` option no longer exists and is ignored
+if passed). The tested runnable consumer shape is
+[`tests/consumer/`](../tests/consumer/) (`cf_solver` against
+`synsat::cfull_lib` and `c_api` against `synsat::synsat_c_api`);
+against an installed package use `<synsat/cf_solver.h>` /
+`<synsat/synsat_c_api.h>` as documented in
+[`docs/LIBRARY_API.md`](../docs/LIBRARY_API.md).
