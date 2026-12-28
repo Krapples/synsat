@@ -1468,6 +1468,257 @@ static bool cf_xg_flatten_prim(const CfXgPrimRecordVec* records,
   return true;
 }
 
+/* ---- sparse GF(2) echelon insertion (hybrid, phase 1) ----
+ * Producer-side sparse kernel, implemented here only (cert R5:
+ * cfcert/cf_gf2dep.c stays untouched and shares no code with this;
+ * the checker verifies claimed dependencies, this kernel searches
+ * for pivots). Rows arrive as sorted-unique compressed column ids
+ * in input order; each row is reduced by the basis row at its
+ * smallest column (pivot-indexed array) via sorted symmetric
+ * difference into a reused scratch buffer (no per-step allocation
+ * in the merge), inserted when its pivot column is free. Rank and
+ * inconsistency are pivot-order invariants of the row space, so
+ * verdicts match the dense kernel; the basis rows themselves are
+ * NOT fed to any builder (prim/super/Tier-C basis consumption and
+ * derived-equation extraction stay dense in phase 1).
+ *
+ * Dispatch: sparse only when n_rows*cols exceeds the threshold
+ * (overflow-free division form); below it the dense code runs
+ * byte-identically. Fill-in guard: a row (initial or intermediate)
+ * heavier than clamp(cols/16, 64, 4096), or cumulative merge visits
+ * beyond 512x the input entry count (floor 2^20), aborts the sparse
+ * attempt; the caller discards the local sparse counters and
+ * redoes the system densely, so an abort is counter-identical to
+ * dense-only (bounded waste: the guard fires before the quadratic
+ * fill-in tail). Measured basis for the caps: the planted width-4
+ * 30000-eq/150000-var prototype peaks at intermediate weight 30
+ * (cols~82k, cap 4096), while concentrated width-6 systems over
+ * 2000 vars reach weight 512 with ~10^9 merge visits (cap 125).
+ *
+ * Sparse counter mapping (parity B above threshold; committed to
+ * ge_* only on sparse success): ge_rows_touched = basis-row XOR
+ * steps; ge_wordops = merge element visits (cur+basis lengths per
+ * step); ge_row_entries_scanned = basis elements visited. */
+#define CF_XG_SPARSE_DEFAULT_THRESHOLD ((size_t)4194304)
+static int64_t cf_xg_sparse_threshold_override = -1;
+
+void cf_xor_gauss_sparse_threshold_override_set(int64_t threshold) {
+  cf_xg_sparse_threshold_override = threshold < -1 ? -1 : threshold;
+}
+
+int64_t cf_xor_gauss_sparse_threshold_override_get(void) {
+  return cf_xg_sparse_threshold_override;
+}
+
+size_t cf_xor_gauss_sparse_threshold_default(void) {
+  return CF_XG_SPARSE_DEFAULT_THRESHOLD;
+}
+
+static size_t cf_xg_sparse_threshold(void) {
+  const int64_t o = cf_xg_sparse_threshold_override;
+  return o >= 0 ? (size_t)o : CF_XG_SPARSE_DEFAULT_THRESHOLD;
+}
+
+static bool cf_xg_sparse_warranted(size_t n, size_t cols) {
+  if (n == 0 || cols == 0) return false;
+  return n > cf_xg_sparse_threshold() / cols; /* n*cols > threshold */
+}
+
+static size_t cf_xg_sparse_fill_cap(size_t cols) {
+  size_t cap = cols / 16;
+  if (cap < 64) cap = 64;
+  if (cap > 4096) cap = 4096;
+  return cap;
+}
+
+typedef enum {
+  CF_XG_SPARSE_OK = 0,
+  CF_XG_SPARSE_ABORT,
+  CF_XG_SPARSE_BAIL,
+  CF_XG_SPARSE_OOM
+} CfXgSparseStatus;
+
+typedef struct {
+  int32_t* cols; /* sorted unique compressed column ids */
+  size_t len;
+  int32_t rhs;
+} CfXgSparseRow;
+
+static void cf_xg_sparse_rows_free(CfXgSparseRow* rows, size_t n) {
+  size_t i;
+  if (rows == NULL) return;
+  for (i = 0; i < n; i++) free(rows[i].cols);
+  free(rows);
+}
+
+/* Sort a mapped column list and cancel duplicate pairs (dense
+ * bitset toggle semantics). */
+static CfXgSparseStatus cf_xg_sparse_row_build(const int32_t* in, size_t n_in,
+                                               int32_t rhs,
+                                               CfXgSparseRow* out) {
+  int32_t* cols;
+  size_t w = 0, i = 0;
+  memset(out, 0, sizeof(*out));
+  out->rhs = rhs ? 1 : 0;
+  if (n_in == 0) return CF_XG_SPARSE_OK;
+  cols = (int32_t*)malloc(n_in * sizeof(int32_t));
+  if (cols == NULL) return CF_XG_SPARSE_OOM;
+  memcpy(cols, in, n_in * sizeof(int32_t));
+  if (n_in > 1) qsort(cols, n_in, sizeof(int32_t), cf_xg_cmp_i32);
+  while (i < n_in) {
+    size_t j = i + 1;
+    while (j < n_in && cols[j] == cols[i]) j++;
+    if (((j - i) & 1u) != 0) cols[w++] = cols[i];
+    i = j;
+  }
+  out->cols = cols;
+  out->len = w;
+  return CF_XG_SPARSE_OK;
+}
+
+static CfXgSparseStatus cf_xg_sparse_eliminate(const CfXgSparseRow* rows,
+                                               size_t n, size_t cols,
+                                               uint64_t deadline_ns,
+                                               const bool* cancel,
+                                               size_t* rank_out,
+                                               bool* inconsistent_out,
+                                               size_t* rows_touched_out,
+                                               size_t* wordops_out,
+                                               size_t* entries_out) {
+  typedef struct {
+    int32_t* cols;
+    size_t len;
+    int32_t rhs;
+  } CfXgBasisRow;
+  CfXgBasisRow* basis;
+  CfIntVec cur, tmp;
+  CfXgSparseStatus status = CF_XG_SPARSE_OK;
+  size_t rank = 0, touched = 0, visits = 0, scanned = 0, steps = 0;
+  size_t input_entries = 0, work_cap, fill_cap, r;
+  bool inconsistent = false;
+  memset(&cur, 0, sizeof(cur));
+  memset(&tmp, 0, sizeof(tmp));
+  fill_cap = cf_xg_sparse_fill_cap(cols);
+  for (r = 0; r < n; r++) input_entries += rows[r].len;
+  work_cap = (size_t)1 << 20;
+  if (input_entries <= SIZE_MAX / 512) {
+    const size_t scaled = input_entries * 512;
+    if (scaled > work_cap) work_cap = scaled;
+  } else {
+    work_cap = SIZE_MAX;
+  }
+  basis = (CfXgBasisRow*)cfp_calloc(cols != 0 ? cols : 1, sizeof(CfXgBasisRow));
+  if (basis == NULL) return CF_XG_SPARSE_OOM;
+  for (r = 0; r < n && status == CF_XG_SPARSE_OK; r++) {
+    int32_t rhs;
+    bool inserted = false;
+    if ((r & 1023) == 0 && cf_xg_past_deadline(deadline_ns, cancel)) {
+      status = CF_XG_SPARSE_BAIL;
+      break;
+    }
+    if (rows[r].len > fill_cap) {
+      status = CF_XG_SPARSE_ABORT;
+      break;
+    }
+    cur.len = 0;
+    if (rows[r].len > 0) {
+      if (!CfIntVec_reserve(&cur, rows[r].len)) {
+        status = CF_XG_SPARSE_OOM;
+        break;
+      }
+      memcpy(cur.data, rows[r].cols, rows[r].len * sizeof(int32_t));
+      cur.len = rows[r].len;
+    }
+    rhs = rows[r].rhs ? 1 : 0;
+    while (cur.len > 0) {
+      const int32_t pivot = cur.data[0];
+      size_t i1 = 0, i2 = 0;
+      CfIntVec swap;
+      if (pivot < 0 || (size_t)pivot >= cols) {
+        status = CF_XG_SPARSE_OOM;
+        break;
+      }
+      if (basis[pivot].cols == NULL) {
+        basis[pivot].cols = cur.data;
+        basis[pivot].len = cur.len;
+        basis[pivot].rhs = rhs;
+        memset(&cur, 0, sizeof(cur));
+        rank++;
+        inserted = true;
+        break;
+      }
+      touched++;
+      steps++;
+      visits += cur.len + basis[pivot].len;
+      scanned += basis[pivot].len;
+      if (visits > work_cap) {
+        status = CF_XG_SPARSE_ABORT;
+        break;
+      }
+      if ((steps & 1023) == 0 && cf_xg_past_deadline(deadline_ns, cancel)) {
+        status = CF_XG_SPARSE_BAIL;
+        break;
+      }
+      tmp.len = 0;
+      while (i1 < cur.len && i2 < basis[pivot].len) {
+        int32_t v;
+        if (cur.data[i1] < basis[pivot].cols[i2]) {
+          v = cur.data[i1++];
+        } else if (basis[pivot].cols[i2] < cur.data[i1]) {
+          v = basis[pivot].cols[i2++];
+        } else {
+          i1++;
+          i2++;
+          continue;
+        }
+        if (!CfIntVec_push(&tmp, v)) {
+          status = CF_XG_SPARSE_OOM;
+          break;
+        }
+      }
+      if (status != CF_XG_SPARSE_OK) break;
+      while (i1 < cur.len) {
+        if (!CfIntVec_push(&tmp, cur.data[i1++])) {
+          status = CF_XG_SPARSE_OOM;
+          break;
+        }
+      }
+      if (status != CF_XG_SPARSE_OK) break;
+      while (i2 < basis[pivot].len) {
+        if (!CfIntVec_push(&tmp, basis[pivot].cols[i2++])) {
+          status = CF_XG_SPARSE_OOM;
+          break;
+        }
+      }
+      if (status != CF_XG_SPARSE_OK) break;
+      swap = cur;
+      cur = tmp;
+      tmp = swap;
+      rhs ^= basis[pivot].rhs;
+      if (cur.len > fill_cap) {
+        status = CF_XG_SPARSE_ABORT;
+        break;
+      }
+    }
+    if (status != CF_XG_SPARSE_OK) break;
+    if (!inserted && cur.len == 0 && rhs != 0) inconsistent = true;
+  }
+  {
+    size_t b;
+    for (b = 0; b < cols; b++) free(basis[b].cols);
+  }
+  free(basis);
+  CfIntVec_free(&cur);
+  CfIntVec_free(&tmp);
+  if (status != CF_XG_SPARSE_OK) return status;
+  *rank_out = rank;
+  *inconsistent_out = inconsistent;
+  *rows_touched_out = touched;
+  *wordops_out = visits;
+  *entries_out = scanned;
+  return CF_XG_SPARSE_OK;
+}
+
 /* ---- dense bitset inconsistency (xor_gauss.cpp:1183-1300) ---- */
 static bool cf_xg_prim_inconsistent_bitset(const CfXgPrimFlat* eqs, size_t n,
                                            uint64_t deadline_ns) {
@@ -1491,6 +1742,59 @@ static bool cf_xg_prim_inconsistent_bitset(const CfXgPrimFlat* eqs, size_t n,
   }
   cols = column_of.len;
   words = (cols + 63) / 64;
+  if (cf_xg_sparse_warranted(n, cols)) {
+    CfXgSparseRow* srows =
+        (CfXgSparseRow*)cfp_calloc(n != 0 ? n : 1, sizeof(CfXgSparseRow));
+    CfXgSparseStatus sst = CF_XG_SPARSE_OK;
+    if (srows == NULL) {
+      cf_xg_u64map_free(&column_of);
+      return false;
+    }
+    {
+      CfIntVec mapped;
+      size_t si;
+      memset(&mapped, 0, sizeof(mapped));
+      for (si = 0; si < n && sst == CF_XG_SPARSE_OK; si++) {
+        size_t j;
+        if ((si & 1023) == 0 && cf_xg_past_deadline(deadline_ns, NULL)) {
+          sst = CF_XG_SPARSE_BAIL;
+          break;
+        }
+        mapped.len = 0;
+        for (j = 0; j < eqs[si].vars->len; j++) {
+          int32_t col = 0;
+          (void)cf_xg_u64map_get(
+              &column_of, (uint64_t)(uint32_t)eqs[si].vars->data[j], &col);
+          if (!CfIntVec_push(&mapped, col)) {
+            sst = CF_XG_SPARSE_OOM;
+            break;
+          }
+        }
+        if (sst == CF_XG_SPARSE_OK)
+          sst = cf_xg_sparse_row_build(mapped.data, mapped.len,
+                                       eqs[si].rhs, &srows[si]);
+      }
+      CfIntVec_free(&mapped);
+    }
+    if (sst == CF_XG_SPARSE_OK) {
+      size_t srank = 0, stouched = 0, swords = 0, sentries = 0;
+      bool sinc = false;
+      sst = cf_xg_sparse_eliminate(srows, n, cols, deadline_ns, NULL, &srank,
+                                   &sinc, &stouched, &swords, &sentries);
+      cf_xg_sparse_rows_free(srows, n);
+      if (sst == CF_XG_SPARSE_OK) {
+        cf_xg_u64map_free(&column_of);
+        return sinc;
+      }
+    } else {
+      cf_xg_sparse_rows_free(srows, n);
+    }
+    if (sst == CF_XG_SPARSE_BAIL || sst == CF_XG_SPARSE_OOM) {
+      cf_xg_u64map_free(&column_of);
+      return false;
+    }
+    /* Fill-in abort: fall through to the dense kernel below. */
+  }
   if (cf_xg_matrix_skip_logged("prim_inconsistent_bitset", n, cols)) {
     cf_xg_u64map_free(&column_of);
     return false;
@@ -1606,6 +1910,60 @@ static bool cf_xg_supports_inconsistent_bitset(const CfXgClauseVec* supports,
   }
   cols = column_of.len;
   words = (cols + 63) / 64;
+  if (cf_xg_sparse_warranted(n, cols)) {
+    CfXgSparseRow* srows =
+        (CfXgSparseRow*)cfp_calloc(n != 0 ? n : 1, sizeof(CfXgSparseRow));
+    CfXgSparseStatus sst = CF_XG_SPARSE_OK;
+    if (srows == NULL) {
+      cf_xg_u64map_free(&column_of);
+      return false;
+    }
+    {
+      CfIntVec mapped;
+      size_t si;
+      memset(&mapped, 0, sizeof(mapped));
+      for (si = 0; si < n && sst == CF_XG_SPARSE_OK; si++) {
+        size_t j;
+        if ((si & 1023) == 0 && cf_xg_past_deadline(deadline_ns, NULL)) {
+          sst = CF_XG_SPARSE_BAIL;
+          break;
+        }
+        mapped.len = 0;
+        for (j = 0; j < supports->data[si].len; j++) {
+          int32_t col = 0;
+          (void)cf_xg_u64map_get(
+              &column_of, (uint64_t)(uint32_t)supports->data[si].data[j],
+              &col);
+          if (!CfIntVec_push(&mapped, col)) {
+            sst = CF_XG_SPARSE_OOM;
+            break;
+          }
+        }
+        if (sst == CF_XG_SPARSE_OK)
+          sst = cf_xg_sparse_row_build(mapped.data, mapped.len,
+                                       rhs_values[si], &srows[si]);
+      }
+      CfIntVec_free(&mapped);
+    }
+    if (sst == CF_XG_SPARSE_OK) {
+      size_t srank = 0, stouched = 0, swords = 0, sentries = 0;
+      bool sinc = false;
+      sst = cf_xg_sparse_eliminate(srows, n, cols, deadline_ns, NULL, &srank,
+                                   &sinc, &stouched, &swords, &sentries);
+      cf_xg_sparse_rows_free(srows, n);
+      if (sst == CF_XG_SPARSE_OK) {
+        cf_xg_u64map_free(&column_of);
+        return sinc;
+      }
+    } else {
+      cf_xg_sparse_rows_free(srows, n);
+    }
+    if (sst == CF_XG_SPARSE_BAIL || sst == CF_XG_SPARSE_OOM) {
+      cf_xg_u64map_free(&column_of);
+      return false;
+    }
+    /* Fill-in abort: fall through to the dense kernel below. */
+  }
   if (cf_xg_matrix_skip_logged("supports_inconsistent_bitset", n, cols)) {
     cf_xg_u64map_free(&column_of);
     return false;
@@ -3031,9 +3389,69 @@ static bool cf_xg_analyze_impl(const CfCnfFormula* cnf,
     cols = column_of.len;
     words = (cols + 63) / 64;
     result->super_vars = cols;
-    if (cf_xg_matrix_skip_logged("window system", equations.len, cols)) {
-      result->ge_abstain_matrix_cap++;
-    } else {
+    {
+      bool sparse_done = false;
+      if (cf_xg_sparse_warranted(equations.len, cols)) {
+        CfXgSparseRow* srows = (CfXgSparseRow*)cfp_calloc(
+            equations.len != 0 ? equations.len : 1, sizeof(CfXgSparseRow));
+        CfXgSparseStatus sst = CF_XG_SPARSE_OK;
+        if (srows == NULL) {
+          cf_xg_u64map_free(&column_of);
+          cf_xg_window_vec_free(&equations);
+          return false;
+        }
+        for (i = 0; i < equations.len && sst == CF_XG_SPARSE_OK; i++) {
+          size_t k;
+          int32_t mapped[3];
+          if ((i & 1023) == 0 && cf_xg_past_deadline(deadline_ns, cancel)) {
+            sst = CF_XG_SPARSE_BAIL;
+            break;
+          }
+          for (k = 0; k < 3; k++) {
+            const uint64_t key =
+                ((uint64_t)(uint32_t)equations.data[i].supers[k][0] << 32) |
+                (uint64_t)(uint32_t)equations.data[i].supers[k][1];
+            int32_t col = 0;
+            (void)cf_xg_u64map_get(&column_of, key, &col);
+            mapped[k] = col;
+          }
+          sst = cf_xg_sparse_row_build(mapped, 3, equations.data[i].rhs,
+                                       &srows[i]);
+        }
+        if (sst == CF_XG_SPARSE_OK) {
+          size_t srank = 0, stouched = 0, swords = 0, sentries = 0;
+          bool sinc = false;
+          sst = cf_xg_sparse_eliminate(srows, equations.len, cols, deadline_ns,
+                                       cancel, &srank, &sinc, &stouched,
+                                       &swords, &sentries);
+          if (sst == CF_XG_SPARSE_OK) {
+            result->ge_rows_touched += stouched;
+            result->ge_wordops += swords;
+            result->ge_row_entries_scanned += sentries;
+            result->rank = srank;
+            window_inconsistent = sinc;
+            result->ge_sparse_systems++;
+            sparse_done = true;
+          }
+        }
+        cf_xg_sparse_rows_free(srows, equations.len);
+        if (sst == CF_XG_SPARSE_BAIL) {
+          cf_xg_u64map_free(&column_of);
+          cf_xg_window_vec_free(&equations);
+          cf_xg_result_reset(result);
+          return true;
+        }
+        if (sst == CF_XG_SPARSE_OOM) {
+          cf_xg_u64map_free(&column_of);
+          cf_xg_window_vec_free(&equations);
+          return false;
+        }
+        if (sst == CF_XG_SPARSE_ABORT) result->ge_sparse_aborts++;
+      }
+      if (!sparse_done &&
+          cf_xg_matrix_skip_logged("window system", equations.len, cols)) {
+        result->ge_abstain_matrix_cap++;
+      } else if (!sparse_done) {
       uint64_t* rows = NULL;
       unsigned char* rhs = NULL;
       if (!cf_xg_alloc_rows(equations.len, words, &rows, &rhs)) {
@@ -3082,6 +3500,7 @@ static bool cf_xg_analyze_impl(const CfCnfFormula* cnf,
           cf_xg_result_reset(result);
           return true;
         }
+      }
       }
     }
     cf_xg_u64map_free(&column_of);
@@ -3139,9 +3558,89 @@ static bool cf_xg_analyze_impl(const CfCnfFormula* cnf,
     cols = column_of.len;
     words = (cols + 63) / 64;
     result->prim_vars = cols;
-    if (cf_xg_matrix_skip_logged("prim system", prim_flat.len, cols)) {
-      result->ge_abstain_matrix_cap++;
-    } else {
+    {
+      bool sparse_done = false;
+      /* Phase-1 boundary: when derived-equation extraction is
+       * requested the sparse basis does not feed it, so the prim
+       * system stays dense (builder-adjacent consumption). */
+      if (max_derived_equations == 0 &&
+          cf_xg_sparse_warranted(prim_flat.len, cols)) {
+        CfXgSparseRow* srows = (CfXgSparseRow*)cfp_calloc(
+            prim_flat.len != 0 ? prim_flat.len : 1, sizeof(CfXgSparseRow));
+        CfXgSparseStatus sst = CF_XG_SPARSE_OK;
+        if (srows == NULL) {
+          cf_xg_u64map_free(&column_of);
+          cf_xg_prim_flat_vec_free(&prim_flat);
+          cf_xg_prim_record_vec_free(&prim_records);
+          return false;
+        }
+        {
+          CfIntVec mapped;
+          memset(&mapped, 0, sizeof(mapped));
+          for (i = 0; i < prim_flat.len && sst == CF_XG_SPARSE_OK; i++) {
+            size_t j;
+            if ((i & 1023) == 0 &&
+                cf_xg_past_deadline(deadline_ns, cancel)) {
+              sst = CF_XG_SPARSE_BAIL;
+              break;
+            }
+            mapped.len = 0;
+            for (j = 0; j < prim_flat.data[i].vars->len; j++) {
+              int32_t col = 0;
+              (void)cf_xg_u64map_get(
+                  &column_of,
+                  (uint64_t)(uint32_t)prim_flat.data[i].vars->data[j], &col);
+              if (!CfIntVec_push(&mapped, col)) {
+                sst = CF_XG_SPARSE_OOM;
+                break;
+              }
+            }
+            if (sst == CF_XG_SPARSE_OK)
+              sst = cf_xg_sparse_row_build(mapped.data, mapped.len,
+                                           prim_flat.data[i].rhs, &srows[i]);
+          }
+          CfIntVec_free(&mapped);
+        }
+        if (sst == CF_XG_SPARSE_OK) {
+          size_t srank = 0, stouched = 0, swords = 0, sentries = 0;
+          bool sinc = false;
+          sst = cf_xg_sparse_eliminate(srows, prim_flat.len, cols, deadline_ns,
+                                       cancel, &srank, &sinc, &stouched,
+                                       &swords, &sentries);
+          if (sst == CF_XG_SPARSE_OK) {
+            result->ge_rows_touched += stouched;
+            result->ge_wordops += swords;
+            result->ge_row_entries_scanned += sentries;
+            result->prim_rank = srank;
+            prim_inconsistent = sinc;
+            result->ge_sparse_systems++;
+            sparse_done = true;
+          }
+        }
+        cf_xg_sparse_rows_free(srows, prim_flat.len);
+        if (sst == CF_XG_SPARSE_BAIL) {
+          cf_xg_u64map_free(&column_of);
+          cf_xg_prim_flat_vec_free(&prim_flat);
+          cf_xg_prim_record_vec_free(&prim_records);
+          cf_xor_equation_vec_free(&prim_basis_rows);
+          if (cf_xg_past_deadline(deadline_ns, cancel)) {
+            cf_xg_result_reset(result);
+            return true;
+          }
+          return false;
+        }
+        if (sst == CF_XG_SPARSE_OOM) {
+          cf_xg_u64map_free(&column_of);
+          cf_xg_prim_flat_vec_free(&prim_flat);
+          cf_xg_prim_record_vec_free(&prim_records);
+          return false;
+        }
+        if (sst == CF_XG_SPARSE_ABORT) result->ge_sparse_aborts++;
+      }
+      if (!sparse_done &&
+          cf_xg_matrix_skip_logged("prim system", prim_flat.len, cols)) {
+        result->ge_abstain_matrix_cap++;
+      } else if (!sparse_done) {
       uint64_t* rows = NULL;
       unsigned char* rhs = NULL;
       if (!cf_xg_alloc_rows(prim_flat.len, words, &rows, &rhs)) {
@@ -3254,6 +3753,7 @@ static bool cf_xg_analyze_impl(const CfCnfFormula* cnf,
           }
           return false;
         }
+      }
       }
     }
     cf_xg_u64map_free(&column_of);

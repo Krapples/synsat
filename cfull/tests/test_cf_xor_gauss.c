@@ -1578,6 +1578,360 @@ static void deadline_edge_cases(void) {
   cf_cnf_formula_free(&tri);
 }
 
+/* ---- sparse GF(2) hybrid cross-checks ----
+ * Both paths are forced via the threshold override hook (0 = always
+ * sparse, INT64_MAX = always dense); the default threshold must
+ * reproduce the dense path byte-identically below threshold
+ * (including ge_* counters) and the sparse path above it. Rank /
+ * inconsistency verdicts must agree everywhere; Tier-C certs built
+ * under either forcing must pass cf_check_gf2_dep. */
+static void append_xor_eq_clauses(CfCnfFormula* f, const int32_t* vars, int k,
+                                  int rhs) {
+  const int total = 1 << k;
+  int mask, i;
+  for (mask = 0; mask < total; mask++) {
+    int32_t clause[6];
+    int parity = 0;
+    for (i = 0; i < k; i++) {
+      if ((mask >> i) & 1) parity ^= 1;
+      clause[i] = ((mask >> i) & 1) ? -vars[i] : vars[i];
+    }
+    if (parity == rhs) continue;
+    pushn(f, clause, (size_t)k);
+  }
+}
+
+static void gen_planted(CfCnfFormula* f, uint64_t seed, int nvars, int neqs,
+                        int width) {
+  CfMt64 rng;
+  int32_t* sol;
+  int e, i;
+  cf_cnf_formula_init(f);
+  cf_mt64_seed(&rng, seed);
+  sol = (int32_t*)calloc((size_t)nvars + 1, sizeof(int32_t));
+  CHECK(sol != NULL, "gen_planted sol alloc");
+  if (sol == NULL) return;
+  for (i = 1; i <= nvars; i++)
+    sol[i] = (int32_t)(cf_mt64_next(&rng) & 1u);
+  for (e = 0; e < neqs; e++) {
+    int32_t vars[6];
+    int rhs = 0;
+    for (i = 0; i < width; i++) {
+      int32_t v;
+      bool dup;
+      do {
+        int k;
+        v = 1 + (int32_t)(cf_mt64_next(&rng) % (uint64_t)nvars);
+        dup = false;
+        for (k = 0; k < i; k++) dup = dup || vars[k] == v;
+      } while (dup);
+      vars[i] = v;
+      rhs ^= sol[v];
+    }
+    append_xor_eq_clauses(f, vars, width, rhs);
+  }
+  free(sol);
+}
+
+static void crosscheck_analyze(const CfCnfFormula* cnf, const char* what,
+                               bool expect_prim_inconsistent,
+                               bool default_expect_sparse) {
+  CfXorGaussResult dense, sparse, dflt;
+  printf("  crosscheck %s\n", what);
+  cf_xor_gauss_sparse_threshold_override_set(INT64_MAX);
+  cf_xor_gauss_result_init(&dense);
+  CHECK(cf_analyze_xor_gauss(cnf, 0, 6, 200000, 0, NULL, &dense),
+        "%s: dense analyze", what);
+  cf_xor_gauss_sparse_threshold_override_set(0);
+  cf_xor_gauss_result_init(&sparse);
+  CHECK(cf_analyze_xor_gauss(cnf, 0, 6, 200000, 0, NULL, &sparse),
+        "%s: sparse analyze", what);
+  cf_xor_gauss_sparse_threshold_override_set(-1);
+  cf_xor_gauss_result_init(&dflt);
+  CHECK(cf_analyze_xor_gauss(cnf, 0, 6, 200000, 0, NULL, &dflt),
+        "%s: default analyze", what);
+  CHECK(dense.prim_blocks > 0, "%s: prim system present (%zu)", what,
+        dense.prim_blocks);
+  CHECK(dense.prim_inconsistent == expect_prim_inconsistent &&
+            sparse.prim_inconsistent == expect_prim_inconsistent &&
+            dflt.prim_inconsistent == expect_prim_inconsistent,
+        "%s: prim verdicts agree (d=%d s=%d def=%d)", what,
+        dense.prim_inconsistent ? 1 : 0, sparse.prim_inconsistent ? 1 : 0,
+        dflt.prim_inconsistent ? 1 : 0);
+  CHECK(dense.inconsistent == sparse.inconsistent &&
+            dense.inconsistent == dflt.inconsistent,
+        "%s: inconsistent verdicts agree", what);
+  CHECK(dense.prim_rank == sparse.prim_rank &&
+            dense.prim_rank == dflt.prim_rank &&
+            dense.prim_vars == sparse.prim_vars &&
+            dense.prim_vars == dflt.prim_vars &&
+            dense.rank == sparse.rank && dense.rank == dflt.rank &&
+            dense.blocks == sparse.blocks && dense.blocks == dflt.blocks,
+        "%s: ranks/vars agree (prim_rank %zu/%zu/%zu vars %zu/%zu/%zu)", what,
+        dense.prim_rank, sparse.prim_rank, dflt.prim_rank, dense.prim_vars,
+        sparse.prim_vars, dflt.prim_vars);
+  CHECK(dense.ge_sparse_systems == 0 && dense.ge_sparse_aborts == 0,
+        "%s: forced dense has no sparse diagnostics", what);
+  if (default_expect_sparse) {
+    CHECK(sparse.ge_sparse_systems >= 1,
+          "%s: forced sparse dispatched (%zu)", what,
+          sparse.ge_sparse_systems);
+    CHECK(dflt.ge_sparse_systems == sparse.ge_sparse_systems &&
+              dflt.ge_rows_touched == sparse.ge_rows_touched &&
+              dflt.ge_wordops == sparse.ge_wordops &&
+              dflt.ge_row_entries_scanned ==
+                  sparse.ge_row_entries_scanned,
+          "%s: default above threshold == forced sparse counters", what);
+    CHECK(sparse.ge_wordops < dense.ge_wordops / 4,
+          "%s: sparse merge visits < dense wordops/4 (%zu vs %zu)", what,
+          sparse.ge_wordops, dense.ge_wordops);
+  } else {
+    CHECK(dflt.ge_sparse_systems == 0 && dflt.ge_sparse_aborts == 0 &&
+              dflt.ge_rows_touched == dense.ge_rows_touched &&
+              dflt.ge_wordops == dense.ge_wordops &&
+              dflt.ge_row_entries_scanned ==
+                  dense.ge_row_entries_scanned,
+          "%s: default below threshold == dense byte-identical counters",
+          what);
+    CHECK(sparse.ge_sparse_systems >= 1,
+          "%s: forced sparse dispatched under threshold (%zu)", what,
+          sparse.ge_sparse_systems);
+  }
+  cf_xor_gauss_result_free(&dense);
+  cf_xor_gauss_result_free(&sparse);
+  cf_xor_gauss_result_free(&dflt);
+}
+
+static void sparse_crosscheck_cases(void) {
+  printf("sparse_crosscheck_cases\n");
+  CHECK(cf_xor_gauss_sparse_threshold_default() == (size_t)4194304,
+        "sparse default threshold pinned");
+  CHECK(cf_xor_gauss_sparse_threshold_override_get() == -1,
+        "sparse override starts cleared");
+  {
+    CfCnfFormula small;
+    gen_planted(&small, 0x5eed51ULL, 500, 120, 4);
+    crosscheck_analyze(&small, "small consistent (below T)", false, false);
+    cf_cnf_formula_free(&small);
+  }
+  {
+    CfCnfFormula medium;
+    gen_planted(&medium, 0x5eed52ULL, 3000, 800, 4);
+    crosscheck_analyze(&medium, "medium consistent (below T)", false, false);
+    /* derived-extraction boundary: with derivation requested the
+     * prim system must stay dense even when sparse is forced, and
+     * the derived output must equal the dense run exactly. */
+    {
+      CfXorGaussResult d_der, s_der;
+      size_t i;
+      cf_xor_gauss_sparse_threshold_override_set(INT64_MAX);
+      cf_xor_gauss_result_init(&d_der);
+      CHECK(cf_analyze_xor_gauss(&medium, 4096, 6, 200000, 0, NULL, &d_der),
+            "derived boundary: dense analyze");
+      CHECK(d_der.derived_equations.len > 0,
+            "derived boundary: dense derived nonempty (%zu)",
+            d_der.derived_equations.len);
+      cf_xor_gauss_sparse_threshold_override_set(0);
+      cf_xor_gauss_result_init(&s_der);
+      CHECK(cf_analyze_xor_gauss(&medium, 4096, 6, 200000, 0, NULL, &s_der),
+            "derived boundary: forced-sparse analyze");
+      cf_xor_gauss_sparse_threshold_override_set(-1);
+      CHECK(s_der.blocks == 0 && s_der.ge_sparse_systems == 0,
+            "derived boundary: prim stayed dense (blocks=%zu sparse=%zu)",
+            s_der.blocks, s_der.ge_sparse_systems);
+      CHECK(s_der.derived_equations.len == d_der.derived_equations.len,
+            "derived boundary: derived count equal (%zu vs %zu)",
+            s_der.derived_equations.len, d_der.derived_equations.len);
+      for (i = 0; i < s_der.derived_equations.len &&
+                  i < d_der.derived_equations.len;
+           i++) {
+        CHECK(s_der.derived_equations.data[i].rhs ==
+                  d_der.derived_equations.data[i].rhs &&
+              t_clause_equal(&s_der.derived_equations.data[i].vars,
+                             &d_der.derived_equations.data[i].vars),
+              "derived boundary: equation %zu identical", i);
+      }
+      cf_xor_gauss_result_free(&d_der);
+      cf_xor_gauss_result_free(&s_der);
+    }
+    cf_cnf_formula_free(&medium);
+  }
+  {
+    CfCnfFormula large;
+    gen_planted(&large, 0x5eed53ULL, 20000, 3000, 4);
+    crosscheck_analyze(&large, "large consistent (above T)", false, true);
+    cf_cnf_formula_free(&large);
+  }
+  {
+    /* inconsistent above T: replicated a^b=0, b^c=0, a^c=1 triangles
+     * plus planted width-4 filler over a disjoint var range. */
+    CfCnfFormula inc;
+    CfMt64 rng;
+    int32_t* sol;
+    int g, e;
+    cf_cnf_formula_init(&inc);
+    for (g = 0; g < 800; g++) {
+      const int32_t a = 3 * g + 1, b = 3 * g + 2, c = 3 * g + 3;
+      const int32_t ab[2] = {a, b};
+      const int32_t bc[2] = {b, c};
+      const int32_t ac[2] = {a, c};
+      append_xor_eq_clauses(&inc, ab, 2, 0);
+      append_xor_eq_clauses(&inc, bc, 2, 0);
+      append_xor_eq_clauses(&inc, ac, 2, 1);
+    }
+    cf_mt64_seed(&rng, 0x5eed54ULL);
+    sol = (int32_t*)calloc(12401, sizeof(int32_t));
+    CHECK(sol != NULL, "inc filler sol alloc");
+    if (sol != NULL) {
+      int v;
+      for (v = 2401; v <= 12400; v++)
+        sol[v] = (int32_t)(cf_mt64_next(&rng) & 1u);
+      for (e = 0; e < 1000; e++) {
+        int32_t vars[4];
+        int rhs = 0, i;
+        for (i = 0; i < 4; i++) {
+          int32_t x;
+          bool dup;
+          do {
+            int k;
+            x = 2401 + (int32_t)(cf_mt64_next(&rng) % 10000u);
+            dup = false;
+            for (k = 0; k < i; k++) dup = dup || vars[k] == x;
+          } while (dup);
+          vars[i] = x;
+          rhs ^= sol[x];
+        }
+        append_xor_eq_clauses(&inc, vars, 4, rhs);
+      }
+      free(sol);
+    }
+    crosscheck_analyze(&inc, "large inconsistent (above T)", true, true);
+    {
+      CfGf2TierCResult td, ts;
+      cf_xor_gauss_sparse_threshold_override_set(INT64_MAX);
+      cf_gf2_tierc_result_init(&td);
+      CHECK(cf_build_gf2_tierc_certificate(&inc, NULL, &td),
+            "inc tierc dense build");
+      cf_xor_gauss_sparse_threshold_override_set(0);
+      cf_gf2_tierc_result_init(&ts);
+      CHECK(cf_build_gf2_tierc_certificate(&inc, NULL, &ts),
+            "inc tierc sparse build");
+      cf_xor_gauss_sparse_threshold_override_set(-1);
+      CHECK(td.prim_inconsistent && ts.prim_inconsistent,
+            "inc tierc: prim verdicts agree under both forcings");
+      if (td.available) expect_checked_gf2(&inc, &td, "inc tierc dense");
+      if (ts.available) expect_checked_gf2(&inc, &ts, "inc tierc sparse");
+      CHECK(td.available == ts.available,
+            "inc tierc: availability agrees (d=%d s=%d, %s / %s)",
+            td.available ? 1 : 0, ts.available ? 1 : 0, td.failure,
+            ts.failure);
+      cf_gf2_tierc_result_free(&td);
+      cf_gf2_tierc_result_free(&ts);
+    }
+    cf_cnf_formula_free(&inc);
+  }
+  {
+    /* fill-in abort: concentrated width-6 planted system over 2000
+     * vars (5000 eqs). Default dispatch attempts sparse, the guard
+     * aborts, and the dense redo must reproduce forced-dense
+     * verdict and counters exactly. */
+    CfCnfFormula conc;
+    CfXorGaussResult dflt, dense;
+    gen_planted(&conc, 0x5eed55ULL, 2000, 5000, 6);
+    cf_xor_gauss_result_init(&dflt);
+    CHECK(cf_analyze_xor_gauss(&conc, 0, 6, 200000, 0, NULL, &dflt),
+          "fillin abort: default analyze");
+    cf_xor_gauss_sparse_threshold_override_set(INT64_MAX);
+    cf_xor_gauss_result_init(&dense);
+    CHECK(cf_analyze_xor_gauss(&conc, 0, 6, 200000, 0, NULL, &dense),
+          "fillin abort: dense analyze");
+    cf_xor_gauss_sparse_threshold_override_set(-1);
+    CHECK(dflt.ge_sparse_aborts >= 1,
+          "fillin abort: guard fired (%zu aborts, sparse systems %zu)",
+          dflt.ge_sparse_aborts, dflt.ge_sparse_systems);
+    CHECK(dflt.prim_blocks == dense.prim_blocks &&
+              dflt.prim_vars == dense.prim_vars &&
+              dflt.prim_rank == dense.prim_rank &&
+              dflt.prim_inconsistent == dense.prim_inconsistent &&
+              !dflt.prim_inconsistent,
+          "fillin abort: verdict/rank match dense (rank %zu vs %zu)",
+          dflt.prim_rank, dense.prim_rank);
+    CHECK(dflt.ge_rows_touched == dense.ge_rows_touched &&
+              dflt.ge_wordops == dense.ge_wordops &&
+              dflt.ge_row_entries_scanned ==
+                  dense.ge_row_entries_scanned,
+          "fillin abort: counters identical to dense-only");
+    cf_xor_gauss_result_free(&dflt);
+    cf_xor_gauss_result_free(&dense);
+    cf_cnf_formula_free(&conc);
+  }
+  {
+    /* builders under forced sparse: verdict gates may go sparse,
+     * builder artifacts must still check with the checker copies. */
+    CfCnfFormula tri, super_sys, zero_cluster;
+    {
+      static const int32_t c[6][2] = {{1, 2}, {-1, -2}, {1, 3},
+                                      {-1, -3}, {2, 3}, {-2, -3}};
+      static const size_t lens[6] = {2, 2, 2, 2, 2, 2};
+      const int32_t* clauses[6] = {c[0], c[1], c[2], c[3], c[4], c[5]};
+      build_formula(&tri, clauses, lens, 6);
+    }
+    cf_xor_gauss_sparse_threshold_override_set(0);
+    {
+      CfGf2TierCResult built;
+      cf_gf2_tierc_result_init(&built);
+      CHECK(cf_build_gf2_tierc_certificate(&tri, NULL, &built),
+            "forced-sparse tierc tri: build");
+      expect_checked_gf2(&tri, &built, "forced-sparse tierc tri");
+      cf_gf2_tierc_result_free(&built);
+    }
+    cf_xor_gauss_sparse_threshold_override_set(-1);
+    make_super_sys(&super_sys);
+    cf_xor_gauss_sparse_threshold_override_set(0);
+    {
+      CfXorGaussSuperProofResult built;
+      cf_xor_gauss_super_proof_result_init(&built);
+      CHECK(cf_build_xor_gauss_super_proof(&super_sys, NULL, 12, &built),
+            "forced-sparse super: build");
+      CHECK(built.proof_available && built.super_inconsistent,
+            "forced-sparse super: available (%s)", built.failure);
+      if (built.proof_available) {
+        bool io_ok = true;
+        CfLrupResult check = check_text(&super_sys, built.text,
+                                        built.text_len, &io_ok);
+        CHECK(io_ok && check.ok && check.refuted,
+              "forced-sparse super: text checks (%s)", check.message);
+      }
+      cf_xor_gauss_super_proof_result_free(&built);
+    }
+    {
+      CfGf2TierCResult built;
+      cf_gf2_tierc_result_init(&built);
+      CHECK(cf_build_gf2_tierc_certificate(&super_sys, NULL, &built),
+            "forced-sparse tierc super: build");
+      expect_checked_gf2(&super_sys, &built, "forced-sparse tierc super");
+      cf_gf2_tierc_result_free(&built);
+    }
+    cf_xor_gauss_sparse_threshold_override_set(-1);
+    make_zero_cluster(&zero_cluster);
+    cf_xor_gauss_sparse_threshold_override_set(0);
+    {
+      CfXorGaussPrimProofResult built;
+      cf_xor_gauss_prim_proof_result_init(&built);
+      CHECK(cf_build_xor_gauss_prim_proof(&zero_cluster, NULL, &built),
+            "forced-sparse prim zero: build");
+      expect_checked_prim(&zero_cluster, &built, "forced-sparse prim zero");
+      cf_xor_gauss_prim_proof_result_free(&built);
+    }
+    cf_xor_gauss_sparse_threshold_override_set(-1);
+    cf_cnf_formula_free(&tri);
+    cf_cnf_formula_free(&super_sys);
+    cf_cnf_formula_free(&zero_cluster);
+  }
+  CHECK(cf_xor_gauss_sparse_threshold_override_get() == -1,
+        "sparse override restored to default");
+}
+
 /* ---- allocator-failure sweep over analyze ---- */
 static uint64_t g_calls = 0;
 static uint64_t g_fail_at = 0;
@@ -1654,6 +2008,7 @@ int main(void) {
   deadline_edge_cases();
   random_super_cases();
   random_cases();
+  sparse_crosscheck_cases();
   oom_cases();
   printf("test_cf_xor_gauss: %d checks, %d failures\n", checks, fails);
   return fails != 0;

@@ -91,7 +91,38 @@ typedef struct {
   size_t ge_abstain_cap_visits_prim;
   size_t ge_abstain_cap_visits_win;
   size_t ge_abstain_matrix_cap;
+  /* Sparse-hybrid diagnostics (internal only: cf_main does not merge
+   * these into solver stats; they are not upstream fields). Zero on
+   * the dense path. ge_sparse_systems counts eliminations completed
+   * by sparse echelon insertion above the dispatch threshold;
+   * ge_sparse_aborts counts fill-in aborts that fell back to the
+   * dense kernel (whose counters then run exactly as dense-only). */
+  size_t ge_sparse_systems;
+  size_t ge_sparse_aborts;
 } CfXorGaussResult;
+
+/* Sparse GF(2) echelon hybrid (phase 1): eliminations whose work
+ * metric n_rows*cols exceeds the threshold dispatch to sparse
+ * insertion for the bool inconsistency kernels and the analyze
+ * counting path only (rank/inconsistency verdicts; ge_* counters
+ * above threshold are parity-B and defined in cf_xor_gauss.c).
+ * Below threshold the dense kernel runs byte-identically. Prim/
+ * super/Tier-C builders keep their dense basis consumption; the
+ * analyze prim system also stays dense when derived-equation
+ * extraction is requested (the sparse basis does not feed it).
+ * Fill-in beyond the documented row-weight/work caps aborts the
+ * sparse attempt and redoes the system densely.
+ *
+ * Threshold default is 4194304 (2^22) work units: 12.2x the largest
+ * measured gated-corpus system (frozen30 or_randxor window
+ * 600x572=343200; lightsout prim 529x529=279841; xor test batteries
+ * are orders of magnitude smaller), above the >=4x headroom floor.
+ * Test hook (single-threaded use only): set an explicit threshold
+ * (>=0; 0 forces sparse, INT64_MAX forces dense) or pass -1 to
+ * restore the default. */
+void cf_xor_gauss_sparse_threshold_override_set(int64_t threshold);
+int64_t cf_xor_gauss_sparse_threshold_override_get(void);
+size_t cf_xor_gauss_sparse_threshold_default(void);
 
 void cf_xor_gauss_result_init(CfXorGaussResult* r);
 void cf_xor_gauss_result_free(CfXorGaussResult* r);
