@@ -18,7 +18,8 @@
  * --clause-order original|short-first|long-first|lexicographic/
  * --dynamic-simulation-vars/--preallocate-simulation-vars/
  * --cegar-replay/--reuse-cegar-rows/
- * --portfolio 1/--cubes 0), the SYN-12A math-certificate wiring
+ * --portfolio 1/--cubes N/--cube-depth (Phase 11 static cube split,
+ * non-proof search only), the SYN-12A math-certificate wiring
  * (--math-certificate/--math-certificate-db/--certified-enum4: cert
  * generation via cs_bounds, check-on-hit DB reuse via
  * cs_get_math_certificate, cf_math verification, certified floor
@@ -36,10 +37,10 @@
  * JSON field shapes for the implemented modes match the C++ lines.
  *
  * Refused with a clean usage error (exit 2), never silently
- * accepted-and-ignored: --cube-lrup with cubes (Phase 11 package;
- * --cube-lrup without a positive cube count and --check-joined-drup
- * keep the exact C++ refusal messages),
- * parallel flags (--cubes > 0 and cube subflags, --portfolio > 1 and
+ * accepted-and-ignored: proof output with --cubes > 0 (cube proof
+ * packages are Phase 11b; --cube-lrup without a positive cube count
+ * and --check-joined-drup keep the exact C++ refusal messages),
+ * parallel flags (--portfolio > 1 and
  * --portfolio-diversify-restarts, --fence-topology/--filter-fences/
  * --fence-workers, --auto/--auto-conflicts, Phases 11/12), encoder
  * zoo flags (batch 1 --cofactor-reader-caps/--residual-frontier/
@@ -1244,6 +1245,18 @@ static void print_search_budget_line(const SearchCtx *ctx,
   if (emit && emit->proof_output_seconds > 0.0)
     fprintf(stdout, ",\"proof_output_seconds\":%.8g",
             emit->proof_output_seconds);
+  /* Cube-split block (synthesis_cli.cpp order/names; the v1 static
+   * split never splits/skips/shares, so those counters are 0). */
+  if (budget->cubes_solved > 0)
+    fprintf(stdout,
+            ",\"cubes_solved\":%d,\"cube_solve_sum_seconds\":%.8g,"
+            "\"cube_solve_max_seconds\":%.8g,\"cube_tail_seconds\":%.8g,"
+            "\"cube_splits\":%d,\"cube_sub_exclusions\":%d,"
+            "\"cube_core_skips\":%d,\"cube_shared_clauses\":%d",
+            budget->cubes_solved, budget->cube_solve_sum_seconds,
+            budget->cube_solve_max_seconds, budget->cube_tail_seconds,
+            budget->cube_splits, budget->cube_sub_exclusions,
+            budget->cube_core_skips, budget->cube_shared_clauses);
   if (ctx->opts->first_gate_bounds)
     fprintf(stdout,
             ",\"first_gate_choices_excluded\":%d,"
@@ -1800,6 +1813,7 @@ int main(int argc, char **argv) {
   size_t opt_cegar_replay_count = 0;
   int opt_portfolio = 1;
   int opt_cube_workers = -1;
+  int opt_cube_depth = 2;
   double opt_time_limit = 0.0;
   /* SYN-3 proof-mode locals (synthesis_cli.cpp parser variables). */
   const char *opt_proof_prefix = NULL;
@@ -2213,10 +2227,9 @@ int main(int argc, char **argv) {
         return fail2(errbuf);
       }
       if (v < 0) return fail2("--cubes needs N >= 0 (0 = off)");
-      if (v > 0)
-        return fail2("--cubes with a positive worker count is not "
-                     "implemented in this build (parallel search is "
-                     "Phase 11)");
+      /* Positive counts run the Phase 11 static cube split
+       * (non-proof search only; the post-parse check below refuses
+       * proof combinations with exit 2). */
       opt_cube_workers = v;
     } else if (strcmp(arg, "--proof-prefix") == 0) {
       TAKE_VALUE(arg);
@@ -2236,9 +2249,10 @@ int main(int argc, char **argv) {
       opt_lrup_proof = 1;
       opt_lrup_binary_proof = 1;
     } else if (strcmp(arg, "--cube-lrup") == 0) {
-      /* Sets produce+LRUP+check like synthesis_cli.cpp; the positive
-       * cube count it needs is Phase 11, so the post-parse check below
-       * refuses every reachable combination with the C++ message. */
+      /* Sets produce+LRUP+check like synthesis_cli.cpp. Without a
+       * positive cube count the post-parse check below refuses with
+       * the C++ message; with cubes > 0 the cube-LRUP package is
+       * Phase 11b, so the cubes+proof refusal below refuses it too. */
       opt_cube_lrup = 1;
       opt_produce_proof = 1;
       opt_lrup_proof = 1;
@@ -2355,7 +2369,7 @@ int main(int argc, char **argv) {
         return fail2(errbuf);
       }
       if (v < 1) return fail2("--cube-depth needs d >= 1");
-      return refuse_not_implemented(arg, "parallel search is Phase 11");
+      opt_cube_depth = v;
     } else if (strcmp(arg, "--cube-share-size") == 0) {
       int v;
       TAKE_VALUE(arg);
@@ -2527,10 +2541,10 @@ int main(int argc, char **argv) {
                     "historical solver verdicts, not checked proofs.\n");
 
   /* Proof-mode cross-validation (synthesis_cli.cpp): DRUP vs LRUP,
-   * ASCII vs binary LRUP, cube-LRUP needs a positive cube count
-   * (Phase 11), joined-DRUP needs fixed DRUP cube splitting. The
-   * --auto and --fence-topology arms are unreachable here (refused at
-   * parse) and --portfolio > 1 likewise, so they need no branch. */
+   * ASCII vs binary LRUP, cube-LRUP needs a positive cube count,
+   * joined-DRUP needs fixed DRUP cube splitting. The --auto and
+   * --fence-topology arms are unreachable here (refused at parse) and
+   * --portfolio > 1 likewise, so they need no branch. */
   if (opt_lrup_proof) {
     if (opt_lrup_prefix && opt_lrup_binary_prefix) {
       free(truth); free(care);
@@ -2555,6 +2569,18 @@ int main(int argc, char **argv) {
   if (opt_check_joined_drup && (opt_lrup_proof || opt_cube_workers <= 0)) {
     free(truth); free(care);
     return fail2("--check-joined-drup requires fixed DRUP cube splitting");
+  }
+  /* Phase 11 synth slice: the explicit cube split is non-proof only.
+   * opt_produce_proof covers proof prefixes, LRUP/binary, --cube-lrup,
+   * --check-proofs/--check-joined-drup and the math-certificate flags
+   * (all set it at parse, as in synthesis_cli.cpp). Refusing here -
+   * before the math-certificate phase - keeps exit 2 with no output
+   * files; the library repeats the refusal for API callers. */
+  if (opt_cube_workers > 0 && opt_produce_proof) {
+    free(truth); free(care);
+    return fail2("--cubes with a positive worker count is not "
+                 "implemented with proof output in this build (cube "
+                 "proof packages are Phase 11b)");
   }
 
   /* Math-certificate phase (synthesis_cli.cpp:700-764, in C++ order):
@@ -2790,6 +2816,7 @@ int main(int argc, char **argv) {
     sopts.reuse_cegar_rows_across_budgets = opt_reuse_cegar_rows;
     sopts.portfolio_workers = opt_portfolio;
     sopts.cube_workers = opt_cube_workers;
+    sopts.cube_depth = opt_cube_depth;
     sopts.produce_proof = opt_produce_proof;
     sopts.lrup_proof = opt_lrup_proof;
     sopts.lrup_binary_proof = opt_lrup_binary_proof;

@@ -979,9 +979,39 @@ message(STATUS "math refusals: ok")
 expect_fail2("native cardinality refused"
   "synsat_synth_c: --cardinality native is not implemented in this build: cfull has no native at-most-one constraint (refusing rather than silently falling back to pairwise)\n"
   --n 2 --tt 8 --start 1 --max 1 --cardinality native)
-expect_fail2("cubes refused"
-  "synsat_synth_c: --cubes with a positive worker count is not implemented in this build (parallel search is Phase 11)\n"
-  --n 2 --tt 8 --start 1 --max 1 --cubes 4)
+# Phase 11 explicit cube split (static partition, non-proof): accepted
+# with verdict/optimality pinned; SAT witness identity and solver
+# stats are schedule-dependent, UNSAT cubes_solved is the exact cube
+# product (parity4 k5: depth2 28*21=588, depth1 28).
+expect_ok("cubes and2 sat" _cubes_sat
+  --n 2 --tt 8 --start 1 --max 1 --cubes 4 --no-cegar --seed 0)
+if(NOT _cubes_sat MATCHES "\"cubes_solved\":[0-9]+,\"cube_solve_sum_seconds\":"
+   OR NOT _cubes_sat MATCHES "\"cube_splits\":0,\"cube_sub_exclusions\":0,\"cube_core_skips\":0,\"cube_shared_clauses\":0")
+  message(FATAL_ERROR "cubes and2 JSON cube block wrong\n${_cubes_sat}")
+endif()
+line_with("${_cubes_sat}" "\"final\":\"SAT\",\"steps\":1" _cubes_final)
+expect_ok("cubes parity4 k5 unsat" _cubes_unsat
+  --n 4 --tt 6996 --start 5 --max 5 --cubes 4 --no-cegar --seed 0)
+line_with("${_cubes_unsat}" "\"k\":5,\"status\":\"UNSAT\"" _cubes_k5)
+if(NOT _cubes_k5 MATCHES "\"cubes_solved\":588,")
+  message(FATAL_ERROR "cubes parity4 k5 depth2 count must be exact 588\n${_cubes_k5}")
+endif()
+expect_ok("cubes parity4 k5 depth1" _cubes_unsat_d1
+  --n 4 --tt 6996 --start 5 --max 5 --cubes 4 --cube-depth 1 --no-cegar --seed 0)
+line_with("${_cubes_unsat_d1}" "\"k\":5,\"status\":\"UNSAT\"" _cubes_k5_d1)
+if(NOT _cubes_k5_d1 MATCHES "\"cubes_solved\":28,")
+  message(FATAL_ERROR "cubes parity4 k5 depth1 count must be exact 28\n${_cubes_k5_d1}")
+endif()
+message(STATUS "cubes accepted: ok")
+expect_fail2("cubes proof refused"
+  "synsat_synth_c: --cubes with a positive worker count is not implemented with proof output in this build (cube proof packages are Phase 11b)\n"
+  --n 2 --tt 8 --start 1 --max 1 --cubes 4 --proof-prefix "${work}/cp")
+expect_fail2("cube-lrup with cubes refused"
+  "synsat_synth_c: --cubes with a positive worker count is not implemented with proof output in this build (cube proof packages are Phase 11b)\n"
+  --n 2 --tt 8 --start 1 --max 1 --cubes 4 --cube-lrup)
+expect_fail2("cubes trace refused"
+  "synsat_synth_c: the cube split does not record the CEGAR CNF trace\n"
+  --n 2 --tt 8 --start 1 --max 1 --cubes 4 --trace-cnf "${work}/ct")
 expect_fail2("portfolio refused"
   "synsat_synth_c: --portfolio with more than one worker is not implemented in this build (parallel search is Phase 11)\n"
   --n 2 --tt 8 --start 1 --max 1 --portfolio 4 --cubes 0)

@@ -84,6 +84,7 @@ typedef struct {
   int light_fallback[16];
   uint64_t light_conflicts[16];
   uint64_t decisions[16];
+  int cubes_solved[16];
   char methods[16][64];
 } BudgetCapture;
 
@@ -99,6 +100,7 @@ static int capture_callback(const CsBudgetResult *budget, double seconds,
     capture->light_fallback[i] = budget->light_fallback;
     capture->light_conflicts[i] = budget->light_conflicts;
     capture->decisions[i] = budget->stats.decisions;
+    capture->cubes_solved[i] = budget->cubes_solved;
     snprintf(capture->methods[i], sizeof(capture->methods[i]), "%s",
              budget->method);
   }
@@ -1805,6 +1807,127 @@ int main(void) {
                         err, sizeof(err));
     CHECK(rc == -1 && strstr(err, "does not match") != NULL,
           "math12a cert checked before zero-gate shortcut");
+    cs_minimum_result_clear(&result);
+  }
+
+  /* --- Phase 11 explicit cube split (static partition, v1) ----------
+   * Verdicts and witness validity (simulation) are pinned; SAT witness
+   * identity and solver stats are schedule-dependent by design. UNSAT
+   * cubes_solved is exact: the full cube product. Parity4 (tt 0x6996,
+   * optimum 9): budget 5 groups are gate 4 (node 8, 28 pairs) and
+   * gate 3 (node 7, 21 pairs) -> 588 cubes at depth 2, 28 at depth 1,
+   * 8820 at depth 3 (gate 2: node 6, 15 pairs). */
+  {
+    int rep;
+    make_tables(4, 0x6996, 0, truth, care);
+    base_options(&opts);
+    opts.cube_workers = 4;
+    opts.cube_depth = 2;
+    rc = cs_solve_aig_minimum_budget(4, truth, care, 16, 5, &opts, NULL, 0,
+                                     &budget, err, sizeof(err));
+    CHECK(rc == 0 && budget.status == CS_AIG_UNSAT &&
+              budget.cubes_solved == 588,
+          "cubes parity4 k5 UNSAT exact depth2 count");
+    cs_budget_result_clear(&budget);
+    base_options(&opts);
+    opts.cube_workers = 4;
+    opts.cube_depth = 1;
+    rc = cs_solve_aig_minimum_budget(4, truth, care, 16, 5, &opts, NULL, 0,
+                                     &budget, err, sizeof(err));
+    CHECK(rc == 0 && budget.status == CS_AIG_UNSAT &&
+              budget.cubes_solved == 28,
+          "cubes parity4 k5 UNSAT exact depth1 count");
+    cs_budget_result_clear(&budget);
+    base_options(&opts);
+    opts.cube_workers = 4;
+    opts.cube_depth = 3;
+    rc = cs_solve_aig_minimum_budget(4, truth, care, 16, 5, &opts, NULL, 0,
+                                     &budget, err, sizeof(err));
+    CHECK(rc == 0 && budget.status == CS_AIG_UNSAT &&
+              budget.cubes_solved == 8820,
+          "cubes parity4 k5 UNSAT exact depth3 count");
+    cs_budget_result_clear(&budget);
+    /* Sequential verdict equality with zero cube fields. */
+    base_options(&opts);
+    rc = cs_solve_aig_minimum_budget(4, truth, care, 16, 5, &opts, NULL, 0,
+                                     &budget, err, sizeof(err));
+    CHECK(rc == 0 && budget.status == CS_AIG_UNSAT &&
+              budget.cubes_solved == 0,
+          "cubes parity4 k5 sequential UNSAT no cube fields");
+    cs_budget_result_clear(&budget);
+    /* SAT single budget: simulation-valid witness, repeated for races. */
+    make_tables(3, 0x96, 0, truth, care);
+    for (rep = 0; rep < 3; ++rep) {
+      base_options(&opts);
+      opts.cube_workers = 4;
+      rc = cs_solve_aig_minimum_budget(3, truth, care, 8, 6, &opts, NULL, 0,
+                                       &budget, err, sizeof(err));
+      CHECK(rc == 0 && budget.status == CS_AIG_SAT &&
+                budget.cubes_solved > 0 &&
+                cs_satisfies_aig(3, truth, care, 8, budget.gates,
+                                 budget.gate_count, budget.output_node,
+                                 budget.output_inverted, 0, 0) == 1,
+            "cubes parity3 k6 SAT witness valid (x3)");
+      cs_budget_result_clear(&budget);
+    }
+    /* Minimum search with cubes: optimal steps, valid witness, and the
+     * searched budgets carry cube fields. */
+    {
+      BudgetCapture capture;
+      memset(&capture, 0, sizeof(capture));
+      base_options(&opts);
+      opts.cube_workers = 4;
+      opts.cegar = 1;
+      rc = cs_minimum_aig(3, truth, care, 8, 0, 6, &opts, capture_callback,
+                          &capture, &result, err, sizeof(err));
+      CHECK(rc == 0 && result.status == CS_AIG_SAT && result.steps == 6,
+            "cubes parity3 minimum SAT steps 6");
+      if (rc == 0) {
+        int any_cubes = 0;
+        int ci;
+        for (ci = 0; ci < capture.count && ci < 16; ++ci)
+          if (capture.cubes_solved[ci] > 0) any_cubes = 1;
+        CHECK(any_cubes, "cubes parity3 minimum budgets carry cubes_solved");
+        CHECK(satisfies_result(3, truth, care, &result),
+              "cubes parity3 minimum witness satisfies");
+      }
+      cs_minimum_result_clear(&result);
+    }
+    /* Adaptive profile dispatches through the cube split (light
+     * attempt conflict budget applied per reused worker encoding,
+     * strong fallback as configured): definitive SAT either way. */
+    base_options(&opts);
+    opts.cube_workers = 4;
+    opts.cegar = 1;
+    opts.search_profile = CS_SEARCH_PROFILE_ADAPTIVE;
+    rc = cs_minimum_aig(3, truth, care, 8, 0, 6, &opts, NULL, NULL, &result,
+                        err, sizeof(err));
+    CHECK(rc == 0 && result.status == CS_AIG_SAT && result.steps == 6,
+          "cubes parity3 adaptive profile SAT steps 6");
+    if (rc == 0)
+      CHECK(satisfies_result(3, truth, care, &result),
+            "cubes parity3 adaptive witness satisfies");
+    cs_minimum_result_clear(&result);
+    /* Refusals: proof output and the CNF trace are not cube-split
+     * modes (exit -1 at the library seam, exit 2 at the CLI). */
+    base_options(&opts);
+    opts.cube_workers = 4;
+    opts.produce_proof = 1;
+    rc = cs_minimum_aig(3, truth, care, 8, 0, 6, &opts, NULL, NULL, &result,
+                        err, sizeof(err));
+    CHECK(rc == -1 &&
+              strstr(err, "cube proof packages are Phase 11b") != NULL,
+          "cubes proof output refused");
+    cs_minimum_result_clear(&result);
+    base_options(&opts);
+    opts.cube_workers = 4;
+    opts.trace_cegar_cnf = 1;
+    rc = cs_minimum_aig(3, truth, care, 8, 0, 6, &opts, NULL, NULL, &result,
+                        err, sizeof(err));
+    CHECK(rc == -1 &&
+              strstr(err, "the cube split does not record the CEGAR CNF "
+                          "trace") != NULL,
+          "cubes CNF trace refused");
     cs_minimum_result_clear(&result);
   }
 

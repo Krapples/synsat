@@ -145,6 +145,11 @@ expect_fail2("multi basis bogus refused"
 expect_fail2("multi conflict-limit negative refused"
   "synsat_synth_c: unsupported multi-output option: --conflict-limit -1\n"
   --multi-output --n 2 --target 6 --max 1 --conflict-limit -1)
+# Cube splitting is single-output search only (synthesis_cli.cpp
+# run_multi_output accepts no --cubes option, Phase 11 synth slice).
+expect_fail2("multi cubes refused"
+  "synsat_synth_c: unsupported multi-output option: --cubes 4\n"
+  --multi-output --n 2 --target 6 --max 1 --cubes 4)
 
 # --- Invalid targets/budget: exit 2 (en-dash message, ASCII-checked) ---
 function(expect_invalid label)

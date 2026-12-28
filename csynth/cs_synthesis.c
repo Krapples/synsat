@@ -8,7 +8,9 @@
  *     implementation-defined; cf_mt64 reproduces the mt19937_64 draw
  *     sequence exactly, but the permutation differs -> row order and
  *     solver trajectory may differ when a shuffle path is taken);
- *   - --cubes auto (-1) runs the single-thread path (Phase 11 threads);
+ *   - --cubes auto (-1) runs the single-thread path; explicit
+ *     --cubes > 0 runs the static cube split (Phase 11 synth slice,
+ *     non-proof modes only, see the cube section below);
  *   - SD0/GE JSON blocks are omitted (counters are zero; enabling the
  *     census/SOB env knobs is refused, Phase 12 D6);
  *   - the math-certificate text supplied in CsSearchOptions is checked
@@ -23,6 +25,10 @@
  * Encoding identity (variable creation order, clause order/content) is
  * otherwise transliterated from SsvAigEncoding so the --no-cegar golden
  * configuration matches the C++ tool clause for clause. */
+#if !defined(_WIN32)
+#define _GNU_SOURCE 1 /* sched_getaffinity/CPU_COUNT for the cube worker
+                         clamp, under -std=c17 strict */
+#endif
 #include "cs_synthesis.h"
 
 #include "cs_bounds.h"
@@ -37,6 +43,7 @@
 #include "cf_lrup.h"
 #include "cf_lrup_binary.h"
 #include "cf_lrup_log.h"
+#include "cf_thread.h" /* Phase 11 cube-split worker threads */
 
 #include <errno.h>
 #include <limits.h>
@@ -44,6 +51,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <Windows.h> /* GetSystemInfo: cube worker hardware clamp */
+#else
+#include <sched.h> /* sched_getaffinity/CPU_COUNT (cube worker clamp) */
+#include <unistd.h> /* sysconf(_SC_NPROCESSORS_ONLN) fallback */
+#endif
 
 #if defined(__clang__)
 #pragma clang diagnostic push
@@ -195,6 +212,7 @@ void cs_search_options_init(CsSearchOptions *options) {
   options->light_conflicts = 10000;
   options->portfolio_workers = 1;
   options->cube_workers = -1;
+  options->cube_depth = 2;
   options->produce_proof = 0;
   options->lrup_proof = 0;
   options->lrup_binary_proof = 0;
@@ -559,10 +577,23 @@ static int validate_search_options(const CsSearchOptions *options, int n,
     return set_err(err, err_cap,
                    "--portfolio with more than one worker is not "
                    "implemented in this build (parallel search is Phase 11)");
-  if (options->cube_workers > 0)
-    return set_err(err, err_cap,
-                   "--cubes with a positive worker count is not implemented "
-                   "in this build (parallel search is Phase 11)");
+  if (options->cube_workers > 0) {
+    /* Explicit cube split (Phase 11 synth slice): non-proof search
+     * only. Cube proof packages (joined DRUP / cube-LRUP) are Phase
+     * 11b; the CEGAR CNF trace cannot be recorded by a cube split
+     * (upstream solve_budget_internal throw, synthesis.cpp:3479-3480).
+     * --proof-timing alone is allowed: it only reports the merged
+     * solver stats (proof_format_seconds stays 0). */
+    if (options->produce_proof || options->lrup_proof ||
+        options->lrup_binary_proof || options->lrup_retain_steps)
+      return set_err(err, err_cap,
+                     "--cubes with a positive worker count is not "
+                     "implemented with proof output in this build (cube "
+                     "proof packages are Phase 11b)");
+    if (options->trace_cegar_cnf)
+      return set_err(err, err_cap,
+                     "the cube split does not record the CEGAR CNF trace");
+  }
   /* Batch-1 zoo flags (cofactor_reader_caps, residual_frontier,
    * recursive_gate_elimination, single_reader_constraints,
    * essential_input_coverage, signed_path_constraints) and batch-2a
@@ -1020,6 +1051,11 @@ typedef struct {
   int *row_arguments; /* [budget * 2] factored-mux gate arguments */
   int *prev_pair_prefix;
   size_t prev_pair_prefix_len;
+  /* Cube-split assumptions for the current cube run (borrowed array
+   * owned by the cube worker; NULL/0 = uncubed solve, the sequential
+   * path). Set by solve_budget_cubes before each enc_run. */
+  int *cube_assumptions;
+  size_t cube_assumption_count;
   char errmsg[512];
 } Enc;
 
@@ -2057,6 +2093,18 @@ static int enc_add_signed_symmetry_order(Enc *e, int skip_plain_swaps) {
 
 static int enc_symvar_proved_compatible(const Enc *e) {
   return cs_symmetry_options_proved_compatible(&e->opts->base);
+}
+
+/* Result symmetry-scope fields for an encoding (the computation inline
+ * in enc_run, shared with the cube-split probe's merged UNSAT result). */
+static void enc_symmetry_flags(const Enc *e, int *sym_applied,
+                               int *signed_applied, int *compatible) {
+  const int in_proved = enc_symvar_proved_compatible(e);
+  *sym_applied = e->opts->base.symmetric_input_order > 0 ||
+                 (e->opts->base.symmetric_input_order < 0 && in_proved);
+  *signed_applied = e->opts->base.signed_symmetry_order > 0 ||
+                    (e->opts->base.signed_symmetry_order < 0 && in_proved);
+  *compatible = cs_symmetry_options_proved_compatible(&e->opts->base);
 }
 
 /* --- Phase 8 batch-1 zoo helpers (transliterated from
@@ -3573,17 +3621,9 @@ static int enc_run(Enc *e, const int *seed_rows, size_t seed_count,
   result->budget = e->budget;
   result->first_gate_choices_excluded = e->first_gate_excluded;
   result->first_gate_bounds_seconds = e->first_gate_seconds;
-  {
-    const int in_proved = enc_symvar_proved_compatible(e);
-    result->symmetric_input_order_applied =
-        e->opts->base.symmetric_input_order > 0 ||
-        (e->opts->base.symmetric_input_order < 0 && in_proved);
-    result->signed_symmetry_order_applied =
-        e->opts->base.signed_symmetry_order > 0 ||
-        (e->opts->base.signed_symmetry_order < 0 && in_proved);
-    result->symmetry_options_proved_compatible =
-        cs_symmetry_options_proved_compatible(&e->opts->base);
-  }
+  enc_symmetry_flags(e, &result->symmetric_input_order_applied,
+                     &result->signed_symmetry_order_applied,
+                     &result->symmetry_options_proved_compatible);
   copy_method(result->method, sizeof(result->method), "sat");
   if (e->opts->cegar) {
     for (i = 0; i < seed_count; ++i) {
@@ -3730,7 +3770,9 @@ static int enc_run(Enc *e, const int *seed_rows, size_t seed_count,
       }
       cf_set_limits(e->solver, e->opts->conflict_budget - used, 0);
     }
-    solve_result = cf_solve_with_assumptions(e->solver, NULL, 0);
+    solve_result = cf_solve_with_assumptions(
+        e->solver, (const int32_t *)e->cube_assumptions,
+        e->cube_assumption_count);
     if (solve_result == CF_SOLVE_INVALID) {
       rc = enc_fail(e, -1, "solver rejected the (empty) assumption list");
       goto done;
@@ -3959,8 +4001,530 @@ done:
   return 0;
 }
 
-/* Single-thread solve_budget_internal (no fences/portfolio/cubes/proof;
- * those dispatch paths are refused in validate_search_options). */
+/* ------------------------------------------------------------------ */
+/* Explicit cube split (Phase 11 synth slice, v1 static partition).    */
+/* Mirrors upstream solve_budget_cubes (synthesis.cpp:2712) stripped   */
+/* to the static core: depth-d product over the LAST d gates' fanin-   */
+/* pair selectors (upstream cube_depth semantics; restrict_to_cube,    */
+/* synthesis.cpp:544-552), a shared atomic next-cube queue (cube_at    */
+/* order, synthesis.cpp:2818-2829 - identity for depth <= 2, deeper    */
+/* digits folded first beyond that; cube_hard_first reversal omitted), */
+/* one reused Enc (own CfSolver via cf_new) per cf_thread worker,      */
+/* first SAT wins (live solvers interrupted via cf_solver_interrupt),  */
+/* all cubes UNSAT => budget UNSAT. Deliberately absent vs upstream:   */
+/* adaptive splitting, core-skip, clause sharing, certificates/proof  */
+/* modes (refused in validate_search_options). Stats merge mirrors    */
+/* upstream merge_cube (synthesis.cpp:3101-3116): cubes_solved and     */
+/* sum/max cube seconds per finished cube, rows/variables/clauses =   */
+/* max, CEGAR/counterexample rows = union, solver stats = sum of       */
+/* per-worker cumulative stats added once at retire (upstream          */
+/* `latest`, synthesis.cpp:2992-3034); the SAT winner keeps its own    */
+/* rows/variables/clauses but takes the merged stats                   */
+/* (synthesis.cpp:3349-3360). With no core-skip and no adaptive        */
+/* splitting every cube must finish for an UNSAT verdict, so           */
+/* cubes_solved is exactly the cube product on UNSAT budgets; on SAT   */
+/* budgets it (and the witness identity) is schedule-dependent.        */
+/* A conflict budget, when set, applies per reused worker encoding     */
+/* cumulatively through enc_run (the upstream reuse accounting); an    */
+/* UNKNOWN cube leaves the budget UNKNOWN unless another cube wins.    */
+/* ------------------------------------------------------------------ */
+
+/* Cube product cap: upstream kMaxCubes = kMaxCertificateCubes = 2^18
+ * (certificates/cube_certificate.hpp:17, synthesis.cpp:2584). */
+#define CS_CUBE_PRODUCT_LIMIT 262144LL
+
+/* Hardware thread count for the cube worker clamp (upstream
+ * clamped_worker_count, synthesis.cpp:2460-2467: hardware report,
+ * 64 when it reports 0). csynth-local query because cf_thread has no
+ * hardware helper: sched_getaffinity on Linux (affinity-aware, so
+ * taskset/cgroup limits are honored), GetSystemInfo on Windows
+ * (system-wide logical processors; process affinity is not consulted
+ * there). A failed/zero query falls back to sysconf(_SC_NPROCESSORS_ONLN)
+ * (POSIX) and finally to the upstream 64 cap. */
+static int cube_hardware_workers(void) {
+  unsigned count = 0;
+#if defined(_WIN32)
+  {
+    SYSTEM_INFO info;
+    GetSystemInfo(&info);
+    count = info.dwNumberOfProcessors;
+  }
+#else
+  {
+    cpu_set_t set;
+    if (sched_getaffinity(0, sizeof(set), &set) == 0) {
+      int n = CPU_COUNT(&set);
+      if (n > 0) count = (unsigned)n;
+    }
+    if (count == 0) {
+      long online = sysconf(_SC_NPROCESSORS_ONLN);
+      if (online > 0) count = (unsigned)online;
+    }
+  }
+#endif
+  if (count == 0) count = 64; /* upstream hardware==0 cap */
+  if (count > (unsigned)INT_MAX) count = (unsigned)INT_MAX;
+  return (int)count;
+}
+
+typedef struct {
+  int n;
+  int budget;
+  const uint8_t *truth;
+  const uint8_t *care;
+  size_t rows;
+  const CsSearchOptions *options;
+  const int *seed_rows;
+  size_t seed_count;
+  int depth;
+  long long total;
+  int *group_sizes;      /* [depth], last gate first */
+  int **group_selectors; /* [depth][group_sizes[g]] */
+  CfMutex *mutex;
+  CfAtomicFlag stop;
+  CfAtomicI64 next_cube;
+  CfSolver **live; /* under mutex */
+  size_t live_count;
+  size_t live_cap;
+  long long cubes_solved; /* under mutex */
+  double sum_seconds;
+  double max_seconds;
+  uint64_t queue_empty_ns; /* under mutex; 0 = not stamped yet */
+  int rows_added;
+  int rows_reused;
+  int variables;
+  int clauses;
+  CfStats stats; /* under mutex */
+  IntVec cegar_rows;
+  uint8_t *cegar_seen;
+  IntVec counter_rows;
+  uint8_t *counter_seen;
+  int have_winner;
+  CsBudgetResult winner;
+  int unknown;
+  int have_error;
+  int error_rc;
+  char error_msg[512];
+} CubeShared;
+
+typedef struct {
+  CubeShared *shared;
+} CubeWorkerArg;
+
+/* Caller holds shared->mutex. */
+static void cube_stop_locked(CubeShared *sh) {
+  size_t i;
+  cf_atomic_flag_store(&sh->stop, true);
+  if (sh->queue_empty_ns == 0) sh->queue_empty_ns = cf_now_ns();
+  for (i = 0; i < sh->live_count; ++i) cf_solver_interrupt(sh->live[i]);
+}
+
+/* Caller holds shared->mutex. */
+static void cube_record_error_locked(CubeShared *sh, int rc, const char *msg) {
+  if (!sh->have_error) {
+    sh->have_error = 1;
+    sh->error_rc = rc;
+    snprintf(sh->error_msg, sizeof(sh->error_msg), "%s",
+             msg && msg[0] ? msg : "out of memory");
+  }
+  cube_stop_locked(sh);
+}
+
+static long long cube_product_capped(const int *sizes, int depth,
+                                     long long limit) {
+  long long product = 1;
+  int g;
+  for (g = 0; g < depth; ++g) {
+    product *= (long long)sizes[g];
+    if (product > limit) return limit + 1;
+  }
+  return product;
+}
+
+/* Upstream cube_at (synthesis.cpp:2818): identity for depth <= 2; for
+ * deeper splits fold deeper digits fastest so depth-2 prefixes stay
+ * together. (cube_hard_first reversal omitted in v1.) */
+static long long cube_at_position(const CubeShared *sh, long long position) {
+  long long suffix = 0;
+  int g;
+  if (sh->depth <= 2) return position;
+  for (g = sh->depth; g-- > 2;) {
+    suffix = suffix * (long long)sh->group_sizes[g] +
+             position % (long long)sh->group_sizes[g];
+    position /= (long long)sh->group_sizes[g];
+  }
+  return position + suffix * (long long)sh->group_sizes[0] *
+                          (long long)sh->group_sizes[1];
+}
+
+static void *cube_worker_main(void *argp) {
+  CubeWorkerArg *arg = (CubeWorkerArg *)argp;
+  CubeShared *sh = arg->shared;
+  Enc enc;
+  int *assumptions = NULL;
+  int rc;
+  size_t i;
+  memset(&enc, 0, sizeof(enc));
+  rc = enc_init(&enc, sh->n, sh->budget, sh->truth, sh->care, sh->rows,
+                sh->options);
+  if (rc != 0) {
+    (void)cf_mutex_lock(sh->mutex);
+    cube_record_error_locked(sh, rc,
+                             enc.errmsg[0] ? enc.errmsg : "out of memory");
+    (void)cf_mutex_unlock(sh->mutex);
+    enc_free(&enc);
+    return NULL;
+  }
+  assumptions =
+      (int *)malloc(sizeof(int) * (size_t)(sh->depth > 0 ? sh->depth : 1));
+  (void)cf_mutex_lock(sh->mutex);
+  if (!assumptions) {
+    cube_record_error_locked(sh, -2, "out of memory");
+  } else if (cf_atomic_flag_load(&sh->stop)) {
+    /* Stopped before registration: nothing to interrupt. */
+  } else {
+    if (sh->live_count == sh->live_cap) {
+      size_t cap = sh->live_cap ? sh->live_cap * 2 : 16;
+      CfSolver **next =
+          (CfSolver **)realloc(sh->live, cap * sizeof(CfSolver *));
+      if (!next) {
+        cube_record_error_locked(sh, -2, "out of memory");
+      } else {
+        sh->live = next;
+        sh->live_cap = cap;
+      }
+    }
+    if (!sh->have_error) sh->live[sh->live_count++] = enc.solver;
+  }
+  (void)cf_mutex_unlock(sh->mutex);
+  if (assumptions && !cf_atomic_flag_load(&sh->stop)) {
+    for (;;) {
+      long long position, index;
+      CsBudgetResult cres;
+      uint64_t begin;
+      double seconds;
+      int alloc_failed = 0;
+      if (cf_atomic_flag_load(&sh->stop)) break;
+      position = (long long)cf_atomic_i64_fetch_add(&sh->next_cube, 1);
+      if (position >= sh->total) {
+        (void)cf_mutex_lock(sh->mutex);
+        if (sh->queue_empty_ns == 0) sh->queue_empty_ns = cf_now_ns();
+        (void)cf_mutex_unlock(sh->mutex);
+        break;
+      }
+      index = cube_at_position(sh, position);
+      for (i = 0; i < (size_t)sh->depth; ++i) {
+        const long long size = (long long)sh->group_sizes[i];
+        assumptions[i] = sh->group_selectors[i][(size_t)(index % size)];
+        index /= size;
+      }
+      enc.cube_assumptions = assumptions;
+      enc.cube_assumption_count = (size_t)sh->depth;
+      cf_clear_interrupt(enc.solver);
+      memset(&cres, 0, sizeof(cres));
+      cres.output_node = -1;
+      copy_method(cres.method, sizeof(cres.method), "sat");
+      begin = cf_now_ns();
+      rc = enc_run(&enc, sh->seed_rows, sh->seed_count, &cres);
+      seconds = (double)(cf_now_ns() - begin) / 1000000000.0;
+      if (rc != 0) {
+        (void)cf_mutex_lock(sh->mutex);
+        cube_record_error_locked(sh, rc,
+                                 enc.errmsg[0] ? enc.errmsg : "out of memory");
+        (void)cf_mutex_unlock(sh->mutex);
+        cs_budget_result_clear(&cres);
+        break;
+      }
+      (void)cf_mutex_lock(sh->mutex);
+      ++sh->cubes_solved;
+      sh->sum_seconds += seconds;
+      if (seconds > sh->max_seconds) sh->max_seconds = seconds;
+      if (cres.rows_added > sh->rows_added) sh->rows_added = cres.rows_added;
+      if (cres.rows_reused > sh->rows_reused)
+        sh->rows_reused = cres.rows_reused;
+      if (cres.variables > sh->variables) sh->variables = cres.variables;
+      if (cres.clauses > sh->clauses) sh->clauses = cres.clauses;
+      for (i = 0; i < cres.cegar_row_count && !alloc_failed; ++i) {
+        const int row = cres.cegar_rows[i];
+        if (row >= 0 && (size_t)row < sh->rows && !sh->cegar_seen[row]) {
+          sh->cegar_seen[row] = 1;
+          if (intvec_push(&sh->cegar_rows, row) != 0) alloc_failed = 1;
+        }
+      }
+      for (i = 0; i < cres.counterexample_count && !alloc_failed; ++i) {
+        const int row = cres.counterexample_rows[i];
+        if (row >= 0 && (size_t)row < sh->rows && !sh->counter_seen[row]) {
+          sh->counter_seen[row] = 1;
+          if (intvec_push(&sh->counter_rows, row) != 0) alloc_failed = 1;
+        }
+      }
+      if (alloc_failed) {
+        cube_record_error_locked(sh, -2, "out of memory");
+        cs_budget_result_clear(&cres);
+      } else if (cres.status == CS_AIG_SAT && !sh->have_winner) {
+        sh->winner = cres;
+        memset(&cres, 0, sizeof(cres));
+        sh->have_winner = 1;
+        cube_stop_locked(sh);
+      } else {
+        if (cres.status == CS_AIG_UNKNOWN &&
+            !cf_atomic_flag_load(&sh->stop))
+          sh->unknown = 1;
+        cs_budget_result_clear(&cres);
+      }
+      (void)cf_mutex_unlock(sh->mutex);
+      if (alloc_failed) break;
+    }
+  }
+  /* Retire: add this worker's cumulative solver stats once (upstream
+   * `latest` at retire), mirroring per-cube stats of the result copy. */
+  (void)cf_mutex_lock(sh->mutex);
+  if (enc.solver) cf_stats_add(&sh->stats, &enc.solver->stats);
+  for (i = 0; i < sh->live_count; ++i) {
+    if (sh->live[i] == enc.solver) {
+      sh->live[i] = sh->live[sh->live_count - 1];
+      --sh->live_count;
+      break;
+    }
+  }
+  (void)cf_mutex_unlock(sh->mutex);
+  free(assumptions);
+  enc.cube_assumptions = NULL;
+  enc.cube_assumption_count = 0;
+  enc_free(&enc);
+  return NULL;
+}
+
+static int solve_budget_cubes(int n, const uint8_t *truth,
+                              const uint8_t *care, size_t rows, int budget,
+                              const CsSearchOptions *options,
+                              const int *seed_rows, size_t seed_count,
+                              CsBudgetResult *out, char *err,
+                              size_t err_cap) {
+  CubeShared sh;
+  Enc probe;
+  int rc = 0;
+  int depth;
+  int alloc_depth = 0;
+  long long workers_ll;
+  int workers, created = 0, w;
+  CfThread **threads = NULL;
+  CubeWorkerArg *args = NULL;
+  int sym_applied = 0, signed_applied = 0, sym_compatible = 0;
+  int first_gate_excluded = 0;
+  double first_gate_seconds = 0.0;
+  int base_clauses = 0;
+  int base_variables = 0;
+  double tail_seconds = 0.0;
+
+  if (budget <= 0) {
+    rc = set_err(err, err_cap, "positive gate budget required");
+    return rc;
+  }
+
+  memset(&sh, 0, sizeof(sh));
+  memset(&probe, 0, sizeof(probe));
+  sh.n = n;
+  sh.budget = budget;
+  sh.truth = truth;
+  sh.care = care;
+  sh.rows = rows;
+  sh.options = options;
+  sh.seed_rows = seed_rows;
+  sh.seed_count = seed_count;
+  sh.winner.output_node = -1;
+  copy_method(sh.winner.method, sizeof(sh.winner.method), "sat");
+
+  rc = enc_init(&probe, n, budget, truth, care, rows, options);
+  if (rc != 0) {
+    set_err(err, err_cap, probe.errmsg[0] ? probe.errmsg : "out of memory");
+    enc_free(&probe);
+    return rc == -1 ? -1 : -2;
+  }
+  enc_symmetry_flags(&probe, &sym_applied, &signed_applied, &sym_compatible);
+  first_gate_excluded = probe.first_gate_excluded;
+  first_gate_seconds = probe.first_gate_seconds;
+  base_clauses = probe.base_clause_count;
+  base_variables = probe.base_variable_count;
+  /* Upstream depth policy: max(1, cube_depth), lowered until the cube
+   * product fits kMaxCubes (synthesis.cpp:2738,2772-2775). Gates are
+   * taken last-first; a depth past the budget covers every gate. */
+  depth = options->cube_depth < 1 ? 1 : options->cube_depth;
+  if (depth > budget) depth = budget;
+  alloc_depth = depth;
+  sh.depth = depth;
+  sh.group_sizes = (int *)calloc((size_t)depth, sizeof(int));
+  sh.group_selectors = (int **)calloc((size_t)depth, sizeof(int *));
+  if (!sh.group_sizes || !sh.group_selectors) rc = -2;
+  for (w = 0; rc == 0 && w < depth; ++w) {
+    const PairVec *pv = &probe.pairs[budget - 1 - w];
+    size_t k;
+    sh.group_sizes[w] = (int)pv->len;
+    sh.group_selectors[w] =
+        (int *)malloc(sizeof(int) * (pv->len ? pv->len : 1));
+    if (!sh.group_selectors[w]) {
+      rc = -2;
+      break;
+    }
+    for (k = 0; k < pv->len; ++k)
+      sh.group_selectors[w][k] = pv->data[k].variable;
+  }
+  while (rc == 0 && depth > 1 &&
+         cube_product_capped(sh.group_sizes, depth,
+                             CS_CUBE_PRODUCT_LIMIT) > CS_CUBE_PRODUCT_LIMIT)
+    --depth;
+  if (rc == 0 && cube_product_capped(sh.group_sizes, depth,
+                                     CS_CUBE_PRODUCT_LIMIT) >
+                    CS_CUBE_PRODUCT_LIMIT) {
+    /* Depth-1 product alone exceeds the cap (upstream throw,
+     * synthesis.cpp:2804-2805); the probe is freed just below. */
+    set_err(err, err_cap,
+            "cube split: depth-1 cube count exceeds the limit");
+    rc = -1;
+  }
+  if (rc == 0 && cube_product_capped(sh.group_sizes, depth,
+                                     CS_CUBE_PRODUCT_LIMIT) == 0) {
+    /* Degenerate split (a split gate with no fanin pairs, e.g. n < 2
+     * budgets whose first gates have empty exactly-one clauses): the
+     * uncubed encoding already decides the budget, so run the probe
+     * sequentially - exactly solve_budget_single's path. */
+    rc = enc_run(&probe, seed_rows, seed_count, out);
+    if (rc != 0) {
+      if (probe.errmsg[0] == '\0')
+        snprintf(probe.errmsg, sizeof(probe.errmsg), "%s", "out of memory");
+      set_err(err, err_cap, probe.errmsg);
+      rc = rc == -1 ? -1 : -2;
+    }
+    if (sh.group_selectors) {
+      for (w = 0; w < alloc_depth; ++w) free(sh.group_selectors[w]);
+      free(sh.group_selectors);
+    }
+    free(sh.group_sizes);
+    enc_free(&probe);
+    return rc;
+  }
+  enc_free(&probe);
+  if (rc == 0) {
+    sh.depth = depth;
+    sh.total = cube_product_capped(sh.group_sizes, depth,
+                                   CS_CUBE_PRODUCT_LIMIT);
+    if (sh.total <= 0) rc = -1;
+  }
+  if (rc == 0) {
+    sh.cegar_seen = (uint8_t *)calloc(rows ? rows : 1, 1);
+    sh.counter_seen = (uint8_t *)calloc(rows ? rows : 1, 1);
+    if (!sh.cegar_seen || !sh.counter_seen) rc = -2;
+  }
+  if (rc == 0 && !cf_mutex_create(&sh.mutex)) rc = -2;
+  if (rc == 0) {
+    cf_atomic_flag_init(&sh.stop);
+    cf_atomic_i64_init(&sh.next_cube, 0);
+    /* Workers: explicit request clamped to the hardware thread count
+     * and to the cube count (upstream clamped_worker_count +
+     * min(cubes), synthesis.cpp:2460-2467,2807-2808). */
+    workers_ll = (long long)options->cube_workers;
+    {
+      const long long hw = (long long)cube_hardware_workers();
+      if (workers_ll > hw) workers_ll = hw;
+    }
+    if (workers_ll > sh.total) workers_ll = sh.total;
+    workers = workers_ll < 1 ? 1 : (int)workers_ll;
+    threads = (CfThread **)calloc((size_t)workers, sizeof(CfThread *));
+    args = (CubeWorkerArg *)calloc((size_t)workers, sizeof(CubeWorkerArg));
+    if (!threads || !args) rc = -2;
+    for (w = 0; rc == 0 && w < workers; ++w) {
+      args[w].shared = &sh;
+      if (!cf_thread_create(&threads[w], cube_worker_main, &args[w]))
+        break;
+      ++created;
+    }
+    if (rc == 0 && created == 0) rc = -2;
+    for (w = 0; w < created; ++w) {
+      void *joined = NULL;
+      (void)cf_thread_join(threads[w], &joined);
+    }
+    if (sh.queue_empty_ns != 0) {
+      const uint64_t tail_ns = cf_now_ns() - sh.queue_empty_ns;
+      tail_seconds = (double)tail_ns / 1000000000.0;
+    }
+  }
+  if (rc == 0 && sh.have_error) {
+    set_err(err, err_cap, sh.error_msg);
+    rc = sh.error_rc == -1 ? -1 : -2;
+  }
+  if (rc == 0) {
+    memset(out, 0, sizeof(*out));
+    out->budget = budget;
+    out->stats = sh.stats;
+    out->cubes_solved = (int)sh.cubes_solved;
+    out->cube_solve_sum_seconds = sh.sum_seconds;
+    out->cube_solve_max_seconds = sh.max_seconds;
+    out->cube_tail_seconds = tail_seconds;
+    out->first_gate_choices_excluded = first_gate_excluded;
+    out->first_gate_bounds_seconds = first_gate_seconds;
+    if (sh.have_winner) {
+      CsBudgetResult winner = sh.winner;
+      memset(&sh.winner, 0, sizeof(sh.winner));
+      *out = winner;
+      out->stats = sh.stats;
+      out->cubes_solved = (int)sh.cubes_solved;
+      out->cube_solve_sum_seconds = sh.sum_seconds;
+      out->cube_solve_max_seconds = sh.max_seconds;
+      out->cube_tail_seconds = tail_seconds;
+      out->first_gate_choices_excluded = first_gate_excluded;
+      out->first_gate_bounds_seconds = first_gate_seconds;
+    } else {
+      out->status = sh.unknown ? CS_AIG_UNKNOWN : CS_AIG_UNSAT;
+      out->rows_added = sh.rows_added;
+      out->rows_reused = sh.rows_reused;
+      out->variables = sh.variables;
+      out->clauses = sh.clauses;
+      copy_method(out->method, sizeof(out->method), "sat");
+      rc = copy_int_array(sh.cegar_rows.data, sh.cegar_rows.len,
+                          &out->cegar_rows);
+      if (rc == 0)
+        rc = copy_int_array(sh.counter_rows.data, sh.counter_rows.len,
+                            &out->counterexample_rows);
+      if (rc == 0) {
+        out->cegar_row_count = sh.cegar_rows.len;
+        out->counterexample_count = sh.counter_rows.len;
+        out->cegar_base_clause_count = base_clauses;
+        out->cegar_base_variables = base_variables;
+      }
+      out->symmetric_input_order_applied = sym_applied;
+      out->signed_symmetry_order_applied = signed_applied;
+      out->symmetry_options_proved_compatible = sym_compatible;
+      if (rc != 0) {
+        cs_budget_result_clear(out);
+        memset(out, 0, sizeof(*out));
+        set_err(err, err_cap, "out of memory");
+      }
+    }
+  } else {
+    if (sh.have_winner) cs_budget_result_clear(&sh.winner);
+    if (rc == -2 && !(err && err_cap > 0 && err[0] != '\0'))
+      set_err(err, err_cap, "out of memory");
+  }
+  if (sh.group_selectors) {
+    for (w = 0; w < alloc_depth; ++w) free(sh.group_selectors[w]);
+    free(sh.group_selectors);
+  }
+  free(sh.group_sizes);
+  free(sh.cegar_seen);
+  free(sh.counter_seen);
+  intvec_free(&sh.cegar_rows);
+  intvec_free(&sh.counter_rows);
+  free(sh.live);
+  cf_mutex_destroy(sh.mutex);
+  free(threads);
+  free(args);
+  return rc;
+}
+
+/* Single-thread solve_budget_internal (no fences/portfolio/proof;
+ * those dispatch paths are refused in validate_search_options). The
+ * explicit cube split dispatches first, mirroring upstream
+ * solve_budget_internal order (synthesis.cpp:3478-3484). */
 static int solve_budget_single(int n, const uint8_t *truth,
                                const uint8_t *care, size_t rows, int budget,
                                const CsSearchOptions *options,
@@ -3973,6 +4537,9 @@ static int solve_budget_single(int n, const uint8_t *truth,
     rc = set_err(err, err_cap, "positive gate budget required");
     return rc;
   }
+  if (options->cube_workers > 0)
+    return solve_budget_cubes(n, truth, care, rows, budget, options,
+                              seed_rows, seed_count, out, err, err_cap);
   rc = enc_init(&enc, n, budget, truth, care, rows, options);
   if (rc == 0) rc = enc_run(&enc, seed_rows, seed_count, out);
   if (rc != 0) {
@@ -4387,6 +4954,10 @@ int cs_minimum_aig(int n, const uint8_t *truth, const uint8_t *care,
     summary->clauses = current.clauses;
     summary->seconds = seconds;
     summary->stats = current.stats;
+    summary->cubes_solved = current.cubes_solved;
+    summary->cube_solve_sum_seconds = current.cube_solve_sum_seconds;
+    summary->cube_solve_max_seconds = current.cube_solve_max_seconds;
+    summary->cube_tail_seconds = current.cube_tail_seconds;
     if (on_budget && on_budget(&current, seconds, callback_ctx) != 0)
       aborted = 1;
     if (current.status == CS_AIG_SAT) {

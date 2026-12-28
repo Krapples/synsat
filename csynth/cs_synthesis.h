@@ -28,12 +28,15 @@
  *   - cube proof packages (--cube-lrup with a positive cube count,
  *     --check-joined-drup): Phase 11 (--cube-lrup without cubes and
  *     --check-joined-drup are refused with the C++ messages);
- *   - parallel search (--cubes > 0, --portfolio > 1, topology fences,
- *     --auto Levin): Phase 11; --cubes auto (-1) runs the single-thread
- *     path, which is verdict-equivalent (the cube split only partitions
- *     the same encoding; with an LRUP prefix the C++ auto-cube split
- *     would emit a cube-LRUP package instead of a single-solver
- *     CNF+LRUP pair - the SYN-2 divergence, documented);
+ *   - parallel search: explicit --cubes > 0 is implemented (Phase 11
+ *     synth slice, static partition: one cube per fanin-pair combination
+ *     of the last cube_depth gates, one reused encoding per worker
+ *     thread, non-proof modes only - proof output or a CEGAR CNF trace
+ *     with cubes > 0 is refused; cube proof packages are Phase 11b).
+ *     --portfolio > 1, topology fences and --auto Levin stay refused;
+ *     --cubes auto (-1) still runs the single-thread path, which is
+ *     verdict-equivalent for non-proof search (the cube split only
+ *     partitions the same encoding);
  *   - multi-output (--multi-output and friends): Phase 8;
  *   - encoder zoo flags beyond the baseline and batches 1/2a/2b:
  *     none remain refused in that set. Batch 1 (reader
@@ -138,7 +141,9 @@ enum {
  * knobs plus the symmetry-predicate inputs, defaults = C++ AigOptions)
  * plus the Phase 7 search fields. witness_cache stays a borrowed string
  * in base (may be NULL). cube_workers mirrors the C++ default of -1
- * (auto); -1 and 0 run the single-thread path here, >= 1 is refused. */
+ * (auto): -1 and 0 run the single-thread path; >= 1 runs the explicit
+ * static cube split (workers clamped to the hardware thread count,
+ * non-proof search only - see the file header). */
 typedef struct {
   CsOptions base;
   int cegar;
@@ -183,6 +188,11 @@ typedef struct {
   uint64_t light_conflicts; /* AigOptions light_conflicts (default 10000) */
   int portfolio_workers;
   int cube_workers;
+  /* Cube split depth in gates (AigOptions cube_depth, default 2): the
+   * fanin pairs of the last cube_depth gates form the cube product.
+   * Values < 1 are raised to 1 (upstream std::max(1, cube_depth)); the
+   * solver lowers the depth until the product fits 2^18 cubes. */
+  int cube_depth;
   /* Proof modes (AigOptions produce_proof/lrup_proof/lrup_binary_proof/
    * lrup_retain_steps/proof_timing). lrup_retain_steps returns an UNSAT
    * budget's LRUP refutation as retained steps (result->lrup_steps)
@@ -248,6 +258,22 @@ typedef struct {
   int light_fallback;
   double light_seconds;
   uint64_t light_conflicts;
+  /* Cube-split fields (AigBudgetResult names): set only when the budget
+   * ran the explicit cube split (cube_workers > 0); cubes_solved counts
+   * finished cube runs merged before termination (exact - the full cube
+   * product - on UNSAT budgets; schedule-dependent on SAT budgets,
+   * where it also depends on how many in-flight cubes finish before
+   * the interrupt lands). cube_splits / cube_sub_exclusions /
+   * cube_core_skips / cube_shared_clauses are always 0 in v1 (no
+   * adaptive splitting, core-skip or clause sharing). */
+  int cubes_solved;
+  double cube_solve_sum_seconds;
+  double cube_solve_max_seconds;
+  double cube_tail_seconds;
+  int cube_splits;
+  int cube_sub_exclusions;
+  int cube_core_skips;
+  int cube_shared_clauses;
   int native_cardinality_used; /* always 0 here (native is refused) */
   CsStoredClause *cnf;
   size_t cnf_count;
@@ -302,6 +328,12 @@ typedef struct {
   int clauses;
   double seconds;
   CfStats stats;
+  /* Cube-split fields copied from the budget result (0 on the
+   * sequential path). */
+  int cubes_solved;
+  double cube_solve_sum_seconds;
+  double cube_solve_max_seconds;
+  double cube_tail_seconds;
 } CsBudgetSummary;
 
 /* Minimum-search result (AigMinimumResult subset). Owned by the caller;
