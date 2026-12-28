@@ -9,8 +9,9 @@
  * mechanically from the C++ registry; the hand-written parser
  * in cf_main.c remains authoritative for parsing, and the
  * extra c_status field records cf_main.c's current
- * accepted/deferred split (48 accepted incl. --strategy for
- * the value "cdcl" only, 45 deferred exit-2). "--stats=json"
+ * accepted/deferred split (51 accepted incl. --strategy for
+ * the value "cdcl" only and --proof/--lrup/--lrup-binary since
+ * Phase 5, 42 deferred exit-2). "--stats=json"
  * is an alias spelling of --stats-json, not a separate entry
  * (same convention as the C++ table).
  *
@@ -201,7 +202,7 @@ static const CfOption cf_registry_table[CF_REGISTRY_COUNT] = {
         33,
         "",
         "",
-        -1, CF_OPT_DEFERRED},
+        -1, CF_OPT_ACCEPTED},
     {
         "--lrup", CF_ARG_FILE,
         "FILE",
@@ -212,7 +213,7 @@ static const CfOption cf_registry_table[CF_REGISTRY_COUNT] = {
         34,
         "",
         "",
-        -1, CF_OPT_DEFERRED},
+        -1, CF_OPT_ACCEPTED},
     {
         "--lrup-binary", CF_ARG_FILE,
         "FILE",
@@ -223,7 +224,7 @@ static const CfOption cf_registry_table[CF_REGISTRY_COUNT] = {
         35,
         "",
         "",
-        -1, CF_OPT_DEFERRED},
+        -1, CF_OPT_ACCEPTED},
     {
         "--restart", CF_ARG_ENUM,
         "geometric|luby|dynamic-lbd",

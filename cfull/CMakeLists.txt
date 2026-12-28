@@ -57,8 +57,24 @@ add_library(cfull_lib STATIC
   cf_tempfile.c
   cf_mt64.c
   cf_memory_info.c
+  # LRUP chunked log (Phase 5 producer): cf_lrup_log.c + cf_util.c are
+  # compiled directly here in BOTH modes. Root order is cfull ->
+  # cfcert -> csynth, so cfcert_lib does not exist yet when this
+  # directory is processed (no forward link); a standalone
+  # `cmake -S cfull` needs the same TUs anyway. This mirrors
+  # cfcert_lib compiling ../cfull/cf_dimacs.c + cf_sha256.c directly:
+  # each library stays self-contained, and cf_solver.c provides the
+  # one cf_lrup_clause_id definition cf_lrup_log.c references (the
+  # checker copy lives in cfcert/cf_lrup.c). Combining cfull_lib and
+  # cfcert_lib objects in one binary remains unsupported for the
+  # pre-existing reason cf_cnf.c defines the cfp_* allocator globals
+  # cf_solver.c also defines (checker exes link cfcert_lib alone);
+  # see the Phase 5 report.
+  ../cfcert/cf_lrup_log.c
+  ../cfcert/cf_util.c
 )
 target_include_directories(cfull_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_include_directories(cfull_lib PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../cfcert)
 # Native .xz input (Phase 3 PLT, plan R5): SYNSAT_WITH_XZ retargeted from
 # synsat_core to cfull_lib (the C++ core also keeps its link until the
 # deletion phase; both link liblzma when ON). In the root build the root
@@ -207,4 +223,28 @@ if(BUILD_TESTING)
     INTERPROCEDURAL_OPTIMIZATION OFF
   )
   add_test(NAME test_cf_registry COMMAND test_cf_registry)
+  # Phase 5 proof recording: links cfull_lib only (cf_lrup_log.o comes
+  # from cfull_lib itself; see the source-list note above).
+  add_executable(test_cf_proof tests/test_cf_proof.c)
+  target_include_directories(test_cf_proof PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../cfcert)
+  target_link_libraries(test_cf_proof PRIVATE cfull_lib)
+  set_target_properties(test_cf_proof PROPERTIES
+    INTERPROCEDURAL_OPTIMIZATION OFF
+  )
+  add_test(NAME test_cf_proof COMMAND test_cf_proof)
+  # CLI proof gate against the CF checker executables. Root build only:
+  # drup_check_cf/lrup_check_cf are defined by cfcert/, added after
+  # cfull/ in the root build (generator expressions resolve then);
+  # a standalone cfull build has no checker targets to run against.
+  if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
+    add_test(NAME test_cf_proof_cli
+      COMMAND ${CMAKE_COMMAND}
+              -DEXE=$<TARGET_FILE:synsat_cfull>
+              -DDRUP_CHECK=$<TARGET_FILE:drup_check_cf>
+              -DLRUP_CHECK=$<TARGET_FILE:lrup_check_cf>
+              -DPHP_CNF=${CMAKE_CURRENT_SOURCE_DIR}/../tests/data/lrat_isa/php65.cnf
+              -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}
+              -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/proof_cli.cmake)
+    set_tests_properties(test_cf_proof_cli PROPERTIES TIMEOUT 120)
+  endif()
 endif()

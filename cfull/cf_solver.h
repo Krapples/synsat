@@ -4,8 +4,10 @@
  * (mod-32 default via env toggle), binary-strengthen gate, shrink,
  * Cadical/Lbd/Size/Scope/TieredLbd/Kissat reduce, GC + watch-order placement,
  * mode switching + legacy/Kissat rephase (walking), glue/Luby/geometric/dynamic restarts,
- * blocking literals, phase timers. Proof/LRUP/inprocess/xor/competitive
- * are absent Phase 1 (flags rejected in cf_main).
+ * blocking literals, phase timers. Proof recording (Phase 5: DRUP steps +
+ * chunked LRUP log via cfcert cf_lrup_log, poison-guarded enablement,
+ * assumption lemmas, proof_record_ns) is present; inprocess/xor/
+ * competitive are absent (flags rejected in cf_main).
  *
  * CONCURRENCY CONTRACT (cfull-contract item D, 2026-12-27): cfull_lib does
  * NOT support simultaneous independent solves within one process. A single
@@ -59,6 +61,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h> /* FILE* for proof writers below */
 #if !defined(_WIN32)
 #include <stdatomic.h> /* POSIX _Atomic int interrupted below; MSVC cl
                          defines __STDC_NO_ATOMICS__ (Windows keeps
@@ -146,6 +149,38 @@ typedef struct {
   uint64_t now_ns;
 } CfProgressSnapshot;
 typedef void (*CfProgressObserver)(void* ctx, CfProgressSnapshot snapshot);
+
+/* Proof-recording types (Phase 5; cdcl DrupStep / LrupReference).
+ * CfI64Vec mirrors the cf_vec.h typed-vec idiom for signed proof
+ * references (positive = 1-based input clause ordinal, negative =
+ * minus the 1-based ordinal of a proof addition). */
+typedef struct { int64_t* data; size_t len, cap; } CfI64Vec;
+static inline bool CfI64Vec_reserve(CfI64Vec* v, size_t need) {
+  void* next = cf_grow_bytes(v->data, &v->cap, need, sizeof(int64_t));
+  if (next == NULL) return false;
+  v->data = (int64_t*)next;
+  return true;
+}
+static inline bool CfI64Vec_push(CfI64Vec* v, int64_t value) {
+  if (!CfI64Vec_reserve(v, v->len + 1)) return false;
+  v->data[v->len++] = value;
+  return true;
+}
+static inline void CfI64Vec_free(CfI64Vec* v) { free(v->data); v->data = NULL; v->len = 0; v->cap = 0; }
+static inline bool cf_i64vec_resize(CfI64Vec* v, size_t n) {
+  if (n <= v->len) { v->len = n; return true; }
+  if (!CfI64Vec_reserve(v, n)) return false;
+  for (size_t i = v->len; i < n; i++) v->data[i] = 0;
+  v->len = n;
+  return true;
+}
+
+/* One DRUP step (cdcl DrupStep): a lemma, or a deletion of the clause
+ * with exactly these literals when deletion is true. */
+typedef struct {
+  CfIntVec literals;
+  bool deletion;
+} CfDrupStep;
 
 typedef struct CfSolver {
   /* variable / clause bookkeeping */
@@ -376,6 +411,44 @@ typedef struct CfSolver {
   uint64_t diag_excursion_conflicts;
 
   uint32_t vivify_ignore_ref; /* always UINT32_MAX Phase 1 (no vivify) */
+
+  /* Proof recording (synsat.hpp:765-768,907-949; Phase 5). All cold:
+   * every field is zero (cf_new calloc) until recording is enabled, and
+   * every recording hook is guarded by proof_enabled/lrup_enabled
+   * (one predictable branch, no allocation or clock read when off,
+   * mirroring the progress-observer disabled property). lrup_log is a
+   * CfLrupLog* (cfcert/cf_lrup_log.h) allocated by cf_enable_lrup;
+   * keeping it opaque avoids pulling cfcert headers into every
+   * cf_solver.h consumer. */
+  bool proof_enabled;   /* DRUP recording (set_proof_enabled) */
+  bool proof_timing;    /* time recording into stats.proof_record_ns */
+  bool lrup_enabled;    /* LRUP recording (enable_lrup) */
+  bool last_call_unsat; /* last solve returned UNSAT (synsat.cpp
+                           last_call_unsat_) */
+  CfDrupStep* proof_steps;
+  size_t proof_steps_len, proof_steps_cap;
+  uint64_t proof_extra;     /* logged lemmas that are not learned clauses */
+  uint64_t proof_deletions; /* DRUP deletion steps logged */
+  uint64_t unlogged_derived; /* derived clauses added while neither proof
+                                was recording (add_derived_clause poison;
+                                in cfull learned attaches count here) */
+  void* lrup_log;           /* CfLrupLog*, allocated on cf_enable_lrup */
+  CfI64Vec lrup_refs;       /* per-clause proof reference, parallel to
+                               clauses[] while LRUP is enabled */
+  int64_t lrup_additions;   /* LRUP additions logged so far */
+  int64_t last_core_reference; /* ref of the negated-core clause of the
+                                  last UNSAT-under-assumptions solve, 0 */
+  CfU32Vec lrup_seen;
+  uint32_t lrup_stamp;
+  CfIntVec lrup_stack;
+  CfI64Vec lrup_hint_scratch;
+  CfIntVec lrup_binary_lits;    /* removed literal per binary-strengthen hit */
+  CfIntVec lrup_binary_reasons; /* matching binary clause id, parallel */
+  CfI64Vec root_unit_refs;      /* per-variable lazily built root-unit refs */
+  CfIntVec root_unit_stack;
+  CfI64Vec root_unit_hints;
+  CfIntVec root_false_scratch;  /* root-falsified literals of add_clause */
+  CfI64Vec gc_compact_refs;     /* GC scratch, parallel compacted lrup_refs */
 } CfSolver;
 
 /* lifecycle */
@@ -467,6 +540,97 @@ CfStatus cf_set_variable_scope(CfSolver* s, int32_t variable, int32_t role,
  * enables per-role score multipliers in branching scores and rebuilds
  * the heap. Off (default) leaves plain-activity scores bit-identical. */
 void cf_set_synthesis_branching(CfSolver* s, bool enabled);
+
+/* ---- Proof recording (Phase 5; cdcl synsat.hpp:500-516,561-601) ----
+ * Either DRUP (text proof_steps) or LRUP (chunked CfLrupLog from
+ * cfcert) may record, never both. Recording failures (allocation or an
+ * internal trace invariant) set the sticky terminal_error and make the
+ * triggering solve/add return CF_PROP_OOM/CF_OOM: no verdict is ever
+ * produced from an incomplete proof log (cf_oom patterns). Refusals
+ * below return CF_INVALID where cdcl throws std::logic_error /
+ * std::invalid_argument; the C++ messages are listed per function. */
+void cf_set_proof_timing(CfSolver* s, bool enabled);
+
+/* DRUP enablement (Solver::set_proof_enabled): refuses while LRUP is on
+ * ("choose DRUP or LRUP") and whenever the log would be incomplete --
+ * proof_steps_len != stats.learned + proof_extra + proof_deletions, or
+ * unlogged_derived != 0 ("cannot enable DRUP after learning or
+ * inprocessing without a complete proof log"). (cdcl also refuses with
+ * a stored native at-most-one constraint; cfull stores none -- the AMO
+ * surface is the unreachable stub cf_amo_reason -- so that arm is
+ * vacuous here.) Disabling always succeeds and retains the steps. */
+CfStatus cf_set_proof_enabled(CfSolver* s, bool enabled);
+
+/* LRUP enablement (Solver::enable_lrup): pre-clause only. Refuses when
+ * input clauses or clauses already exist, or DRUP is on ("enable LRUP
+ * before adding clauses, without DRUP"); the native-cardinality arm of
+ * the C++ check is vacuous in cfull as above. Allocates the chunked
+ * log; CF_OOM leaves the solver unchanged. */
+CfStatus cf_enable_lrup(CfSolver* s);
+
+bool cf_proof_enabled(const CfSolver* s);
+bool cf_lrup_enabled(const CfSolver* s);
+uint64_t cf_input_clause_count(const CfSolver* s);
+/* LRUP: proof reference of the clause negating the last assumption
+ * core (0 when none was recorded; Solver::last_core_reference). */
+int64_t cf_last_core_reference(const CfSolver* s);
+
+/* DRUP text (Solver::drup_proof formatting, synsat.cpp:4434-4456):
+ * writes "d "-prefixed deletion lines and "<lit>... 0" lemma lines.
+ * Writes nothing and returns true when DRUP is off or the last solve
+ * was not UNSAT (the C++ empty string); returns false only on I/O
+ * failure. The caller owns `out` (open it binary for byte parity). */
+bool cf_write_drup(FILE* out, const CfSolver* s);
+
+/* Consume the DRUP steps (Solver::take_drup_steps &&): transfers the
+ * array to out_steps and out_len and clears proof_enabled. Free with
+ * cf_free_drup_steps. False on NULL arguments (outputs untouched). */
+bool cf_take_drup_steps(CfSolver* s, CfDrupStep** out_steps, size_t* out_len);
+void cf_free_drup_steps(CfDrupStep* steps, size_t n_steps);
+
+/* LRUP writers (Solver::write_lrup/write_lrup_binary). Fail with the
+ * C++ messages "no complete LRUP refutation is available" (text) /
+ * "no LRUP refutation available" (binary) in err when LRUP is off, the
+ * last solve was not UNSAT, the log is empty, or its last step is a
+ * deletion; I/O failures carry the C++ writer messages. The binary
+ * form is the standalone absolute-ID LRAT framing, produced by an
+ * iterator-fed writer in cf_solver.c (cfcert's chunk writer emits the
+ * cube-package framing; see the Phase 5 report). err may be NULL. */
+bool cf_write_lrup(FILE* out, const CfSolver* s, char* err, size_t err_cap);
+bool cf_write_lrup_binary(FILE* out, const CfSolver* s, char* err, size_t err_cap);
+
+/* Consume the LRUP log (Solver::take_lrup_steps/take_lrup_refutation
+ * &&): *out_log is a caller-initialized CfLrupLog (cf_lrup_log.h),
+ * overwritten by the solver's log (chunk ownership transfers; free
+ * with cf_lrup_log_free) and clears lrup_enabled. The refutation form
+ * first applies the write_lrup completeness check (same message).
+ * False on NULL solver/out_log (nothing consumed). */
+bool cf_take_lrup_steps(CfSolver* s, void* out_log);
+bool cf_take_lrup_refutation(CfSolver* s, void* out_log, char* err, size_t err_cap);
+
+/* Log the weakening `clause` of addition `from` (negative reference;
+ * Solver::add_lrup_weakening). CF_INVALID when LRUP is off ("LRUP
+ * weakening needs LRUP proof logging"), `from` is not an earlier
+ * addition ("LRUP weakening must refer to an earlier proof
+ * addition"), the clause does not contain every literal of the
+ * referenced addition ("LRUP weakening does not contain the
+ * referenced clause's literals"), or a literal is zero. */
+CfStatus cf_add_lrup_weakening(CfSolver* s, const int32_t* clause, size_t n,
+                               int64_t from);
+
+/* Import a clause derived elsewhere, between solves at decision level
+ * 0 (Solver::import_clause). On CF_OK *out_addition (may be NULL) is
+ * the 1-based LRUP addition number logged for it, or 0 when nothing
+ * was logged (LRUP off, tautology, empty after normalization, or the
+ * solver already inconsistent). Under LRUP the full normalized clause
+ * is logged hint-free first (its derivation is supplied with the
+ * proof by the caller), then root-simplified/attached like a learned
+ * clause of LBD 2; a root-false remainder is logged again with hints.
+ * CF_INVALID with DRUP on ("clause import is not supported with
+ * DRUP"), decision_level != 0, or an invalid literal (0 or beyond
+ * CF_KMAX_VARIABLE, NULL input with n > 0). */
+CfStatus cf_import_clause(CfSolver* s, const int32_t* input, size_t n,
+                          uint64_t* out_addition);
 
 /* Test hooks (owned-API propagate oracle scenarios, plan 3.6.1). */
 int32_t cf_propagate_now(CfSolver* s);

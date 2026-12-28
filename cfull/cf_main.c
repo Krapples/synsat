@@ -421,7 +421,9 @@ static const char* cf_onoff_str(bool value) { return value ? "on" : "off"; }
 static void cf_print_config(const char* input_path, const CfOptions* opt,
                             const char* initial_phases_path, double time_limit, bool print_stats,
                             bool print_stats_json, bool no_model, int progress_override,
-                            const char* strategy_arg, const char* argv0) {
+                            const char* strategy_arg, const char* argv0,
+                            const char* proof_path, const char* lrup_path,
+                            bool lrup_binary) {
   const char* reduce_name =
       opt->reduce_policy == CF_RED_LBD          ? "lbd"
       : opt->reduce_policy == CF_RED_SIZE       ? "size"
@@ -559,12 +561,13 @@ static void cf_print_config(const char* input_path, const CfOptions* opt,
   printf("strategy_requested=%s\n",
          (strategy_arg != NULL && strategy_arg[0] != '\0') ? strategy_arg : "none");
   printf("strategy=cdcl\n");
-  printf("proof=\n");
-  printf("lrup=\n");
-  printf("lrup_binary=false\n");
+  printf("proof=%s\n", proof_path != NULL ? proof_path : "");
+  printf("lrup=%s\n", lrup_path != NULL ? lrup_path : "");
+  printf("lrup_binary=%s\n", cf_bool_str(lrup_binary));
   printf("certified=false\n");
   printf("require_proof=false\n");
-  printf("trust_tier_required=any\n");
+  printf("trust_tier_required=%s\n",
+         (proof_path != NULL || lrup_path != NULL) ? "proof-backed" : "any");
   printf("stats=%s\n", cf_bool_str(print_stats));
   printf("stats_json=%s\n", cf_bool_str(print_stats_json));
   printf("phase_timing=%s\n", cf_bool_str(opt->phase_timing != 0));
@@ -847,6 +850,9 @@ int main(int argc, char** argv) {
   const char* initial_phases_path = NULL;
   const char* strategy_arg = NULL;
   bool print_config = false;
+  const char* proof_path = NULL; /* --proof FILE (DRUP text) */
+  const char* lrup_path = NULL;  /* --lrup/--lrup-binary FILE */
+  bool lrup_binary = false;
 
   for (int i = 1; i < argc; i++) {
     const char* arg = argv[i];
@@ -896,6 +902,35 @@ int main(int argc, char** argv) {
         return 2;
       }
       initial_phases_path = v;
+    } else if (strcmp(arg, "--proof") == 0) {
+      /* main.cpp:1606-1609: duplicate/empty are parse errors. */
+      const char* v;
+      if (i + 1 >= argc) { fprintf(stderr, "unknown option: %s\n", arg); return 2; }
+      if (proof_path != NULL) {
+        fprintf(stderr, "synsat: choose one DRUP output\n");
+        return 2;
+      }
+      v = argv[++i];
+      if (v[0] == '\0') {
+        fprintf(stderr, "synsat: %s needs an output path\n", arg);
+        return 2;
+      }
+      proof_path = v;
+    } else if (strcmp(arg, "--lrup") == 0 || strcmp(arg, "--lrup-binary") == 0) {
+      /* main.cpp:1610-1614. */
+      const char* v;
+      if (i + 1 >= argc) { fprintf(stderr, "unknown option: %s\n", arg); return 2; }
+      if (lrup_path != NULL) {
+        fprintf(stderr, "choose one LRUP output\n");
+        return 2;
+      }
+      v = argv[++i];
+      if (v[0] == '\0') {
+        fprintf(stderr, "synsat: %s needs an output path\n", arg);
+        return 2;
+      }
+      lrup_path = v;
+      lrup_binary = strcmp(arg, "--lrup-binary") == 0;
     } else if (strcmp(arg, "--print-config") == 0) {
       print_config = true;
     } else if (strcmp(arg, "--stats") == 0) {
@@ -1061,9 +1096,23 @@ int main(int argc, char** argv) {
 
   if (print_config) {
     cf_print_config(input_path, &opt, initial_phases_path, time_limit, print_stats,
-                    print_stats_json, no_model, progress_override, strategy_arg, argv[0]);
+                    print_stats_json, no_model, progress_override, strategy_arg, argv[0],
+                    proof_path, lrup_path, lrup_binary);
     free(initial_phases);
     return 0;
+  }
+
+  /* Proof-kind conflict (main.cpp:2524-2527), after --print-config as
+   * in cdcl. Fences vs the transform/inprocess/cube flags cdcl checks
+   * here are unreachable in cfull: those flags are deferred exit-2 at
+   * parse time above (see the Phase 5 report fence table). --shrink,
+   * --clause-subsumption, --binary-implication-simplification and the
+   * binary-strengthen gates are recordable in cfull and compose with
+   * both proof kinds, mirroring cdcl. */
+  if (proof_path != NULL && lrup_path != NULL) {
+    fprintf(stderr, "choose either --proof or --lrup/--lrup-binary\n");
+    free(initial_phases);
+    return 2;
   }
 
   uint64_t started_ns = cf_now_ns();
@@ -1103,6 +1152,36 @@ int main(int argc, char** argv) {
       return 2;
     }
   }
+
+  /* Proof recording setup (main.cpp configure_proof, :3157-3172),
+   * before any clause is added: LRUP is pre-clause only, DRUP refuses
+   * an incomplete log (impossible on this fresh solver), and proof
+   * timing is enabled whenever recording is. --certified/
+   * --require-proof stay deferred exit-2 at parse time, so no
+   * file-less internal recording path exists here. */
+  bool proof_recording_enabled = proof_path != NULL || lrup_path != NULL;
+  const char* proof_output_path = proof_path != NULL ? proof_path : lrup_path;
+  if (lrup_path != NULL) {
+    CfStatus pst = cf_enable_lrup(solver);
+    if (pst != CF_OK) {
+      fprintf(stderr, "synsat: %s\n",
+              pst == CF_OOM ? "out of memory"
+                            : "enable LRUP before adding clauses, without DRUP");
+      cf_free(solver);
+      free(initial_phases);
+      return 2;
+    }
+  } else if (proof_path != NULL) {
+    if (cf_set_proof_enabled(solver, true) != CF_OK) {
+      fprintf(stderr,
+              "synsat: cannot enable DRUP after learning or inprocessing "
+              "without a complete proof log\n");
+      cf_free(solver);
+      free(initial_phases);
+      return 2;
+    }
+  }
+  cf_set_proof_timing(solver, proof_recording_enabled);
 
   /* Open input by magic bytes (decompress.cpp open_cnf_file parity):
    * plain passthrough, gzip inflated to an exclusive-create temp file,
@@ -1274,7 +1353,11 @@ int main(int argc, char** argv) {
   if (progress_enabled) cf_set_progress_observer(solver, cf_progress_observer, &progress);
   int result = cf_solve(solver);
   if (progress_enabled) cf_set_progress_observer(solver, NULL, NULL);
-  solver->stats.search_ns += cf_now_ns() - search_started_ns;
+  /* With proof timing on, cf_solve already timed search_ns itself
+   * (excluding proof_record_ns, synsat.cpp:3659); otherwise keep the
+   * historical CLI-side accumulation, byte-identical for plain runs. */
+  if (!proof_recording_enabled)
+    solver->stats.search_ns += cf_now_ns() - search_started_ns;
 #if defined(_WIN32)
   if (watchdog_thread) {
     InterlockedExchange(&watchdog.stop, 1); /* inside _WIN32 guard */
@@ -1316,11 +1399,15 @@ int main(int argc, char** argv) {
 
   bool model_truncated = result == CF_RESULT_SAT && declared_variables > CF_KMAX_DENSE_VAR;
   bool model_emitted = result == CF_RESULT_SAT && !no_model;
+  /* sequential_recording_won (main.cpp:4916-4920) for the plain path:
+   * every cfull transform flag is deferred, so recording + UNSAT is
+   * exactly the cdcl sequential case. */
+  bool proof_recorded = result == CF_RESULT_UNSAT && proof_recording_enabled;
   const char* trust_tier;
   if (result == CF_RESULT_UNKNOWN) trust_tier = "unknown";
   else if (result == CF_RESULT_SAT)
     trust_tier = (no_model || model_truncated || !model_emitted) ? "unverified" : "proof-backed";
-  else trust_tier = "unverified"; /* plain UNSAT, no proof recording */
+  else trust_tier = proof_recorded ? "proof-backed" : "unverified";
 
   /* ---- stdout verdict ---- */
   if (strcmp(trust_tier, "unverified") == 0) {
@@ -1361,6 +1448,54 @@ int main(int argc, char** argv) {
     printf("s UNKNOWN\n");
   }
   fflush(stdout);
+
+  /* ---- proof file (main.cpp:5292-5312) ----
+   * Written only on UNSAT (SAT/UNKNOWN create no file); open/finish
+   * failures exit 2 after the verdict line, before stats, as in cdcl.
+   * proof_emitted (main.cpp:4938-4940) requires a recorded UNSAT and
+   * a named output path. */
+  bool proof_emitted = false;
+  if (result == CF_RESULT_UNSAT && proof_output_path != NULL) {
+    FILE* proof_out = NULL;
+#if defined(_WIN32)
+    if (fopen_s(&proof_out, proof_output_path, "wb") != 0) proof_out = NULL;
+#else
+    proof_out = fopen(proof_output_path, "wb");
+#endif
+    if (proof_out == NULL) {
+      fprintf(stderr, "cannot open proof output: %s\n", proof_output_path);
+      cf_free(solver);
+      free(initial_phases);
+      return 2;
+    }
+    bool proof_ok;
+    char proof_err[256] = "";
+    if (lrup_path != NULL) {
+      proof_ok = lrup_binary
+                     ? cf_write_lrup_binary(proof_out, solver, proof_err,
+                                            sizeof(proof_err))
+                     : cf_write_lrup(proof_out, solver, proof_err, sizeof(proof_err));
+    } else {
+      proof_ok = cf_write_drup(proof_out, solver);
+    }
+    int close_rc = fclose(proof_out);
+    if (!proof_ok) {
+      if (proof_err[0] != '\0')
+        fprintf(stderr, "synsat: %s\n", proof_err);
+      else
+        fprintf(stderr, "cannot finish proof output: %s\n", proof_output_path);
+      cf_free(solver);
+      free(initial_phases);
+      return 2;
+    }
+    if (close_rc != 0) {
+      fprintf(stderr, "cannot finish proof output: %s\n", proof_output_path);
+      cf_free(solver);
+      free(initial_phases);
+      return 2;
+    }
+    proof_emitted = proof_recorded;
+  }
 
   /* ---- stderr stats ---- */
   if (print_stats || print_stats_json) {
@@ -1413,7 +1548,8 @@ int main(int argc, char** argv) {
               s->mc_learned, s->sc_learned_lbd_sum, s->mc_learned_lbd_sum);
     fprintf(stderr, "c stats_version 1\n");
     fprintf(stderr, "c trust_tier %s\n", trust_tier);
-    fprintf(stderr, "c proof_recorded 0 proof_emitted 0 model_emitted %d model_truncated %d\n",
+    fprintf(stderr, "c proof_recorded %d proof_emitted %d model_emitted %d model_truncated %d\n",
+            proof_recorded ? 1 : 0, proof_emitted ? 1 : 0,
             model_emitted ? 1 : 0, model_truncated ? 1 : 0);
     fprintf(stderr, "c elapsed %g\n", elapsed_s);
     if (print_stats_json) {
@@ -1515,7 +1651,8 @@ int main(int argc, char** argv) {
       fprintf(stderr, ",\"formula_id_solved\":\"%s\"", formula_id_solved);
       fprintf(stderr, ",\"transform_applied\":%s", transform_applied ? "true" : "false");
       fprintf(stderr, ",\"certified\":false,\"require_proof\":false");
-      fprintf(stderr, ",\"proof_recorded\":false,\"proof_emitted\":false");
+      fprintf(stderr, ",\"proof_recorded\":%s,\"proof_emitted\":%s",
+              proof_recorded ? "true" : "false", proof_emitted ? "true" : "false");
       fprintf(stderr, ",\"model_emitted\":%s,\"model_truncated\":%s",
               model_emitted ? "true" : "false", model_truncated ? "true" : "false");
       if (input_path != NULL) {

@@ -13,7 +13,9 @@
 #pragma clang diagnostic ignored "-Wfloat-equal"
 #endif
 #include "cf_solver.h"
+#include "cf_lrup_log.h" /* chunked CfLrupLog (cfcert); see cfull/CMakeLists.txt */
 
+#include <inttypes.h>
 #include <limits.h>
 #include <math.h>
 #include <stdio.h>
@@ -63,18 +65,51 @@ uint64_t cf_now_ns(void) {
 #endif
 }
 
-typedef struct { uint64_t start; uint64_t* total; bool active; } CfTimer;
-static CfTimer cf_timer_begin(uint64_t* total_slot, bool enabled) {
+/* ElapsedTimer analogue (synsat.cpp:24-45): an active timer with no
+ * clock read when disabled (the NULL-sink cases), and an optional
+ * exclusion sink whose growth during the span is subtracted (solve()
+ * search_ns excludes proof_record_ns; reduce_database_ns likewise). */
+typedef struct {
+  uint64_t start;
+  uint64_t* total;
+  const uint64_t* exclude;
+  uint64_t exclude_start;
+  bool active;
+} CfTimer;
+static CfTimer cf_timer_begin_ex(uint64_t* total_slot, const uint64_t* exclude_slot,
+                                 bool enabled) {
   CfTimer t;
   t.total = total_slot;
+  t.exclude = exclude_slot;
   t.active = enabled && total_slot != NULL;
   t.start = t.active ? cf_now_ns() : 0;
+  t.exclude_start = (t.active && exclude_slot != NULL) ? *exclude_slot : 0;
   return t;
+}
+static CfTimer cf_timer_begin(uint64_t* total_slot, bool enabled) {
+  return cf_timer_begin_ex(total_slot, NULL, enabled);
 }
 static void cf_timer_end(CfTimer* t) {
   if (!t->active) return;
   uint64_t now = cf_now_ns();
-  if (now > t->start) *t->total += now - t->start;
+  uint64_t duration = now > t->start ? now - t->start : 0;
+  if (t->exclude != NULL) {
+    uint64_t excluded = *t->exclude - t->exclude_start;
+    duration = duration > excluded ? duration - excluded : 0;
+  }
+  *t->total += duration;
+}
+
+/* cf_lrup_log.c (compiled into cfull_lib, cfull/CMakeLists.txt)
+ * references cf_lrup_clause_id, whose definition lives in the checker
+ * TU cfcert/cf_lrup.c alongside the CfCnf DB -- which cfull binaries
+ * must not also pull in (cf_cnf.c defines the cfp_* allocator globals
+ * cf_solver.c already defines; see the cfull/CMakeLists.txt linkage
+ * note). Mirrors cfcert/cf_lrup.c:76-81 exactly; the cfcert_lib copy
+ * stays canonical for checker executables. */
+uint64_t cf_lrup_clause_id(uint64_t input_clauses, int64_t reference) {
+  if (reference >= 0) return (uint64_t)reference;
+  return input_clauses + (uint64_t)(-(reference + 1)) + 1u;
 }
 
 void cf_solver_interrupt(CfSolver* s) {
@@ -1018,9 +1053,67 @@ static void cf_compute_clause_metadata(CfSolver* s, int32_t clause_id) {
     if (roles[r]) meta->role_kinds++;
 }
 
+/* ---------- proof recording helpers (Phase 5) ---------- */
+/* DRUP step slots are reserved (array + literal buffer) before the
+ * transactional attach publishes, so the post-publish fill cannot
+ * allocate; a failed attach leaves the reserved slot at len 0 for
+ * reuse (its buffer is freed with the array). New array slots are
+ * zeroed on growth (cf_grow_bytes does not initialize). */
+static bool cf_drup_reserve_slot(CfSolver* s, size_t n_lits, size_t* idx_out) {
+  if (s->proof_steps_len >= s->proof_steps_cap) {
+    size_t old_cap = s->proof_steps_cap;
+    void* next = cf_grow_bytes(s->proof_steps, &s->proof_steps_cap,
+                               s->proof_steps_len + 1, sizeof(CfDrupStep));
+    if (next == NULL) return false;
+    s->proof_steps = (CfDrupStep*)next;
+    for (size_t i = old_cap; i < s->proof_steps_cap; i++)
+      memset(&s->proof_steps[i], 0, sizeof(CfDrupStep));
+  }
+  CfDrupStep* step = &s->proof_steps[s->proof_steps_len];
+  step->literals.len = 0;
+  step->deletion = false;
+  /* (CfIntVec_reserve(…, 0) on an empty vec reports failure through
+   * cf_grow_bytes returning NULL data, so skip the zero case.) */
+  if (n_lits > 0 && !CfIntVec_reserve(&step->literals, n_lits)) return false;
+  *idx_out = s->proof_steps_len;
+  return true;
+}
+static void cf_drup_fill_slot(CfSolver* s, const int32_t* literals, size_t n_lits,
+                              bool deletion) {
+  CfDrupStep* step = &s->proof_steps[s->proof_steps_len];
+  if (n_lits > 0) memcpy(step->literals.data, literals, n_lits * sizeof(int32_t));
+  step->literals.len = n_lits;
+  step->deletion = deletion;
+  s->proof_steps_len++;
+}
+static bool cf_drup_push(CfSolver* s, const int32_t* literals, size_t n_lits,
+                         bool deletion) {
+  size_t idx = 0;
+  if (!cf_drup_reserve_slot(s, n_lits, &idx)) return false;
+  cf_drup_fill_slot(s, literals, n_lits, deletion);
+  return true;
+}
+/* Recording allocation/invariant failure: sticky terminal error, so
+ * the triggering solve/add returns an error and no verdict is ever
+ * taken from the broken log (cf_oom patterns). */
+static void cf_proof_fail(CfSolver* s) {
+  s->callback_oom = true;
+  s->terminal_error = true;
+}
+/* Forward declarations: full recorders sit after the normalize helpers
+ * (cf_record_lrup_conflict needs cf_cmp_lit_var). */
+static bool cf_record_lrup(CfSolver* s, const int32_t* lemma, size_t n_lemma,
+                           const int32_t* falsified, size_t n_falsified,
+                           int64_t conflict_ref, bool learned, int64_t* out_ref);
+static bool cf_record_lrup_conflict(CfSolver* s, int32_t clause_id,
+                                    const int32_t* assumptions, size_t n_assumptions);
+static bool cf_record_lrup_deletion(CfSolver* s, int32_t clause_id);
+static bool cf_lrup_ref_at(CfSolver* s, int32_t clause_id, int64_t* out_ref);
+
 /* ---------- attach ---------- */
 static int32_t cf_attach_clause(CfSolver* s, const int32_t* literals, size_t n,
-                                bool learned, int32_t lbd, bool attach_watches) {
+                                bool learned, int32_t lbd, bool attach_watches,
+                                int64_t proof_ref) {
   if (n == 0) { s->callback_oom = true; s->terminal_error = true; return -1; }
   int32_t id = (int32_t)s->clauses_len;
   if (n > (size_t)INT32_MAX ||
@@ -1051,6 +1144,22 @@ static int32_t cf_attach_clause(CfSolver* s, const int32_t* literals, size_t n,
                                       s->clauses_len + 1, sizeof(CfClauseMeta));
       if (next_meta == NULL) { s->callback_oom = true; s->terminal_error = true; return -1; }
       s->scope_meta = (CfClauseMeta*)next_meta;
+    }
+    /* Proof recording reserves (Phase 5): the DRUP step slot for a
+     * learned clause and the parallel LRUP reference slot. Both are
+     * capacity-only here; the appends happen at the publish counting
+     * point below, so every failure/rollback path above that point
+     * leaves both logs untouched. Guarded by the enable flags: with
+     * recording off these are two predictable branches, no allocation. */
+    if (learned && s->proof_enabled) {
+      size_t slot_idx = 0;
+      if (!cf_drup_reserve_slot(s, n, &slot_idx)) {
+        s->callback_oom = true; s->terminal_error = true; return -1;
+      }
+    }
+    if (s->lrup_enabled &&
+        !CfI64Vec_reserve(&s->lrup_refs, s->clauses_len + 1)) {
+      s->callback_oom = true; s->terminal_error = true; return -1;
     }
   }
   uint32_t offset = (uint32_t)(s->arena_len + CF_CLAUSE_HEADER);
@@ -1145,7 +1254,23 @@ static int32_t cf_attach_clause(CfSolver* s, const int32_t* literals, size_t n,
     s->stats.learned++;
     if (n > 2) s->live_long_learned.data[s->live_long_learned.len++] = id;
     s->learned_since_reduce++;
+    /* Poison accounting (synsat.cpp set_proof_enabled guard): a
+     * derived clause learned while neither proof was recording can
+     * never be re-enabled into a complete DRUP log. In cdcl this
+     * counter lives in add_derived_clause (inprocess); cfull's only
+     * derived-clause entry point is this attach, and the learned-count
+     * mismatch in the guard covers the same cases -- both fire. */
+    if (!s->proof_enabled && !s->lrup_enabled) s->unlogged_derived++;
+    if (s->proof_enabled) {
+      /* Slot reserved pre-publish; the fill is a memcpy. The C++
+       * timer also covers its allocation; timing the fill here keeps
+       * proof_record_ns populated without a second clock pair. */
+      CfTimer ptiming = cf_timer_begin(&s->stats.proof_record_ns, s->proof_timing);
+      cf_drup_fill_slot(s, literals, n, false);
+      cf_timer_end(&ptiming);
+    }
   }
+  if (s->lrup_enabled) s->lrup_refs.data[s->lrup_refs.len++] = proof_ref;
   if (s->reduce_policy == CF_RED_SCOPE) {
     s->scope_meta_len = s->clauses_len;
     cf_compute_clause_metadata(s, id);
@@ -1221,6 +1346,303 @@ static void cf_mark_variable_referenced(CfSolver* s, int32_t variable /*1-based*
   }
 }
 
+/* ---------- LRUP recording (synsat.cpp:1560-1815) ---------- */
+/* normalize_clause (synsat.cpp:112-131): strip zeros, sort by
+ * (abs, lit), dedup adjacent; false on a tautology (adjacent
+ * opposites). In place; allocation-free (qsort only). */
+static bool cf_normalize_clause_vec(CfIntVec* v) {
+  size_t write = 0;
+  for (size_t read = 0; read < v->len; read++)
+    if (v->data[read] != 0) v->data[write++] = v->data[read];
+  v->len = write;
+  if (v->len > 1) qsort(v->data, v->len, sizeof(int32_t), cf_cmp_lit_var);
+  return cf_normalize_clause_inplace(v);
+}
+static bool cf_lrup_ref_at(CfSolver* s, int32_t clause_id, int64_t* out_ref) {
+  if (clause_id < 0 || (size_t)clause_id >= s->lrup_refs.len) {
+    cf_proof_fail(s);
+    return false;
+  }
+  *out_ref = s->lrup_refs.data[clause_id];
+  return true;
+}
+static CfLrupLog* cf_log_of(CfSolver* s) { return (CfLrupLog*)s->lrup_log; }
+
+/* The unit clause of a root-level assignment, derived on first use
+ * (synsat.cpp:1621-1666 root_unit_reference). Reasons point to earlier
+ * root assignments, so the explicit post-order stack logs each unit
+ * after the units it cites. */
+static bool cf_root_unit_reference(CfSolver* s, int32_t variable /*0-based*/,
+                                   int64_t* out_ref) {
+  if (s->root_unit_refs.len < s->info_len &&
+      !cf_i64vec_resize(&s->root_unit_refs, s->info_len)) {
+    cf_proof_fail(s);
+    return false;
+  }
+  if (variable < 0 || (size_t)variable >= s->root_unit_refs.len) {
+    cf_proof_fail(s);
+    return false;
+  }
+  if (s->root_unit_refs.data[variable] != 0) {
+    *out_ref = s->root_unit_refs.data[variable];
+    return true;
+  }
+  CfIntVec* stack = &s->root_unit_stack;
+  stack->len = 0;
+  if (!CfIntVec_push(stack, variable)) { cf_proof_fail(s); return false; }
+  while (stack->len > 0) {
+    int32_t current = stack->data[stack->len - 1];
+    if (current < 0 || (size_t)current >= s->root_unit_refs.len) {
+      cf_proof_fail(s);
+      return false;
+    }
+    size_t index = (size_t)current;
+    if (s->root_unit_refs.data[index] != 0) {
+      stack->len--;
+      continue;
+    }
+    int32_t reason = s->info[index].reason;
+    if (reason < 0 || s->info[index].level != 0 ||
+        cf_variable_value(s, current) == 0) {
+      cf_proof_fail(s); /* "LRUP root unit has no root reason" */
+      return false;
+    }
+    uint32_t rsize = cf_clause_size(s, reason);
+    if (rsize == 1) {
+      int64_t ref = 0;
+      if (!cf_lrup_ref_at(s, reason, &ref)) return false;
+      s->root_unit_refs.data[index] = ref;
+      stack->len--;
+      continue;
+    }
+    bool ready = true;
+    for (uint32_t q = 0; q < rsize; q++) {
+      int32_t dep = cf_abs_lit(cf_clause_lit(s, reason, q)) - 1;
+      if (dep != current &&
+          (dep < 0 || (size_t)dep >= s->root_unit_refs.len ||
+           s->root_unit_refs.data[dep] == 0)) {
+        if (dep < 0 || (size_t)dep >= s->root_unit_refs.len ||
+            !CfIntVec_push(stack, dep)) {
+          cf_proof_fail(s);
+          return false;
+        }
+        ready = false;
+      }
+    }
+    if (!ready) continue;
+    stack->len--;
+    CfI64Vec* hints = &s->root_unit_hints;
+    hints->len = 0;
+    for (uint32_t q = 0; q < rsize; q++) {
+      int32_t dep = cf_abs_lit(cf_clause_lit(s, reason, q)) - 1;
+      if (dep == current) continue;
+      if (!CfI64Vec_push(hints, s->root_unit_refs.data[dep])) {
+        cf_proof_fail(s);
+        return false;
+      }
+    }
+    int64_t reason_ref = 0;
+    if (!cf_lrup_ref_at(s, reason, &reason_ref)) return false;
+    if (!CfI64Vec_push(hints, reason_ref)) { cf_proof_fail(s); return false; }
+    int32_t unit = cf_variable_value(s, current) > 0 ? current + 1 : -(current + 1);
+    if (!cf_lrup_log_add(cf_log_of(s), &unit, 1, hints->data, hints->len)) {
+      cf_proof_fail(s);
+      return false;
+    }
+    s->root_unit_refs.data[index] = -++s->lrup_additions;
+  }
+  *out_ref = s->root_unit_refs.data[variable];
+  return true;
+}
+
+/* record_lrup (synsat.cpp:1560-1614): negating `lemma` fixes its
+ * variables to their trail values; walk backwards from the falsified
+ * clause, emitting each other variable's reason after its
+ * dependencies (explicit stack, negative entries are emit markers),
+ * then the conflict reference last. Returns the new addition's
+ * reference (-(++lrup_additions)) in *out_ref. `falsified` may view
+ * the arena: its absolute values are copied to the stack before any
+ * walk reads clause literals. */
+static bool cf_record_lrup(CfSolver* s, const int32_t* lemma, size_t n_lemma,
+                           const int32_t* falsified, size_t n_falsified,
+                           int64_t conflict_ref, bool learned, int64_t* out_ref) {
+  CfTimer timing = cf_timer_begin(&s->stats.proof_record_ns, s->proof_timing);
+  bool ok = false;
+  if (s->lrup_seen.len < (size_t)s->variable_count &&
+      !cf_u32vec_resize(&s->lrup_seen, (size_t)s->variable_count)) {
+    cf_proof_fail(s);
+    goto done;
+  }
+  if (++s->lrup_stamp == 0) {
+    if (s->lrup_seen.len > 0)
+      memset(s->lrup_seen.data, 0, s->lrup_seen.len * sizeof(uint32_t));
+    s->lrup_stamp = 1;
+  }
+  uint32_t stamp = s->lrup_stamp;
+  for (size_t i = 0; i < n_lemma; i++) {
+    int32_t var = cf_abs_lit(lemma[i]) - 1;
+    if (var < 0 || (size_t)var >= s->lrup_seen.len) { cf_proof_fail(s); goto done; }
+    s->lrup_seen.data[var] = stamp;
+  }
+  CfI64Vec* hints = &s->lrup_hint_scratch;
+  hints->len = 0;
+  CfIntVec* stack = &s->lrup_stack;
+  stack->len = 0;
+  if (learned) {
+    /* Binary minimization removals (recorded by strengthen): reverse
+     * order makes each binary hint unit, as in cdcl. */
+    for (size_t i = s->lrup_binary_lits.len; i > 0; i--) {
+      int32_t lit = s->lrup_binary_lits.data[i - 1];
+      int32_t reason = s->lrup_binary_reasons.data[i - 1];
+      int32_t var = cf_abs_lit(lit) - 1;
+      if (var < 0 || (size_t)var >= s->lrup_seen.len) { cf_proof_fail(s); goto done; }
+      s->lrup_seen.data[var] = stamp;
+      int64_t ref = 0;
+      if (!cf_lrup_ref_at(s, reason, &ref)) goto done;
+      if (!CfI64Vec_push(hints, ref)) { cf_proof_fail(s); goto done; }
+    }
+  }
+  for (size_t i = 0; i < n_falsified; i++) {
+    if (!CfIntVec_push(stack, cf_abs_lit(falsified[i]))) {
+      cf_proof_fail(s);
+      goto done;
+    }
+  }
+  while (stack->len > 0) {
+    int32_t entry = stack->data[--stack->len];
+    int32_t variable = cf_abs_lit(entry) - 1;
+    if (variable < 0 || variable >= s->variable_count ||
+        (size_t)variable >= s->info_len) {
+      cf_proof_fail(s);
+      goto done;
+    }
+    int32_t reason = s->info[variable].reason;
+    if (entry < 0) {
+      int64_t ref = 0;
+      if (!cf_lrup_ref_at(s, reason, &ref)) goto done;
+      if (!CfI64Vec_push(hints, ref)) { cf_proof_fail(s); goto done; }
+      continue;
+    }
+    if (s->lrup_seen.data[variable] == stamp) continue;
+    s->lrup_seen.data[variable] = stamp;
+    if (s->info[variable].level == 0) {
+      int64_t ref = 0;
+      if (!cf_root_unit_reference(s, variable, &ref)) goto done;
+      if (!CfI64Vec_push(hints, ref)) { cf_proof_fail(s); goto done; }
+      continue;
+    }
+    if (reason < 0) { cf_proof_fail(s); goto done; } /* unexplained decision */
+    if (!CfIntVec_push(stack, -entry)) { cf_proof_fail(s); goto done; }
+    uint32_t rsize = cf_clause_size(s, reason);
+    for (uint32_t q = 0; q < rsize; q++) {
+      int32_t dep = cf_abs_lit(cf_clause_lit(s, reason, q));
+      if (dep != entry && !CfIntVec_push(stack, dep)) {
+        cf_proof_fail(s);
+        goto done;
+      }
+    }
+  }
+  if (!CfI64Vec_push(hints, conflict_ref)) { cf_proof_fail(s); goto done; }
+  if (!cf_lrup_log_add(cf_log_of(s), lemma, n_lemma, hints->data, hints->len)) {
+    cf_proof_fail(s);
+    goto done;
+  }
+  *out_ref = -++s->lrup_additions;
+  ok = true;
+done:
+  cf_timer_end(&timing);
+  return ok;
+}
+
+static bool cf_record_lrup_deletion(CfSolver* s, int32_t clause_id) {
+  CfTimer timing = cf_timer_begin(&s->stats.proof_record_ns, s->proof_timing);
+  int64_t ref = 0;
+  bool ok = cf_lrup_ref_at(s, clause_id, &ref) &&
+            cf_lrup_log_add_deletion(cf_log_of(s), ref);
+  if (!ok) cf_proof_fail(s);
+  cf_timer_end(&timing);
+  return ok;
+}
+
+/* record_lrup_conflict (synsat.cpp:1668-1698): log the clause negating
+ * the assumption core (proved against the live trail), then weaken it
+ * to the full negated-assumptions exclusion when they differ. With no
+ * assumptions (or a root conflict) the proved clause is empty and the
+ * solver becomes inconsistent. */
+static bool cf_record_lrup_conflict(CfSolver* s, int32_t clause_id,
+                                    const int32_t* assumptions, size_t n_assumptions) {
+  CfIntVec exclusion = {0};
+  CfIntVec core = {0};
+  bool ok = false;
+  for (size_t i = 0; i < n_assumptions; i++) {
+    if (!CfIntVec_push(&exclusion, assumptions[i])) { cf_proof_fail(s); goto done; }
+  }
+  if (!cf_normalize_clause_vec(&exclusion)) {
+    /* Tautological exclusion: its negation contradicts itself. */
+    CfTimer timing = cf_timer_begin(&s->stats.proof_record_ns, s->proof_timing);
+    exclusion.len = 0;
+    for (size_t i = 0; i < n_assumptions; i++) {
+      if (assumptions[i] != 0 &&
+          !CfIntVec_push(&exclusion, -assumptions[i])) {
+        cf_timer_end(&timing);
+        cf_proof_fail(s);
+        goto done;
+      }
+    }
+    if (!cf_lrup_log_add(cf_log_of(s), exclusion.data, exclusion.len, NULL, 0)) {
+      cf_timer_end(&timing);
+      cf_proof_fail(s);
+      goto done;
+    }
+    cf_timer_end(&timing);
+    s->lrup_additions++;
+    s->last_core_reference = 0;
+    ok = true;
+    goto done;
+  }
+  for (size_t i = 0; i < exclusion.len; i++) exclusion.data[i] = -exclusion.data[i];
+  if (clause_id < 0) { cf_proof_fail(s); goto done; }
+  if (n_assumptions > 0) {
+    for (size_t i = 0; i < s->assumption_core.len; i++) {
+      if (!CfIntVec_push(&core, s->assumption_core.data[i])) {
+        cf_proof_fail(s);
+        goto done;
+      }
+    }
+  }
+  if (!cf_normalize_clause_vec(&core)) { cf_proof_fail(s); goto done; }
+  for (size_t i = 0; i < core.len; i++) core.data[i] = -core.data[i];
+  {
+    int64_t conflict_ref = 0;
+    int64_t proved = 0;
+    if (!cf_lrup_ref_at(s, clause_id, &conflict_ref)) goto done;
+    const int32_t* cspan = s->arena + s->clauses[clause_id].offset;
+    uint32_t csize = cf_clause_size(s, clause_id);
+    if (!cf_record_lrup(s, core.data, core.len, cspan, csize, conflict_ref,
+                        false, &proved))
+      goto done;
+    s->last_core_reference = proved;
+    if (core.len == 0) {
+      s->consistent = false;
+    } else if (exclusion.len != core.len ||
+               (core.len > 0 &&
+                memcmp(exclusion.data, core.data, core.len * sizeof(int32_t)) != 0)) {
+      CfTimer timing = cf_timer_begin(&s->stats.proof_record_ns, s->proof_timing);
+      int64_t hint = proved;
+      bool added = cf_lrup_log_add(cf_log_of(s), exclusion.data, exclusion.len,
+                                   &hint, 1);
+      cf_timer_end(&timing);
+      if (!added) { cf_proof_fail(s); goto done; }
+      s->lrup_additions++;
+    }
+  }
+  ok = true;
+done:
+  CfIntVec_free(&exclusion);
+  CfIntVec_free(&core);
+  return ok;
+}
+
 int cf_add_clause(CfSolver* s, const int32_t* input, size_t n) {
   int32_t largest = 0;
   for (size_t i = 0; i < n; i++) {
@@ -1236,6 +1658,14 @@ int cf_add_clause(CfSolver* s, const int32_t* input, size_t n) {
   int norm = cf_normalize_input(input, n, literals);
   if (norm < 0) { s->callback_oom = true; s->terminal_error = true; return -2; }
   if (norm == 0) return 1; /* tautology; variables stay ensured */
+  /* LRUP root simplification bookkeeping (synsat.cpp:883-915): the
+   * input reference is this clause's ordinal; root-false literals are
+   * remembered so a shortened remainder can be logged against the
+   * full input clause. The scratch reset is allocation-free and the
+   * pushes are LRUP-guarded, so recording-off adds pay one len store. */
+  int64_t proof_ref = (int64_t)s->input_clause_count;
+  CfIntVec* root_false = &s->root_false_scratch;
+  root_false->len = 0;
   if (s->trail_len > 0 && cf_decision_level(s) == 0) {
     size_t write = 0;
     for (size_t read = 0; read < literals->len; read++) {
@@ -1243,10 +1673,18 @@ int cf_add_clause(CfSolver* s, const int32_t* input, size_t n) {
       int value = (int)s->values[lit];
       if (value > 0) return 1;
       if (value == 0) literals->data[write++] = lit;
+      else if (s->lrup_enabled && !CfIntVec_push(root_false, lit)) {
+        cf_proof_fail(s);
+        return -2;
+      }
     }
     literals->len = write;
   }
   if (literals->len == 0) {
+    if (s->lrup_enabled &&
+        !cf_record_lrup(s, literals->data, 0, root_false->data, root_false->len,
+                        proof_ref, false, &proof_ref))
+      return -2;
     s->consistent = false;
     return 0;
   }
@@ -1254,16 +1692,142 @@ int cf_add_clause(CfSolver* s, const int32_t* input, size_t n) {
     s->stats.subsumed_clauses++;
     return 1;
   }
+  if (root_false->len > 0 &&
+      !cf_record_lrup(s, literals->data, literals->len, root_false->data,
+                      root_false->len, proof_ref, false, &proof_ref))
+    return -2;
   for (size_t i = 0; i < literals->len; i++)
     cf_mark_variable_referenced(s, cf_abs_lit(literals->data[i]));
-  int32_t id = cf_attach_clause(s, literals->data, literals->len, false, 0, true);
+  int32_t id = cf_attach_clause(s, literals->data, literals->len, false, 0, true,
+                                proof_ref);
   if (id < 0) return -2;
   if (cf_clause_size(s, id) == 1 && !cf_enqueue(s, cf_clause_lit(s, id, 0), id)) {
     if (s->terminal_error || s->callback_oom) return -2;
+    if (s->lrup_enabled && !cf_record_lrup_conflict(s, id, NULL, 0)) return -2;
     s->consistent = false;
     return 0;
   }
   return 1;
+}
+
+/* ---------- LRUP weakening / clause import (synsat.cpp:1734-1810) ---------- */
+CfStatus cf_add_lrup_weakening(CfSolver* s, const int32_t* clause, size_t n,
+                               int64_t from) {
+  if (s == NULL) return CF_INVALID;
+  if (!s->lrup_enabled || s->lrup_log == NULL)
+    return CF_INVALID; /* "LRUP weakening needs LRUP proof logging" */
+  if (from >= 0 || from < -s->lrup_additions)
+    return CF_INVALID; /* "must refer to an earlier proof addition" */
+  if (n > 0 && clause == NULL) return CF_INVALID;
+  for (size_t i = 0; i < n; i++)
+    if (clause[i] == 0) return CF_INVALID; /* zero literal in LRUP step */
+  uint64_t target = (uint64_t)(-from);
+  uint64_t addition = 0;
+  bool found = false;
+  CfLrupLogIter iter;
+  cf_lrup_log_iter_init(&iter, cf_log_of(s));
+  CfLrupStep step;
+  bool bad_subset = false;
+  while (cf_lrup_log_iter_next(&iter, &step)) {
+    if (step.deletion != 0) continue;
+    if (++addition != target) continue;
+    found = true;
+    for (size_t i = 0; i < step.n_literals && !bad_subset; i++) {
+      bool present = false;
+      for (size_t j = 0; j < n; j++)
+        if (clause[j] == step.literals[i]) { present = true; break; }
+      if (!present) bad_subset = true;
+    }
+    break;
+  }
+  bool iter_error = iter.error;
+  cf_lrup_log_iter_free(&iter);
+  if (iter_error || !found) return CF_INVALID;
+  if (bad_subset) return CF_INVALID; /* "does not contain the referenced
+                                        clause's literals" */
+  if (!cf_lrup_log_add(cf_log_of(s), clause, n, &from, 1)) {
+    cf_proof_fail(s);
+    return CF_OOM;
+  }
+  s->lrup_additions++;
+  return CF_OK;
+}
+
+CfStatus cf_import_clause(CfSolver* s, const int32_t* input, size_t n,
+                          uint64_t* out_addition) {
+  if (out_addition != NULL) *out_addition = 0;
+  if (s == NULL) return CF_INVALID;
+  if (s->proof_enabled) return CF_INVALID; /* "not supported with DRUP" */
+  if (cf_decision_level(s) != 0) return CF_INVALID;
+  if (n > 0 && input == NULL) return CF_INVALID;
+  int32_t largest = 0;
+  for (size_t i = 0; i < n; i++) {
+    int32_t lit = input[i];
+    if (lit == 0 || lit < -CF_KMAX_VARIABLE || lit > CF_KMAX_VARIABLE)
+      return CF_INVALID;
+    int32_t av = cf_abs_lit(lit);
+    if (av > largest) largest = av;
+  }
+  if (!s->consistent) return CF_OK;
+  if (!cf_ensure_variable_bool(s, largest, true)) return CF_OOM;
+  CfIntVec* literals = &s->add_clause_scratch;
+  int norm = cf_normalize_input(input, n, literals);
+  if (norm < 0) { cf_proof_fail(s); return CF_OOM; }
+  if (norm == 0 || literals->len == 0) return CF_OK;
+  s->stats.imported_clauses++;
+  uint64_t addition = 0;
+  int64_t proof_ref = 0;
+  if (s->lrup_enabled) {
+    if (!cf_lrup_log_add(cf_log_of(s), literals->data, literals->len, NULL, 0)) {
+      cf_proof_fail(s);
+      return CF_OOM;
+    }
+    proof_ref = -++s->lrup_additions;
+    addition = (uint64_t)(-proof_ref);
+    if (out_addition != NULL) *out_addition = addition;
+  }
+  CfIntVec* root_false = &s->root_false_scratch;
+  root_false->len = 0;
+  size_t write = 0;
+  for (size_t read = 0; read < literals->len; read++) {
+    int32_t lit = literals->data[read];
+    int value = cf_lit_value(s, lit);
+    if (value > 0) return CF_OK;
+    if (value == 0) literals->data[write++] = lit;
+    else if (s->lrup_enabled && !CfIntVec_push(root_false, lit)) {
+      cf_proof_fail(s);
+      return CF_OOM;
+    }
+  }
+  literals->len = write;
+  if (literals->len == 0) {
+    if (s->lrup_enabled &&
+        !cf_record_lrup(s, literals->data, 0, root_false->data, root_false->len,
+                        proof_ref, false, &proof_ref))
+      return CF_OOM;
+    s->consistent = false;
+    return CF_OK;
+  }
+  if (s->clause_subsumption &&
+      cf_subsumed_by_existing(s, literals->data, literals->len))
+    return CF_OK;
+  if (root_false->len > 0 &&
+      !cf_record_lrup(s, literals->data, literals->len, root_false->data,
+                      root_false->len, proof_ref, false, &proof_ref))
+    return CF_OOM;
+  for (size_t i = 0; i < literals->len; i++)
+    cf_mark_variable_referenced(s, cf_abs_lit(literals->data[i]));
+  /* Attached like a learned clause of LBD 2 (the core tier). */
+  int32_t id = cf_attach_clause(s, literals->data, literals->len, true, 2, true,
+                                proof_ref);
+  if (id < 0) return CF_OOM;
+  if (cf_clause_size(s, id) == 1 && !cf_enqueue(s, cf_clause_lit(s, id, 0), id)) {
+    if (s->terminal_error || s->callback_oom) return CF_OOM;
+    if (s->lrup_enabled && !cf_record_lrup_conflict(s, id, NULL, 0))
+      return CF_OOM;
+    s->consistent = false;
+  }
+  return CF_OK;
 }
 
 /* ---------- luby ---------- */
@@ -1945,6 +2509,12 @@ static bool cf_strengthen_learned_clause_binary(CfSolver* s, CfIntVec* learned) 
     while (match != end && !marks[match->implied]) ++match;
     scans_left -= match != end ? (uint64_t)(match - begin) + 1 : available;
     if (match != end) {
+      if (s->lrup_enabled &&
+          (!CfIntVec_push(&s->lrup_binary_lits, lit) ||
+           !CfIntVec_push(&s->lrup_binary_reasons, match->reason))) {
+        cf_proof_fail(s);
+        return false;
+      }
       marks[lit] = 0;
       s->stats.learned_literals_removed++;
     } else {
@@ -2108,6 +2678,10 @@ static bool cf_recompute_learned_quality(CfSolver* s, CfIntVec* learned,
 
 static bool cf_analyze(CfSolver* s, int32_t conflict_clause, CfIntVec* learned,
                        int32_t* backtrack_level, int32_t* lbd) {
+  if (s->lrup_enabled) {
+    s->lrup_binary_lits.len = 0;
+    s->lrup_binary_reasons.len = 0;
+  }
   learned->len = 0;
   if (!CfIntVec_push(learned, 0)) return false;
   int paths = 0;
@@ -2275,6 +2849,23 @@ static CfStatus cf_reduce_database_cadical(CfSolver* s, const uint8_t* locked) {
     g_sort_ctx = saved;
     for (size_t i = 0; i < remove_count; i++) {
       int32_t id = candidates.data[i];
+      /* Deletion recording (synsat.cpp:3108-3115), in sorted order. */
+      if (s->proof_enabled) {
+        CfTimer ptiming = cf_timer_begin(&s->stats.proof_record_ns, s->proof_timing);
+        const int32_t* dlits = s->arena + s->clauses[id].offset;
+        bool pushed = cf_drup_push(s, dlits, s->clauses[id].size, true);
+        cf_timer_end(&ptiming);
+        if (!pushed) {
+          cf_proof_fail(s);
+          s->reduce_candidates = candidates;
+          return CF_OOM;
+        }
+        s->proof_deletions++;
+      }
+      if (s->lrup_enabled && !cf_record_lrup_deletion(s, id)) {
+        s->reduce_candidates = candidates;
+        return CF_OOM;
+      }
       cf_mark_clause_deleted(s, id);
       s->dead_clause_count++;
       s->dead_literal_count += s->clauses[id].size;
@@ -2306,7 +2897,9 @@ static CfStatus cf_reduce_database_cadical(CfSolver* s, const uint8_t* locked) {
 }
 
 static CfStatus cf_reduce_database(CfSolver* s) {
-  CfTimer timing = cf_timer_begin(&s->stats.reduce_database_ns, s->phase_timing);
+  /* synsat.cpp:3140: the phase timer excludes proof-record time. */
+  CfTimer timing = cf_timer_begin_ex(&s->stats.reduce_database_ns,
+                                     &s->stats.proof_record_ns, s->phase_timing);
   CfStatus st = CF_OK;
   if (!cf_u8vec_resize(&s->reduce_locked, s->clauses_len ? s->clauses_len : 1)) {
     cf_timer_end(&timing);
@@ -2393,6 +2986,16 @@ static CfStatus cf_reduce_database(CfSolver* s) {
     if (cand_len > 1) qsort(candidates, cand_len, sizeof(CfReduceCandidate), cf_cmp_candidate_worse);
     for (size_t i = 0; i < remove_count; i++) {
       int32_t id = candidates[i].clause;
+      /* Deletion recording (synsat.cpp:3207-3216), in sorted order. */
+      if (s->proof_enabled) {
+        CfTimer ptiming = cf_timer_begin(&s->stats.proof_record_ns, s->proof_timing);
+        const int32_t* dlits = s->arena + s->clauses[id].offset;
+        bool pushed = cf_drup_push(s, dlits, s->clauses[id].size, true);
+        cf_timer_end(&ptiming);
+        if (!pushed) { cf_proof_fail(s); st = CF_OOM; break; }
+        s->proof_deletions++;
+      }
+      if (s->lrup_enabled && !cf_record_lrup_deletion(s, id)) { st = CF_OOM; break; }
       cf_mark_clause_deleted(s, id);
       s->dead_clause_count++;
       s->dead_literal_count += s->clauses[id].size;
@@ -2405,7 +3008,7 @@ static CfStatus cf_reduce_database(CfSolver* s) {
       if (!s->clauses[id].deleted) s->live_long_learned.data[w++] = id;
     }
     s->live_long_learned.len = w;
-    if (remove_count != 0) st = cf_maybe_garbage_collect(s);
+    if (remove_count != 0 && st == CF_OK) st = cf_maybe_garbage_collect(s);
   }
   s->reduce_generic = candidates;
   s->reduce_generic_len = cand_len;
@@ -2450,6 +3053,14 @@ static CfStatus cf_garbage_collect(CfSolver* s) {
   }
   CfIntVec compact_literals = s->gc_compact_literals;
   compact_literals.len = 0;
+  /* LRUP refs compact alongside the clauses (synsat.cpp:3239-3253). */
+  CfI64Vec compact_refs = s->gc_compact_refs;
+  compact_refs.len = 0;
+  bool refs_active = s->lrup_enabled;
+  if (refs_active && st == CF_OK &&
+      !CfI64Vec_reserve(&compact_refs,
+                        (size_t)s->active_clause_count ? (size_t)s->active_clause_count : 1))
+    st = CF_OOM;
   CfIntVec placement = s->gc_placement;
   placement.len = 0;
   CfU8Vec placed = s->gc_placed;
@@ -2471,8 +3082,10 @@ static CfStatus cf_garbage_collect(CfSolver* s) {
       remap[old_id] = next_id;
       compact_clauses[next_id] = s->clauses[old_id];
       if (meta_active) compact_meta[next_id] = s->scope_meta[old_id];
+      if (refs_active) compact_refs.data[next_id] = s->lrup_refs.data[old_id];
       next_id++;
     }
+    if (refs_active) compact_refs.len = (size_t)next_id;
   }
   if (st == CF_OK) {
     if (s->arena_watch_order) {
@@ -2596,6 +3209,13 @@ static CfStatus cf_garbage_collect(CfSolver* s) {
       compact_meta = NULL;
       compact_meta_cap = 0;
     }
+    if (refs_active) {
+      free(s->lrup_refs.data);
+      s->lrup_refs = compact_refs;
+      compact_refs.data = NULL;
+      compact_refs.len = 0;
+      compact_refs.cap = 0;
+    }
 
     /* synsat.cpp:3553: clause ids/arena were remapped, so occurrence
      * lists must be rebuilt from the compacted clauses. Deferred
@@ -2686,6 +3306,7 @@ static CfStatus cf_garbage_collect(CfSolver* s) {
   s->gc_compact_meta = compact_meta;
   s->gc_compact_meta_cap = compact_meta_cap;
   s->gc_compact_literals = compact_literals;
+  s->gc_compact_refs = compact_refs;
   s->gc_placement = placement;
   s->gc_placed = placed;
   s->gc_order = order;
@@ -2858,7 +3479,9 @@ static CfStatus cf_simplify_binary_implications(CfSolver* s) {
                                    cf_literal_index_of(first), (int32_t)id);
     if (s->terminal_error) goto oom;
     if (reach) {
-      /* LRUP deletion recording omitted (no proof mode in cfull). */
+      /* LRUP deletion only (synsat.cpp:3573): DRUP logs no step here,
+       * matching cdcl -- the checker simply keeps the input clause. */
+      if (s->lrup_enabled && !cf_record_lrup_deletion(s, (int32_t)id)) goto oom;
       cf_mark_clause_deleted(s, (int32_t)id);
       s->dead_clause_count++;
       s->dead_literal_count += csize;
@@ -2980,6 +3603,7 @@ static void cf_collect_core_from_clause(CfSolver* s, int32_t clause_id) {
 static int cf_solve_internal(CfSolver* s, const int32_t* assumptions, size_t n_assumptions) {
   s->model.len = 0;
   s->assumption_core.len = 0;
+  s->last_core_reference = 0; /* synsat.cpp:3761 */
   if (++s->assumption_stamp == 0) {
     if (s->assumption_seen.len > 0)
       memset(s->assumption_seen.data, 0,
@@ -3031,6 +3655,8 @@ static int cf_solve_internal(CfSolver* s, const int32_t* assumptions, size_t n_a
     if (unit.clause < 0 || (size_t)unit.clause >= s->clauses_len) continue;
     if (s->clauses[unit.clause].deleted) continue;
     if (cf_lit_value(s, unit.lit) < 0) {
+      if (s->lrup_enabled && !cf_record_lrup_conflict(s, unit.clause, NULL, 0))
+        return CF_PROP_OOM;
       s->consistent = false;
       s->last_result = CF_RESULT_UNSAT;
       s->pending_len = 0;
@@ -3047,6 +3673,8 @@ static int cf_solve_internal(CfSolver* s, const int32_t* assumptions, size_t n_a
   if (conflict == CF_PROP_OOM) return CF_PROP_OOM;
   if (conflict >= 0) {
     if (s->terminal_error || s->callback_oom) return CF_PROP_OOM;
+    if (s->lrup_enabled && !cf_record_lrup_conflict(s, conflict, NULL, 0))
+      return CF_PROP_OOM;
     s->consistent = false;
     s->last_result = CF_RESULT_UNSAT;
     return CF_RESULT_UNSAT;
@@ -3071,6 +3699,10 @@ static int cf_solve_internal(CfSolver* s, const int32_t* assumptions, size_t n_a
         if (!CfIntVec_push(&s->assumption_core, literal) ||
             s->terminal_error || s->callback_oom)
           return CF_PROP_OOM;
+        if (s->lrup_enabled &&
+            !cf_record_lrup_conflict(s, s->info[cf_abs_lit(literal) - 1].reason,
+                                     assumptions, n_assumptions))
+          return CF_PROP_OOM;
         cf_cancel_until(s, 0);
         s->last_result = CF_RESULT_UNSAT;
         return CF_RESULT_UNSAT;
@@ -3090,6 +3722,10 @@ static int cf_solve_internal(CfSolver* s, const int32_t* assumptions, size_t n_a
           s->terminal_error = true;
           return CF_PROP_OOM;
         }
+        if (s->lrup_enabled &&
+            !cf_record_lrup_conflict(s, s->info[cf_abs_lit(literal) - 1].reason,
+                                     assumptions, n_assumptions))
+          return CF_PROP_OOM;
         cf_cancel_until(s, 0);
         s->last_result = CF_RESULT_UNSAT;
         return CF_RESULT_UNSAT;
@@ -3100,6 +3736,9 @@ static int cf_solve_internal(CfSolver* s, const int32_t* assumptions, size_t n_a
       if (conflict >= 0) {
         cf_collect_core_from_clause(s, conflict);
         if (s->terminal_error || s->callback_oom) return CF_PROP_OOM;
+        if (s->lrup_enabled &&
+            !cf_record_lrup_conflict(s, conflict, assumptions, n_assumptions))
+          return CF_PROP_OOM;
         cf_cancel_until(s, 0);
         s->last_result = CF_RESULT_UNSAT;
         return CF_RESULT_UNSAT;
@@ -3129,6 +3768,16 @@ static int cf_solve_internal(CfSolver* s, const int32_t* assumptions, size_t n_a
           cf_collect_core_from_clause(s, conflict);
           if (s->terminal_error || s->callback_oom) return CF_PROP_OOM;
         }
+        /* LRUP before backtracking (synsat.cpp:3913-3915): a root
+         * conflict logs the empty clause, otherwise the negated core
+         * of the given assumptions. When assumption_level == 0 the
+         * core walk above is the provably-empty plain path, and the
+         * recorded core is likewise empty. */
+        if (s->lrup_enabled &&
+            !cf_record_lrup_conflict(s, conflict,
+                                     root_conflict ? NULL : assumptions,
+                                     root_conflict ? 0 : n_assumptions))
+          return CF_PROP_OOM;
         cf_cancel_until(s, 0);
         s->last_result = CF_RESULT_UNSAT;
         if (root_conflict) s->consistent = false;
@@ -3151,12 +3800,25 @@ static int cf_solve_internal(CfSolver* s, const int32_t* assumptions, size_t n_a
         if (s->stable) s->stats.stable_conflicts++;
         if (s->vmtf) s->stats.focused_vmtf_conflicts++;
       }
+      /* LRUP hint capture before backtracking resets reasons
+       * (synsat.cpp:3941-3943): the trace walks the live trail. */
+      int64_t proof_ref = 0;
+      if (s->lrup_enabled) {
+        int64_t conflict_ref = 0;
+        if (!cf_lrup_ref_at(s, conflict, &conflict_ref)) return CF_PROP_OOM;
+        const int32_t* cspan = s->arena + s->clauses[conflict].offset;
+        if (!cf_record_lrup(s, s->learned_scratch.data, s->learned_scratch.len,
+                            cspan, cf_clause_size(s, conflict), conflict_ref,
+                            true, &proof_ref))
+          return CF_PROP_OOM;
+      }
       int bt = backtrack_level > assumption_level ? backtrack_level : assumption_level;
       cf_cancel_until(s, bt);
       /* learned scratch may have been invalidated by cancel? No: trail
        * cancel does not touch learned_scratch. */
       int32_t learned_id = cf_attach_clause(s, s->learned_scratch.data,
-                                            s->learned_scratch.len, true, lbd, true);
+                                            s->learned_scratch.len, true, lbd, true,
+                                            proof_ref);
       if (learned_id < 0) return CF_PROP_OOM;
       if (!cf_record_learned_lbd(s, lbd)) return CF_PROP_OOM;
       int32_t asserting = cf_clause_lit(s, learned_id, 0);
@@ -3182,6 +3844,9 @@ static int cf_solve_internal(CfSolver* s, const int32_t* assumptions, size_t n_a
           cf_collect_core_from_clause(s, learned_id);
           if (s->terminal_error || s->callback_oom) return CF_PROP_OOM;
         }
+        if (s->lrup_enabled &&
+            !cf_record_lrup_conflict(s, learned_id, assumptions, n_assumptions))
+          return CF_PROP_OOM;
         cf_cancel_until(s, 0);
         s->last_result = CF_RESULT_UNSAT;
         return CF_RESULT_UNSAT;
@@ -3323,10 +3988,56 @@ static int cf_solve_common(CfSolver* s, const int32_t* assumptions, size_t n) {
     s->diag_segment_conflicts = s->stats.conflicts;
     s->diag_segment_propagations = s->stats.propagations;
   }
+  s->last_call_unsat = false;
+  /* Search timing (synsat.cpp:3659-3660): only when proof_timing is
+   * on does the solver time search_ns itself (excluding
+   * proof_record_ns growth); with proof timing off the CLI keeps its
+   * historical unconditional search_ns accumulation and this timer
+   * reads no clock. */
+  CfTimer search_timing =
+      cf_timer_begin_ex(&s->stats.search_ns, &s->stats.proof_record_ns,
+                        s->proof_timing);
   int result = cf_solve_internal(s, assumptions, n);
   cf_diag_flush(s);
   s->diag_timing_active = false;
   cf_diag_finalize_excursion(s);
+  /* DRUP final lemma (synsat.cpp:3724-3751): on UNSAT the negated
+   * assumptions (nonzero, in order) when the clause set itself is
+   * consistent, else the empty clause; skipped when the last step
+   * already is the empty clause. (cdcl's dedup pass over a sorted
+   * copy is observationally a no-op -- every lemma element is found
+   * in the unique copy -- so the verbatim negated list is pushed.) */
+  if (result == CF_RESULT_UNSAT && s->proof_enabled) {
+    CfTimer proof_timing = cf_timer_begin(&s->stats.proof_record_ns, s->proof_timing);
+    CfIntVec lemma = {0};
+    bool lemma_ok = true;
+    if (s->consistent) {
+      for (size_t i = 0; i < n; i++) {
+        if (assumptions[i] != 0 && !CfIntVec_push(&lemma, -assumptions[i])) {
+          lemma_ok = false;
+          break;
+        }
+      }
+    }
+    if (lemma_ok && s->proof_steps_len > 0 &&
+        s->proof_steps[s->proof_steps_len - 1].literals.len == 0) {
+      /* empty clause already logged */
+    } else if (lemma_ok &&
+               cf_drup_push(s, lemma.data, lemma.len, false)) {
+      s->proof_extra++;
+    } else {
+      lemma_ok = false;
+    }
+    CfIntVec_free(&lemma);
+    cf_timer_end(&proof_timing);
+    if (!lemma_ok) {
+      cf_proof_fail(s);
+      cf_timer_end(&search_timing);
+      return CF_PROP_OOM;
+    }
+  }
+  s->last_call_unsat = (result == CF_RESULT_UNSAT);
+  cf_timer_end(&search_timing);
   return result;
 }
 
@@ -3376,6 +4087,254 @@ void cf_set_synthesis_branching(CfSolver* s, bool enabled) {
   if (s == NULL || s->synthesis_branching == enabled) return;
   s->synthesis_branching = enabled;
   cf_rebuild_heap(s);
+}
+
+/* ---- proof recording public API (synsat.cpp:1525-1558,4434-4489) ---- */
+void cf_set_proof_timing(CfSolver* s, bool enabled) {
+  if (s == NULL) return;
+  s->proof_timing = enabled;
+}
+CfStatus cf_set_proof_enabled(CfSolver* s, bool enabled) {
+  if (s == NULL) return CF_INVALID;
+  if (enabled && s->lrup_enabled) return CF_INVALID; /* choose DRUP or LRUP */
+  if (enabled &&
+      (s->proof_steps_len !=
+           (size_t)(s->stats.learned + s->proof_extra + s->proof_deletions) ||
+       s->unlogged_derived != 0))
+    return CF_INVALID; /* incomplete proof log */
+  s->proof_enabled = enabled;
+  return CF_OK;
+}
+CfStatus cf_enable_lrup(CfSolver* s) {
+  if (s == NULL) return CF_INVALID;
+  if (s->input_clause_count != 0 || s->clauses_len != 0 || s->proof_enabled)
+    return CF_INVALID; /* enable LRUP before adding clauses, without DRUP */
+  if (s->lrup_enabled) return CF_OK;
+  if (s->lrup_log == NULL) {
+    CfLrupLog* log = (CfLrupLog*)cfp_calloc(1, sizeof(CfLrupLog));
+    if (log == NULL) return CF_OOM;
+    cf_lrup_log_init(log);
+    s->lrup_log = log;
+  }
+  s->lrup_enabled = true;
+  return CF_OK;
+}
+bool cf_proof_enabled(const CfSolver* s) { return s != NULL && s->proof_enabled; }
+bool cf_lrup_enabled(const CfSolver* s) { return s != NULL && s->lrup_enabled; }
+uint64_t cf_input_clause_count(const CfSolver* s) {
+  return s != NULL ? s->input_clause_count : 0;
+}
+int64_t cf_last_core_reference(const CfSolver* s) {
+  return s != NULL ? s->last_core_reference : 0;
+}
+bool cf_write_drup(FILE* out, const CfSolver* s) {
+  if (out == NULL || s == NULL) return false;
+  if (!s->proof_enabled || !s->last_call_unsat) return true; /* empty proof */
+  for (size_t i = 0; i < s->proof_steps_len; i++) {
+    const CfDrupStep* step = &s->proof_steps[i];
+    if (step->deletion && fputs("d ", out) == EOF) return false;
+    for (size_t j = 0; j < step->literals.len; j++) {
+      if (fprintf(out, "%" PRId32 " ", step->literals.data[j]) < 0) return false;
+    }
+    if (fputs("0\n", out) == EOF) return false;
+  }
+  return ferror(out) == 0;
+}
+bool cf_take_drup_steps(CfSolver* s, CfDrupStep** out_steps, size_t* out_len) {
+  if (s == NULL || out_steps == NULL || out_len == NULL) return false;
+  s->proof_enabled = false;
+  *out_steps = s->proof_steps;
+  *out_len = s->proof_steps_len;
+  s->proof_steps = NULL;
+  s->proof_steps_len = 0;
+  s->proof_steps_cap = 0;
+  return true;
+}
+void cf_free_drup_steps(CfDrupStep* steps, size_t n_steps) {
+  if (steps == NULL) return;
+  for (size_t i = 0; i < n_steps; i++) CfIntVec_free(&steps[i].literals);
+  free(steps);
+}
+static void cf_proof_set_err(char* err, size_t err_cap, const char* message) {
+  if (err == NULL || err_cap == 0) return;
+  size_t len = strlen(message);
+  if (len >= err_cap) len = err_cap - 1;
+  memcpy(err, message, len);
+  err[len] = '\0';
+}
+static bool cf_lrup_refutation_available(const CfSolver* s) {
+  const CfLrupLog* log = (const CfLrupLog*)s->lrup_log;
+  return s->lrup_enabled && s->last_call_unsat && log != NULL &&
+         cf_lrup_log_size(log) > 0 && !cf_lrup_log_last_is_deletion(log);
+}
+bool cf_write_lrup(FILE* out, const CfSolver* s, char* err, size_t err_cap) {
+  if (out == NULL || s == NULL) {
+    cf_proof_set_err(err, err_cap, "invalid LRUP output");
+    return false;
+  }
+  if (!cf_lrup_refutation_available(s)) {
+    cf_proof_set_err(err, err_cap, "no complete LRUP refutation is available");
+    return false;
+  }
+  return cf_lrup_log_write_text(out, s->input_clause_count,
+                                (const CfLrupLog*)s->lrup_log, err, err_cap);
+}
+/* Standalone binary LRUP writer (certificates/lrup_binary.cpp:142-180
+ * write_lrup_binary_steps_impl over the LrupLog iterator): per step
+ * 'a', absolute addition id, literals, 0, absolute hint ids, 0;
+ * deletion 'd', absolute deleted id, 0; sign-varint integers.
+ * cfcert's cf_lrup_log_write_binary cannot serve here: it writes the
+ * log chunks verbatim, which is the cube-package binary encoding
+ * (relative references, no absolute ids) -- both lrup_check binaries
+ * reject that framing. cfcert's cf_write_lrup_binary_steps has the
+ * right format but takes a step array; feeding it from the chunked
+ * log would materialize the step vector the chunked log exists to
+ * avoid. This iterator-fed writer is Phase 5's workaround; the
+ * missing cfcert API is reported as a gap (see the Phase 5 report). */
+typedef struct {
+  FILE* out;
+  unsigned char buf[65536];
+  size_t len;
+  bool failed;
+} CfProofBinWriter;
+static bool cf_proof_bin_flush(CfProofBinWriter* w) {
+  if (w->len == 0) return true;
+  if (fwrite(w->buf, 1, w->len, w->out) != w->len) {
+    w->failed = true;
+    return false;
+  }
+  w->len = 0;
+  return true;
+}
+static bool cf_proof_bin_byte(CfProofBinWriter* w, unsigned char byte) {
+  if (w->failed) return false;
+  if (w->len == sizeof(w->buf) && !cf_proof_bin_flush(w)) return false;
+  w->buf[w->len++] = byte;
+  return true;
+}
+static bool cf_proof_bin_varint(CfProofBinWriter* w, int64_t value) {
+  uint64_t encoded;
+  if (value >= 0) {
+    encoded = (uint64_t)value * 2u;
+  } else {
+    uint64_t magnitude = (uint64_t)(-(value + 1)) + 1u;
+    if (magnitude > (UINT64_MAX - 1u) / 2u) {
+      w->failed = true;
+      return false;
+    }
+    encoded = magnitude * 2u + 1u;
+  }
+  while (encoded >= 128u) {
+    if (!cf_proof_bin_byte(w, (unsigned char)(128u | (encoded & 127u))))
+      return false;
+    encoded >>= 7;
+  }
+  return cf_proof_bin_byte(w, (unsigned char)encoded);
+}
+bool cf_write_lrup_binary(FILE* out, const CfSolver* s, char* err, size_t err_cap) {
+  if (out == NULL || s == NULL) {
+    cf_proof_set_err(err, err_cap, "invalid LRUP output");
+    return false;
+  }
+  if (!cf_lrup_refutation_available(s)) {
+    cf_proof_set_err(err, err_cap, "no LRUP refutation available");
+    return false;
+  }
+  if (s->input_clause_count > (uint64_t)INT64_MAX) {
+    cf_proof_set_err(err, err_cap, "too many input clauses for binary LRUP IDs");
+    return false;
+  }
+  CfProofBinWriter w;
+  memset(&w, 0, sizeof(w));
+  w.out = out;
+  uint64_t last_id = s->input_clause_count;
+  CfLrupLogIter iter;
+  cf_lrup_log_iter_init(&iter, (const CfLrupLog*)s->lrup_log);
+  CfLrupStep step;
+  bool ok = true;
+  while (ok && cf_lrup_log_iter_next(&iter, &step)) {
+    if (step.deletion != 0) {
+      uint64_t deleted = cf_lrup_clause_id(s->input_clause_count, step.deletion);
+      if (deleted > (uint64_t)INT64_MAX) {
+        cf_proof_set_err(err, err_cap,
+                         "LRUP deletion ID is too large for binary encoding");
+        ok = false;
+        break;
+      }
+      ok = cf_proof_bin_byte(&w, (unsigned char)'d') &&
+           cf_proof_bin_varint(&w, (int64_t)deleted) && cf_proof_bin_varint(&w, 0);
+    } else {
+      if (last_id == (uint64_t)INT64_MAX) {
+        cf_proof_set_err(err, err_cap,
+                         "LRUP addition ID is too large for binary encoding");
+        ok = false;
+        break;
+      }
+      for (size_t j = 0; ok && j < step.n_literals; j++) {
+        if (step.literals[j] == 0) {
+          cf_proof_set_err(err, err_cap, "zero literal in LRUP step");
+          ok = false;
+        }
+      }
+      for (size_t j = 0; ok && j < step.n_hints; j++) {
+        if (step.hints[j] == 0) {
+          cf_proof_set_err(err, err_cap, "zero hint in LRUP step");
+          ok = false;
+        } else if (cf_lrup_clause_id(s->input_clause_count, step.hints[j]) >
+                   (uint64_t)INT64_MAX) {
+          cf_proof_set_err(err, err_cap,
+                           "LRUP hint ID is too large for binary encoding");
+          ok = false;
+        }
+      }
+      if (!ok) break;
+      last_id++;
+      ok = cf_proof_bin_byte(&w, (unsigned char)'a') &&
+           cf_proof_bin_varint(&w, (int64_t)last_id);
+      for (size_t j = 0; ok && j < step.n_literals; j++)
+        ok = cf_proof_bin_varint(&w, step.literals[j]);
+      if (ok) ok = cf_proof_bin_varint(&w, 0);
+      for (size_t j = 0; ok && j < step.n_hints; j++)
+        ok = cf_proof_bin_varint(
+            &w, (int64_t)cf_lrup_clause_id(s->input_clause_count, step.hints[j]));
+      if (ok) ok = cf_proof_bin_varint(&w, 0);
+    }
+  }
+  if (ok && iter.error) {
+    cf_proof_set_err(err, err_cap, "failed reading LRUP log");
+    ok = false;
+  }
+  cf_lrup_log_iter_free(&iter);
+  if (ok && !cf_proof_bin_flush(&w)) ok = false;
+  if (!ok && err != NULL && err_cap > 0 && err[0] == '\0')
+    cf_proof_set_err(err, err_cap, "failed writing binary LRUP output");
+  if (ok && ferror(out)) {
+    cf_proof_set_err(err, err_cap, "failed writing binary LRUP output");
+    ok = false;
+  }
+  return ok;
+}
+bool cf_take_lrup_steps(CfSolver* s, void* out_log) {
+  if (s == NULL || out_log == NULL) return false;
+  CfLrupLog* out = (CfLrupLog*)out_log;
+  s->lrup_enabled = false;
+  if (s->lrup_log == NULL) {
+    cf_lrup_log_init(out);
+    return true;
+  }
+  CfLrupLog* log = (CfLrupLog*)s->lrup_log;
+  *out = *log; /* chunk ownership transfers to the caller */
+  free(log);
+  s->lrup_log = NULL;
+  return true;
+}
+bool cf_take_lrup_refutation(CfSolver* s, void* out_log, char* err, size_t err_cap) {
+  if (s == NULL || out_log == NULL) return false;
+  if (!cf_lrup_refutation_available(s)) {
+    cf_proof_set_err(err, err_cap, "no complete LRUP refutation is available");
+    return false;
+  }
+  return cf_take_lrup_steps(s, out_log);
 }
 CfStatus cf_set_variable_active(CfSolver* s, int32_t variable, bool active) {
   if (s == NULL || variable <= 0) return CF_INVALID;
@@ -3440,7 +4399,7 @@ CfStatus cf_set_variable_scope(CfSolver* s, int32_t variable, int32_t role,
 
 /* ---------- test hooks ---------- */
 int32_t cf_attach_clause_pub(CfSolver* s, const int32_t* lits, size_t n) {
-  return cf_attach_clause(s, lits, n, false, 0, true);
+  return cf_attach_clause(s, lits, n, false, 0, true, 0);
 }
 uint64_t cf_luby_value_pub(uint64_t index) { return cf_luby_value(index); }
 int cf_normalize_pub(const int32_t* input, size_t n, CfIntVec* out) {
@@ -3715,6 +4674,26 @@ void cf_free(CfSolver* s) {
   free(s->subocc_counts);
   free(s->subocc_caps);
   free(s->subocc_entries);
+  /* Proof recording state (Phase 5). Reserved-but-unfilled DRUP slots
+   * (attach failures) hold literal buffers past proof_steps_len. */
+  for (size_t i = 0; i < s->proof_steps_cap; i++)
+    CfIntVec_free(&s->proof_steps[i].literals);
+  free(s->proof_steps);
+  if (s->lrup_log != NULL) {
+    cf_lrup_log_free((CfLrupLog*)s->lrup_log);
+    free(s->lrup_log);
+  }
+  CfI64Vec_free(&s->lrup_refs);
+  CfU32Vec_free(&s->lrup_seen);
+  CfIntVec_free(&s->lrup_stack);
+  CfI64Vec_free(&s->lrup_hint_scratch);
+  CfIntVec_free(&s->lrup_binary_lits);
+  CfIntVec_free(&s->lrup_binary_reasons);
+  CfI64Vec_free(&s->root_unit_refs);
+  CfIntVec_free(&s->root_unit_stack);
+  CfI64Vec_free(&s->root_unit_hints);
+  CfIntVec_free(&s->root_false_scratch);
+  CfI64Vec_free(&s->gc_compact_refs);
   free(s);
 }
 
