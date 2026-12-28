@@ -38,6 +38,7 @@
 #include "cf_feature_transform.h"
 #include "cf_lp_guide.h"
 #include "cf_xor_gauss.h"
+#include "cf_external.h"
 
 /* Injected by CMake for --version (synsat_cfull target only, mirroring
  * cdcl/main.cpp); fallbacks keep cf_main.c buildable standalone. */
@@ -278,14 +279,6 @@ static bool cf_env_equals(const char* name, const char* expected) {
   free(value);
   return eq;
 }
-static bool cf_file_exists(const char* path) {
-  if (path == NULL || path[0] == '\0') return false;
-#if defined(_WIN32)
-  return _access(path, 0) == 0;
-#else
-  return access(path, F_OK) == 0;
-#endif
-}
 static bool cf_stderr_is_terminal(void) {
 #if defined(_WIN32)
   return _isatty(_fileno(stderr)) != 0;
@@ -293,96 +286,6 @@ static bool cf_stderr_is_terminal(void) {
   return isatty(fileno(stderr)) != 0;
 #endif
 }
-/* resolve_helper_path (main.cpp:341-356): explicit, beside-exe (when it
- * exists), env var, then PATH (skipping empty and "." entries). */
-static void cf_resolve_helper_path(const char* explicit_path, const char* env_name,
-                                   const char* helper_name, const char* argv0, char* out,
-                                   size_t cap) {
-  char beside[1024];
-  char* path_env;
-  const char* p;
-  (void)argv0; /* Windows beside-exe uses the module path, not argv0 */
-  if (cap == 0) return;
-  out[0] = '\0';
-  if (explicit_path != NULL && explicit_path[0] != '\0') {
-    snprintf(out, cap, "%s", explicit_path);
-    return;
-  }
-  beside[0] = '\0';
-#if defined(_WIN32)
-  {
-    char module_path[MAX_PATH];
-    DWORD length = GetModuleFileNameA(NULL, module_path, (DWORD)sizeof(module_path));
-    if (length > 0 && length < (DWORD)sizeof(module_path)) {
-      char* sep = strrchr(module_path, '\\');
-      if (sep != NULL) {
-        *sep = '\0';
-        snprintf(beside, sizeof(beside), "%s\\%s", module_path, helper_name);
-      }
-    }
-  }
-#else
-  if (argv0 != NULL) {
-    const char* sep = strrchr(argv0, '/');
-    if (sep != NULL && sep != argv0) {
-      size_t dir_len = (size_t)(sep - argv0);
-      if (dir_len + 1 + strlen(helper_name) < sizeof(beside)) {
-        size_t name_len = strlen(helper_name);
-        memcpy(beside, argv0, dir_len);
-        beside[dir_len] = '/';
-        memcpy(beside + dir_len + 1, helper_name, name_len + 1);
-      }
-    }
-  }
-#endif
-  if (beside[0] != '\0' && cf_file_exists(beside)) {
-    snprintf(out, cap, "%s", beside);
-    return;
-  }
-  {
-    char* env_value = cf_env_dup(env_name);
-    if (env_value != NULL && env_value[0] != '\0') {
-      snprintf(out, cap, "%s", env_value);
-      free(env_value);
-      return;
-    }
-    free(env_value);
-  }
-  path_env = cf_env_dup("PATH");
-  if (path_env == NULL) return;
-  p = path_env;
-  for (;;) {
-#if defined(_WIN32)
-    const char* sep = strchr(p, ';');
-#else
-    const char* sep = strchr(p, ':');
-#endif
-    size_t dir_len = sep != NULL ? (size_t)(sep - p) : strlen(p);
-    if (dir_len > 0 && !(dir_len == 1 && p[0] == '.')) {
-      char candidate[1024];
-      size_t need = dir_len + 1 + strlen(helper_name) + 1;
-      if (need < sizeof(candidate)) {
-        size_t name_len = strlen(helper_name);
-        memcpy(candidate, p, dir_len);
-#if defined(_WIN32)
-        candidate[dir_len] = '\\';
-#else
-        candidate[dir_len] = '/';
-#endif
-        memcpy(candidate + dir_len + 1, helper_name, name_len + 1);
-        if (cf_file_exists(candidate)) {
-          snprintf(out, cap, "%s", candidate);
-          free(path_env);
-          return;
-        }
-      }
-    }
-    if (sep == NULL) break;
-    p = sep + 1;
-  }
-  free(path_env);
-}
-
 /* Progress enable/source (main.cpp:2123-2140): TTY default, CLI override,
  * then SYNSAT_PROGRESS force/off/auto; unrecognized values fall back. */
 static void cf_progress_state(int progress_override, bool* enabled, const char** source) {

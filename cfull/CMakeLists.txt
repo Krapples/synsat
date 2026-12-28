@@ -62,6 +62,7 @@ add_library(cfull_lib STATIC
   cf_tempfile.c
   cf_mt64.c
   cf_memory_info.c
+  cf_external.c
   # LRUP chunked log (Phase 5 producer): cf_lrup_log.c + cf_util.c are
   # compiled directly here in BOTH modes. Root order is cfull ->
   # cfcert -> csynth, so cfcert_lib does not exist yet when this
@@ -233,6 +234,29 @@ if(BUILD_TESTING)
     INTERPROCEDURAL_OPTIMIZATION OFF
   )
   add_test(NAME test_cf_memory_info COMMAND test_cf_memory_info)
+  # Phase 3 external process primitives (transliterated from
+  # cdcl/external_process.{cpp,hpp}) plus the cf_resolve_helper_path
+  # library move. cf_external_child is a tiny portable helper program
+  # (echo/exit/sleep/big/grandchild modes) spawned by the test; the
+  # test locates it through this compile definition.
+  add_executable(cf_external_child tests/cf_external_child.c)
+  set_target_properties(cf_external_child PROPERTIES
+    INTERPROCEDURAL_OPTIMIZATION OFF
+  )
+  add_executable(test_cf_external tests/test_cf_external.c)
+  add_dependencies(test_cf_external cf_external_child)
+  target_link_libraries(test_cf_external PRIVATE cfull_lib)
+  target_compile_definitions(test_cf_external PRIVATE
+    CF_EXTERNAL_CHILD_EXE="$<TARGET_FILE:cf_external_child>")
+  if(NOT MSVC)
+    find_package(Threads REQUIRED)
+    target_link_libraries(test_cf_external PRIVATE Threads::Threads)
+  endif()
+  set_target_properties(test_cf_external PROPERTIES
+    INTERPROCEDURAL_OPTIMIZATION OFF
+  )
+  add_test(NAME test_cf_external COMMAND test_cf_external)
+  set_tests_properties(test_cf_external PROPERTIES TIMEOUT 120)
   add_executable(test_cf_incremental tests/test_cf_incremental.c)
   target_link_libraries(test_cf_incremental PRIVATE cfull_lib)
   set_target_properties(test_cf_incremental PROPERTIES
