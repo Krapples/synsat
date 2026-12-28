@@ -101,23 +101,26 @@ check_case(version 0
   ""
   --version)
 
-# 11. Unsupported SAT-search flags fail cleanly (exit 2), never faked.
-check_case(unsupported_start 2 ""
-  [=[synsat_synth_c: unsupported option: --start (SAT-search modes are not implemented in this build; use --bound-only or --construct-only)
-]=]
-  --n 2 --tt 6 --start 3 --max 3)
+# 11. Refused flags fail cleanly (exit 2), never faked. (--start search is
+# implemented in Phase 7 and covered by cs_synthesis_cli.cmake.)
 check_case(unsupported_multi 2 ""
-  [=[synsat_synth_c: unsupported option: --multi-output (SAT-search modes are not implemented in this build; use --bound-only or --construct-only)
+  [=[synsat_synth_c: --multi-output is not implemented in this build (multi-output search is Phase 8)
 ]=]
   --multi-output --n 2 --target 6 --max 3)
 check_case(unsupported_unknown 2 ""
-  [=[synsat_synth_c: unsupported option: --frobnicate (SAT-search modes are not implemented in this build; use --bound-only or --construct-only)
+  [=[synsat_synth_c: unknown option: --frobnicate
 ]=]
   --frobnicate)
-check_case(search_mode_missing 2 ""
-  [=[synsat_synth_c: SAT search mode is not implemented in this build (use --bound-only or --construct-only)
-]=]
-  --n 2 --tt 6 --max 3)
+execute_process(COMMAND "${EXE}" --n 2 --tt 6 --max 3
+  OUTPUT_VARIABLE _out ERROR_VARIABLE _err RESULT_VARIABLE _rc)
+if(NOT _rc EQUAL 2 OR NOT _out STREQUAL "")
+  message(FATAL_ERROR "search_missing_start: exit ${_rc} stdout [${_out}]")
+endif()
+string(FIND "${_err}" "usage: synsat_synth_c" _pos)
+if(_pos EQUAL -1)
+  message(FATAL_ERROR "search_missing_start: expected usage on stderr, got [${_err}]")
+endif()
+message(STATUS "search_missing_start: ok")
 
 # 12. Missing --max in construct-only prints usage to stderr, exit 2
 # (mirrors the C++ missing-required-args path).
