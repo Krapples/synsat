@@ -1931,6 +1931,175 @@ int main(void) {
     cs_minimum_result_clear(&result);
   }
 
+  /* --- Circuit-guided SAT assumptions (Astra B3, Level B) -------
+   * Engaged cases pin: SAT at the exact budget, zero conflicts (the
+   * guided trial is decided by propagation from the assumptions),
+   * unchanged encoding counts (assumptions only, no clause change),
+   * and a simulation-valid witness (cs_satisfies_aig over every
+   * cared row). Decline cases pin the fallback: verdicts and stats
+   * of the ordinary search (conflicts > 0 where the guide would have
+   * given 0, cap UNKNOWN preserved, budget-mismatch UNSAT). The
+   * conditional-UNSAT rerun branch shares the unrestricted solve
+   * call exercised by every decline case; no probed pruning knob
+   * (zoo flags, symmetry limits, first-gate bounds) conflicts with
+   * the canonical guided circuit on these functions, so that branch
+   * is defensive only (see the slice report). */
+  {
+    /* PARITY4 k9: the measured Astra case (sequential 273,315
+     * conflicts; guided trial 0). Encoding identity 1205/29398. */
+    make_tables(4, 0x6996, 0, truth, care);
+    base_options(&opts);
+    rc = cs_solve_aig_minimum_budget(4, truth, care, 16, 9, &opts, NULL, 0,
+                                     &budget, err, sizeof(err));
+    CHECK(rc == 0 && budget.status == CS_AIG_SAT && budget.gate_count == 9 &&
+              budget.variables == 1205 && budget.clauses == 29398 &&
+              budget.stats.conflicts == 0,
+          "guide parity4 k9 SAT zero conflicts encoding identity");
+    if (rc == 0)
+      CHECK(cs_satisfies_aig(4, truth, care, 16, budget.gates,
+                             budget.gate_count, budget.output_node,
+                             budget.output_inverted, 0, 0) == 1,
+            "guide parity4 k9 witness satisfies");
+    cs_budget_result_clear(&budget);
+    /* Complement parity4 (constant term 1 / fixed output phase). */
+    make_tables(4, 0x9669, 0, truth, care);
+    base_options(&opts);
+    rc = cs_solve_aig_minimum_budget(4, truth, care, 16, 9, &opts, NULL, 0,
+                                     &budget, err, sizeof(err));
+    CHECK(rc == 0 && budget.status == CS_AIG_SAT &&
+              budget.stats.conflicts == 0,
+          "guide complement parity4 k9 SAT zero conflicts");
+    if (rc == 0)
+      CHECK(cs_satisfies_aig(4, truth, care, 16, budget.gates,
+                             budget.gate_count, budget.output_node,
+                             budget.output_inverted, 0, 0) == 1,
+            "guide complement parity4 witness satisfies");
+    cs_budget_result_clear(&budget);
+    /* Disjoint quadratic terms (n4 0x8778, k7 in the Astra screen). */
+    make_tables(4, 0x8778, 0, truth, care);
+    base_options(&opts);
+    rc = cs_solve_aig_minimum_budget(4, truth, care, 16, 7, &opts, NULL, 0,
+                                     &budget, err, sizeof(err));
+    CHECK(rc == 0 && budget.status == CS_AIG_SAT &&
+              budget.stats.conflicts == 0,
+          "guide 8778 k7 SAT zero conflicts");
+    if (rc == 0)
+      CHECK(cs_satisfies_aig(4, truth, care, 16, budget.gates,
+                             budget.gate_count, budget.output_node,
+                             budget.output_inverted, 0, 0) == 1,
+            "guide 8778 witness satisfies");
+    cs_budget_result_clear(&budget);
+    /* Pure parities, incl. the constant-1 form (XNOR2, tt 0x9). */
+    make_tables(2, 0x6, 0, truth, care);
+    base_options(&opts);
+    rc = cs_solve_aig_minimum_budget(2, truth, care, 4, 3, &opts, NULL, 0,
+                                     &budget, err, sizeof(err));
+    CHECK(rc == 0 && budget.status == CS_AIG_SAT &&
+              budget.stats.conflicts == 0,
+          "guide xor2 k3 SAT zero conflicts");
+    if (rc == 0)
+      CHECK(cs_satisfies_aig(2, truth, care, 4, budget.gates,
+                             budget.gate_count, budget.output_node,
+                             budget.output_inverted, 0, 0) == 1,
+            "guide xor2 witness satisfies");
+    cs_budget_result_clear(&budget);
+    make_tables(2, 0x9, 0, truth, care);
+    base_options(&opts);
+    rc = cs_solve_aig_minimum_budget(2, truth, care, 4, 3, &opts, NULL, 0,
+                                     &budget, err, sizeof(err));
+    CHECK(rc == 0 && budget.status == CS_AIG_SAT &&
+              budget.stats.conflicts == 0,
+          "guide xnor2 k3 SAT zero conflicts");
+    if (rc == 0)
+      CHECK(cs_satisfies_aig(2, truth, care, 4, budget.gates,
+                             budget.gate_count, budget.output_node,
+                             budget.output_inverted, 0, 0) == 1,
+            "guide xnor2 witness satisfies");
+    cs_budget_result_clear(&budget);
+    /* Decline: budget mismatch (XOR3 needs 6, budget 5) -> ordinary
+     * UNSAT, never a guided verdict. */
+    make_tables(3, 0x96, 0, truth, care);
+    base_options(&opts);
+    rc = cs_solve_aig_minimum_budget(3, truth, care, 8, 5, &opts, NULL, 0,
+                                     &budget, err, sizeof(err));
+    CHECK(rc == 0 && budget.status == CS_AIG_UNSAT &&
+              budget.stats.conflicts > 0,
+          "guide decline budget mismatch xor3 k5 UNSAT");
+    cs_budget_result_clear(&budget);
+    /* Decline: conflict cap -> UNKNOWN preserved exactly. */
+    make_tables(4, 0x6996, 0, truth, care);
+    base_options(&opts);
+    opts.conflict_budget = 1;
+    rc = cs_solve_aig_minimum_budget(4, truth, care, 16, 9, &opts, NULL, 0,
+                                     &budget, err, sizeof(err));
+    CHECK(rc == 0 && budget.status == CS_AIG_UNKNOWN &&
+              budget.stats.conflicts <= 1,
+          "guide decline conflict cap UNKNOWN preserved");
+    cs_budget_result_clear(&budget);
+    /* Decline: CEGAR path -> ordinary refinement search. */
+    make_tables(3, 0x96, 0, truth, care);
+    base_options(&opts);
+    opts.cegar = 1;
+    rc = cs_solve_aig_minimum_budget(3, truth, care, 8, 6, &opts, NULL, 0,
+                                     &budget, err, sizeof(err));
+    CHECK(rc == 0 && budget.status == CS_AIG_SAT &&
+              budget.stats.conflicts > 0,
+          "guide decline cegar xor3 k6 SAT ordinary search");
+    if (rc == 0)
+      CHECK(cs_satisfies_aig(3, truth, care, 8, budget.gates,
+                             budget.gate_count, budget.output_node,
+                             budget.output_inverted, 0, 0) == 1,
+            "guide decline cegar witness satisfies");
+    cs_budget_result_clear(&budget);
+    /* Decline: partial care (row 5 dontcare). */
+    make_tables(3, 0x96, 0xdf, truth, care);
+    base_options(&opts);
+    rc = cs_solve_aig_minimum_budget(3, truth, care, 8, 6, &opts, NULL, 0,
+                                     &budget, err, sizeof(err));
+    CHECK(rc == 0 && budget.status == CS_AIG_SAT &&
+              budget.stats.conflicts > 0,
+          "guide decline partial care xor3 k6 SAT ordinary search");
+    if (rc == 0)
+      CHECK(cs_satisfies_aig(3, truth, care, 8, budget.gates,
+                             budget.gate_count, budget.output_node,
+                             budget.output_inverted, 0, 0) == 1,
+            "guide decline partial-care witness satisfies cared rows");
+    cs_budget_result_clear(&budget);
+    /* Decline: proof recording -> ordinary search (proof artifacts
+     * and checked UNSAT budgets stay on the sequential path). */
+    make_tables(3, 0x96, 0, truth, care);
+    base_options(&opts);
+    opts.produce_proof = 1;
+    rc = cs_solve_aig_minimum_budget(3, truth, care, 8, 6, &opts, NULL, 0,
+                                     &budget, err, sizeof(err));
+    CHECK(rc == 0 && budget.status == CS_AIG_SAT &&
+              budget.stats.conflicts > 0,
+          "guide decline proof mode xor3 k6 SAT ordinary search");
+    if (rc == 0)
+      CHECK(cs_satisfies_aig(3, truth, care, 8, budget.gates,
+                             budget.gate_count, budget.output_node,
+                             budget.output_inverted, 0, 0) == 1,
+            "guide decline proof witness satisfies");
+    cs_budget_result_clear(&budget);
+    /* Minimum ladder k8->k9 (!cegar): k8 declines (guide needs 9)
+     * and stays sequential UNSAT; k9 engages. Optimal steps 9. */
+    make_tables(4, 0x6996, 0, truth, care);
+    base_options(&opts);
+    rc = cs_minimum_aig(4, truth, care, 16, 8, 9, &opts, NULL, NULL, &result,
+                        err, sizeof(err));
+    CHECK(rc == 0 && result.status == CS_AIG_SAT && result.steps == 9 &&
+              result.budget_count == 2 && result.budgets[0].budget == 8 &&
+              result.budgets[0].status == CS_AIG_UNSAT &&
+              result.budgets[0].stats.conflicts > 0 &&
+              result.budgets[1].budget == 9 &&
+              result.budgets[1].stats.conflicts == 0,
+          "guide ladder k8 sequential UNSAT k9 guided SAT steps 9");
+    if (rc == 0)
+      CHECK(satisfies_result(4, truth, care, &result),
+            "guide ladder witness satisfies");
+    cs_minimum_result_clear(&result);
+  }
+
   if (failures) {
     printf("test_cs_synthesis: %d failure(s)\n", failures);
     return 1;

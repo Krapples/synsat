@@ -1129,4 +1129,49 @@ if(NOT _rc EQUAL 2 OR NOT _out STREQUAL ""
 endif()
 message(STATUS "sob refusals: ok")
 
+# --- Circuit-guided assumptions (Astra B3, Level B) ---
+# Engaged: parity4 k9 exact encoding (1205/29398) with a zero-conflict
+# guided trial; the witness identity may differ from sequential (the
+# bundle k9 test simulates it independently). Declines keep the
+# sequential verdicts/stats: budget-mismatch UNSAT, cap UNKNOWN.
+expect_ok("guide parity4 k9" guide_out
+  --n 4 --tt 6996 --start 9 --max 9 --no-cegar --cubes 0 --seed 0)
+line_with("${guide_out}" "\"k\":9,\"status\":\"SAT\"" guide_budget)
+if(NOT guide_budget MATCHES "\"variables\":1205,\"clauses\":29398"
+   OR NOT guide_budget MATCHES "\"conflicts\":0[^0-9]")
+  message(FATAL_ERROR "guide parity4 k9 pin wrong (engagement/identity)\n${guide_budget}")
+endif()
+line_with("${guide_out}" "\"final\":\"SAT\",\"steps\":9" guide_final)
+string(JSON guide_gate_count LENGTH "${guide_final}" gates)
+if(NOT guide_gate_count EQUAL 9)
+  message(FATAL_ERROR "guide parity4 k9 gate count ${guide_gate_count}, expected 9\n${guide_final}")
+endif()
+message(STATUS "guide parity4 k9: ok")
+
+expect_ok("guide complement parity4 k9" guide_c_out
+  --n 4 --tt 9669 --start 9 --max 9 --no-cegar --cubes 0 --seed 0)
+line_with("${guide_c_out}" "\"k\":9,\"status\":\"SAT\"" guide_c_budget)
+if(NOT guide_c_budget MATCHES "\"conflicts\":0[^0-9]")
+  message(FATAL_ERROR "guide complement parity4 k9 must engage (zero conflicts)\n${guide_c_budget}")
+endif()
+line_with("${guide_c_out}" "\"final\":\"SAT\",\"steps\":9" guide_c_final)
+message(STATUS "guide complement parity4 k9: ok")
+
+expect_ok("guide decline mismatch xor3 k5" guide_d_out
+  --n 3 --tt 96 --start 5 --max 5 --no-cegar --cubes 0 --seed 0)
+line_with("${guide_d_out}" "\"k\":5,\"status\":\"UNSAT\"" guide_d_budget)
+if(NOT guide_d_budget MATCHES "\"conflicts\":[1-9][0-9]*")
+  message(FATAL_ERROR "guide decline xor3 k5 must run the ordinary search\n${guide_d_budget}")
+endif()
+line_with("${guide_d_out}" "\"final\":\"UNSAT_WITHIN_RANGE\"" guide_d_final)
+message(STATUS "guide decline budget mismatch: ok")
+
+execute_process(COMMAND "${EXE}" --n 4 --tt 6996 --start 9 --max 9
+                        --no-cegar --cubes 0 --seed 0 --conflict-budget 1
+                RESULT_VARIABLE _rc OUTPUT_VARIABLE _out ERROR_VARIABLE _err)
+if(NOT _rc EQUAL 1 OR NOT _out MATCHES "\"final\":\"UNKNOWN\"")
+  message(FATAL_ERROR "guide decline conflict cap must stay UNKNOWN (exit ${_rc})\n${_out}${_err}")
+endif()
+message(STATUS "guide decline conflict cap: ok")
+
 message(STATUS "cs_synthesis_cli: all cases passed")

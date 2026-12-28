@@ -17,6 +17,13 @@
  *     SYNSAT_SOB_ARM are applied per encoder exactly as in
  *     synthesis.cpp:440-466, and the SD0/GE JSON blocks are emitted by
  *     cs_main when the counters say the census/detector ran;
+ *   - circuit-guided SAT assumptions (Astra B3): in the sequential
+ *     exact-encoding path a simulated ESOP candidate is tried as
+ *     temporary assumptions over the unaltered CNF, with exact
+ *     unrestricted fallback on any conditional conflict (Level B:
+ *     search stats and witness identity may differ when engaged;
+ *     verdicts, optimal budget, CNF bytes and witness validity do
+ *     not - see enc_guide_assumptions and cs_synthesis.h);
  *   - the math-certificate text supplied in CsSearchOptions is checked
  *     in cs_minimum_aig and its certified floor skips budgets (SYN-12A,
  *     synthesis.cpp:3682); --auto remains deferred at the CLI;
@@ -3645,6 +3652,165 @@ static int enc_capture_proof(Enc *e, int kind, char **out, size_t *out_len) {
   return 0;
 }
 
+/* Circuit-guided SAT assumptions (Astra B3): propose a candidate
+ * circuit as temporary assumptions over the EXISTING encoding and
+ * solve that unaltered CNF. No clause is added, removed or reordered,
+ * so the budget CNF bytes/hash are unchanged; only solver trajectory
+ * (search stats) and therefore the SAT witness identity may differ
+ * from the sequential search (the Level-B divergence documented in
+ * cs_synthesis.h). Verdicts, the optimal budget and witness validity
+ * are invariant: a guided SAT model goes through the ordinary
+ * decode + per-row simulation in enc_run, and a guided conditional
+ * UNSAT is never reported - the caller reruns unrestricted.
+ *
+ * Candidate: an exclusive sum of disjoint degree-1/degree-2 monomials
+ * (ANF coefficients by subset differences over the complete table;
+ * the constant term stays with the encoder's fixed output phase,
+ * which for a cared row 0 is exactly truth[0] == coeff[0]). Product
+ * gates come first (op 0, AND), then XOR merges
+ * (a & !b) | (!a & b) (ops 1, 2, 3), for a total of quadratic terms +
+ * 3*(nonconstant terms - 1) gates; decline unless that equals the
+ * budget exactly. The merge accumulator starts at the highest term
+ * signal; for a pure parity (no products) it starts at input 1 so
+ * later inputs enter in symmetry order (starting from the highest
+ * input instead is symmetry-incompatible and timed out in the
+ * prototype). Pair/operator literals are read back from the
+ * encoder's own tables and verified against the candidate fanins, so
+ * a remapped encoding declines rather than assuming wrong variables,
+ * and the candidate itself is simulated over every row (encoder
+ * gate semantics via gate_truth_table_of) before any literal is
+ * emitted.
+ *
+ * Engagement - decline (today's search, unchanged) unless ALL hold:
+ * sequential path (no cube split, no cube assumptions), exact
+ * encoding (!cegar), full care on a complete 2..6-input table,
+ * uncapped (conflict_budget == 0, so cap-sensitive UNKNOWN semantics
+ * are preserved), no proof recording, native operator order
+ * (operator_order_policy == 0), non-monotone basis, colex fanins,
+ * no prefix-colex and no factored-mux gate semantics, and
+ * budget <= 15 (at most 3 assumption literals per gate -> 45).
+ * Declining is always safe; engaging is only a trajectory change. */
+static size_t enc_guide_assumptions(const Enc *e, int32_t *out,
+                                    size_t out_cap) {
+  unsigned char coeff[64];
+  int a[15], b[15], op[15], signals[6];
+  CsGate candidate[15];
+  int values[22]; /* n <= 6, budget <= 15 */
+  unsigned used = 0;
+  int gates = 0, count = 0, g;
+  size_t len = 0, row;
+
+  if (e->opts->cube_workers > 0 || e->cube_assumption_count != 0 ||
+      e->n < 2 || e->n > 6 || e->rows != (size_t)(1u << e->n) ||
+      e->opts->conflict_budget != 0 || e->opts->cegar != 0 ||
+      e->opts->produce_proof != 0 || e->opts->base.monotone != 0 ||
+      e->opts->base.operator_order_policy != 0 ||
+      e->opts->colex_fanins == 0 || e->opts->prefix_colex != 0 ||
+      e->opts->factored_mux != 0 || e->budget > 15 || e->budget < 1)
+    return 0;
+  for (row = 0; row < e->rows; ++row) {
+    if (!e->care[row]) return 0; /* full care only */
+    coeff[row] = e->truth[row] != 0;
+  }
+  /* Mobius inversion over GF(2): coeff = ANF coefficients. */
+  {
+    unsigned bit;
+    for (bit = 1; bit < e->rows; bit <<= 1)
+      for (row = 0; row < e->rows; ++row)
+        if (row & bit) coeff[row] ^= coeff[row ^ bit];
+  }
+  for (row = 1; row < e->rows; ++row) {
+    if (!coeff[row]) continue;
+    if (used & row) return 0; /* overlapping supports: decline */
+    used |= row;
+    {
+      int lo = -1, hi = -1, k;
+      for (k = 0; k < e->n; ++k) {
+        if (!(row & ((size_t)1 << k))) continue;
+        if (lo < 0)
+          lo = k;
+        else if (hi < 0)
+          hi = k;
+        else
+          return 0; /* degree > 2: decline */
+      }
+      if (hi < 0) {
+        signals[count++] = lo;
+      } else {
+        if (gates >= 15) return 0;
+        a[gates] = lo;
+        b[gates] = hi;
+        op[gates] = 0; /* AND */
+        signals[count++] = e->n + gates++;
+      }
+    }
+  }
+  if (count < 2 || gates + 3 * (count - 1) != e->budget) return 0;
+  {
+    int high = 0, acc, i;
+    for (i = 1; i < count; ++i)
+      if (signals[i] > signals[high]) high = i;
+    if (gates == 0) high = 1; /* pure parity: symmetry order */
+    acc = signals[high];
+    for (i = 0; i < count; ++i) {
+      int t;
+      if (i == high) continue;
+      for (t = 1; t <= 2; ++t) { /* a&!b, then !a&b */
+        if (gates >= 15) return 0;
+        a[gates] = signals[i];
+        b[gates] = acc;
+        op[gates++] = t;
+      }
+      if (gates >= 15) return 0;
+      a[gates] = e->n + gates - 2;
+      b[gates] = e->n + gates - 1;
+      op[gates] = 3; /* OR */
+      acc = e->n + gates++;
+    }
+  }
+  if (gates != e->budget) return 0;
+  /* Self-check: simulate the candidate under encoder semantics with
+   * the fixed output phase (output_inverted == coeff[0] == truth[0]
+   * here, since row 0 is cared). Any mismatch declines. */
+  for (g = 0; g < gates; ++g) {
+    candidate[g].truth_table = gate_truth_table_of(op[g]);
+    candidate[g].fanin0 = a[g];
+    candidate[g].fanin1 = b[g];
+  }
+  for (row = 0; row < e->rows; ++row) {
+    if (evaluate_row(e->n, candidate, (size_t)gates, e->n + gates - 1,
+                     coeff[0], values, (unsigned)row) != e->truth[row])
+      return 0;
+  }
+  /* Map to existing selector variables (colex index b*(b-1)/2 + a,
+   * verified against the pair table) and operator variables. */
+  for (g = 0; g < gates; ++g) {
+    const size_t ix = (size_t)(b[g] * (b[g] - 1) / 2 + a[g]);
+    PairSelector p;
+    const int *vars;
+    if (ix >= e->pairs[g].len) return 0;
+    p = e->pairs[g].data[ix];
+    if (p.first != a[g] || p.second != b[g]) return 0;
+    if (p.variable < 1 || p.variable > e->solver->variable_count) return 0;
+    vars = e->ops + g * 4;
+    if (len + 3 > out_cap) return 0;
+    out[len++] = p.variable;
+    if (e->truth_table_ops) {
+      const int lit0 = vars[0], lit1 = vars[1];
+      if (lit0 < 1 || lit0 > e->solver->variable_count || lit1 < 1 ||
+          lit1 > e->solver->variable_count)
+        return 0;
+      out[len++] = (op[g] & 1) ? lit0 : -lit0;
+      out[len++] = (op[g] & 2) ? lit1 : -lit1;
+    } else {
+      const int lit = vars[op[g]];
+      if (lit < 1 || lit > e->solver->variable_count) return 0;
+      out[len++] = lit;
+    }
+  }
+  return len;
+}
+
 static int enc_run(Enc *e, const int *seed_rows, size_t seed_count,
                    CsBudgetResult *result) {
   int reused_rows = 0;
@@ -3807,9 +3973,43 @@ static int enc_run(Enc *e, const int *seed_rows, size_t seed_count,
       }
       cf_set_limits(e->solver, e->opts->conflict_budget - used, 0);
     }
-    solve_result = cf_solve_with_assumptions(
-        e->solver, (const int32_t *)e->cube_assumptions,
-        e->cube_assumption_count);
+    {
+      int32_t guide[45]; /* budget <= 15 gates, <= 3 literals each */
+      const size_t guide_count =
+          enc_guide_assumptions(e, guide, sizeof(guide) / sizeof(guide[0]));
+      if (guide_count > 0) {
+        /* Guided trial over the unaltered encoding. A UNSAT here is
+         * conditional on the assumptions only (pruning clauses may
+         * exclude the candidate) and never proves the budget
+         * infeasible, so it reruns unrestricted - the exact fallback,
+         * mirroring the Astra prototype. The assumption core is
+         * deliberately not used for refinement or pruning: a core
+         * subset is just a smaller conditional conflict, and the
+         * unrestricted rerun decides with the existing solver state
+         * (trial learned clauses are sound consequences; stats are
+         * cumulative across trial + rerun, Level B). UNKNOWN is
+         * rerun too (uncapped, this is an interrupt; the rerun
+         * reports the same UNKNOWN). An invalid guide literal also
+         * falls back rather than failing the search. A terminal
+         * solver failure (< 0) propagates as before. CEGAR is
+         * excluded by the guide guards, so refinement interaction is
+         * nil: after a guided SAT the ordinary simulation decides,
+         * and on the !cegar path every cared row is already encoded. */
+        solve_result = cf_solve_with_assumptions(e->solver, guide,
+                                                 guide_count);
+        if (solve_result == CF_RESULT_UNSAT ||
+            solve_result == CF_RESULT_UNKNOWN ||
+            solve_result == CF_SOLVE_INVALID) {
+          solve_result = cf_solve_with_assumptions(
+              e->solver, (const int32_t *)e->cube_assumptions,
+              e->cube_assumption_count);
+        }
+      } else {
+        solve_result = cf_solve_with_assumptions(
+            e->solver, (const int32_t *)e->cube_assumptions,
+            e->cube_assumption_count);
+      }
+    }
     if (solve_result == CF_SOLVE_INVALID) {
       rc = enc_fail(e, -1, "solver rejected the (empty) assumption list");
       goto done;

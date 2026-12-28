@@ -9,7 +9,8 @@
  * recording): cf_new/cf_free, cf_configure (CfOptions),
  * cf_set_synthesis_branching, cf_set_variable_scope,
  * cf_set_variable_active, cf_ensure_variable, cf_add_clause,
- * cf_solve_with_assumptions (empty assumptions in this slice),
+ * cf_solve_with_assumptions (empty assumptions, plus the
+ * circuit-guided trial assumptions below),
  * cf_set_limits, cf_model, cf_clear_interrupt-free path,
  * cf_enable_lrup / cf_set_proof_enabled / cf_set_proof_timing (Phase 5,
  * before any clause), cf_set_decision_census / cf_set_sob_arm /
@@ -85,6 +86,29 @@
  * tool when a shuffle path is taken; verdicts are unaffected (every row
  * added is still an exact cared row) and the --no-cegar golden encoding
  * involves no shuffle at all.
+ *
+ * Circuit-guided assumptions (Astra B3, Level B): in the sequential
+ * exact-encoding path only (!cegar, full care, uncapped, non-proof,
+ * native/non-monotone/colex encoding, budget <= 15 - the full
+ * engagement list is on enc_guide_assumptions in cs_synthesis.c), a
+ * candidate circuit - an exclusive sum of disjoint degree-1/2
+ * monomials simulated against the target before use - is proposed as
+ * temporary SAT assumptions over the UNALTERED budget CNF, and the
+ * ordinary model decode + per-row simulation decides. No clause is
+ * added, removed or reordered, so CNF bytes/hashes and
+ * variable/clause counts are unchanged (the k9 trace hash and k8
+ * counts still pin), verdicts and the optimal budget (steps) are
+ * unchanged, and a conditional UNSAT under assumptions reruns the
+ * unrestricted solve - an assumption conflict can never become a
+ * budget UNSAT, and the assumption core is not used for pruning.
+ * Divergence (Level B, engaged runs only): solver search stats
+ * (conflicts/decisions/propagations and the rest of CfStats) and the
+ * identity of the valid SAT witness may differ from the sequential
+ * search and from the C++ tool; both witnesses simulate correctly at
+ * the same optimal budget. Where the guide declines, search -
+ * stats included - is identical to the pre-guide sequential path.
+ * No JSON fields are added for this; the divergence is carried by
+ * the stats values themselves.
  */
 #ifndef CSYNTH_CS_SYNTHESIS_H
 #define CSYNTH_CS_SYNTHESIS_H
