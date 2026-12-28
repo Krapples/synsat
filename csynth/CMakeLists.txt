@@ -212,6 +212,18 @@ if(BUILD_TESTING)
             -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/cs_synthesis_cli.cmake)
   set_tests_properties(test_cs_synthesis_cli PROPERTIES TIMEOUT 300)
 
+  # SYN-12B --help byte-parity: synsat_synth_c --help/-h stderr compared
+  # byte-for-byte against tests/help_golden.txt (fresh C++ oracle text),
+  # normalizing only the synsat_synth_c/synsat_synth progname token
+  # (and CRLF->LF); also pins --multi-output --help rejection and the
+  # C-only --version divergence.
+  add_test(NAME test_cs_synthesis_help
+    COMMAND ${CMAKE_COMMAND}
+            -DEXE=$<TARGET_FILE:synsat_synth_c>
+            -DHELP_GOLDEN=${CMAKE_CURRENT_SOURCE_DIR}/tests/help_golden.txt
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/cs_help_cli.cmake)
+  set_tests_properties(test_cs_synthesis_help PROPERTIES TIMEOUT 120)
+
   # Bundle k9 parity gate (plan 3.7): SAT steps 9, variables 1205 /
   # clauses 29398, witness + .aag evaluate on all 16 rows, --trace-cnf
   # final-round CNF SHA-256 pin (clause-exact encoding identity).

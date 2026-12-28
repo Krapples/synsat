@@ -59,6 +59,12 @@
  * report). The stderr prefix names this executable
  * (synsat_synth_c), and --table-file rows are decimal-only (the C++
  * implementation's behavior, despite its docs).
+ *
+ * --help/-h (SYN-12B): byte-parity with the C++ tool from the
+ * 118-entry table below; the only difference is the program-name
+ * token (synsat_synth_c vs synsat_synth). --version is a C-only
+ * addition (synsat_synth_c version 0.10.0, exit 0) that the C++
+ * tool rejects as an unknown option (exit 2).
  */
 #include "cs_aiger.h"
 #include "cs_bounds.h"
@@ -104,52 +110,592 @@ static FILE *cs_fopen(const char *path, const char *mode) {
 
 static const char *kProg = "synsat_synth_c";
 
+/* --help assembly (SYN-12B): transliteration of the C++ stage-2
+ * option registry in synthesis/synthesis_options.hpp
+ * (kSynthesisHelpTable[118] + kSynthesisHelpSections[3], assembled
+ * by synthesis_help_text()). The fields below mirror
+ * SynthesisOption exactly (name, scope, arg kind, arg display,
+ * help, default display, usage pieces/orders, section pieces);
+ * print_usage() below drives assembly from this table in the
+ * C++ order -- main usage pieces by usage_order, then the
+ * cube-share-live section, the multi-output synopsis line,
+ * the fixed truth-table line, then the start-note and
+ * aiger-note sections. Flags not yet implemented in this C
+ * build (parallel/zoo/auto/native-cardinality/inprocess and
+ * the like) still appear here exactly as in C++; they refuse
+ * at parse time (see the file header). The only intentional
+ * difference from the C++ text is the program-name token
+ * (kProg, synsat_synth_c vs synsat_synth), twice. */
+typedef enum {
+  CS_HELP_SCOPE_MAIN = 0,
+  CS_HELP_SCOPE_MULTI,
+  CS_HELP_SCOPE_BOTH,
+  CS_HELP_SCOPE_MODE
+} CsHelpScope;
+
+typedef enum {
+  CS_HELP_ARG_NONE = 0,
+  CS_HELP_ARG_FILE,
+  CS_HELP_ARG_SIGNED_INT,
+  CS_HELP_ARG_UNSIGNED,
+  CS_HELP_ARG_HEX_U64,
+  CS_HELP_ARG_ENUM,
+  CS_HELP_ARG_INT_LIST,
+  CS_HELP_ARG_NONNEG_SECONDS,
+  CS_HELP_ARG_NONNEG_NUMBER
+} CsHelpArgKind;
+
+typedef struct {
+  const char *name;
+  CsHelpScope scope;
+  CsHelpArgKind arg_kind;
+  const char *arg_display;
+  const char *help;
+  const char *default_display;
+  const char *usage_piece;
+  int usage_order;
+  const char *multi_usage_piece;
+  int multi_usage_order;
+  const char *section;
+  const char *help_piece;
+  int section_order;
+} CsHelpOption;
+
+typedef struct {
+  const char *id;
+  const char *prefix;
+  const char *suffix;
+} CsHelpSection;
+
+static const CsHelpSection kHelpSections[3] = {
+    {"cube-share-live", "       ", " enables adaptive clause exchange during reusable cube solves."},
+    {"start-note", "", " must be a proved lower bound for nontrivial functions. The search is minimum-only."},
+    {"aiger-note", "", " FILE writes a SAT witness as ASCII AIGER (.aag); no file is written without a witness."},
+};
+
+static const CsHelpOption kHelpTable[118] = {
+    {"--multi-output", CS_HELP_SCOPE_MODE, CS_HELP_ARG_NONE,
+     "", "Select the multi-output sub-parser (argv[1] only); see the multi-output synopsis line in --help", "",
+     "", -1, " --multi-output", 0,
+     "", "", -1},
+    {"--help", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_NONE,
+     "", "Print usage to stderr and exit 0 (also spelled -h)", "",
+     "", -1, "", -1,
+     "", "", -1},
+    {"--n", CS_HELP_SCOPE_BOTH, CS_HELP_ARG_SIGNED_INT,
+     "N", "Number of inputs (main: 0..6, or 0..16 with --table-file; multi-output: 0..6)", "required",
+     " --n N", 0, " --n N", 1,
+     "", "", -1},
+    {"--tt", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_HEX_U64,
+     "HEX", "Truth table as HEX bits (bit t is the target value at assignment row t; input i is bit i of t)", "required (or --table-file)",
+     " (--tt HEX", 1, "", -1,
+     "", "", -1},
+    {"--care", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_HEX_U64,
+     "HEX", "Care mask as HEX bits for --tt rows", "all rows (full mask)",
+     " [--care HEX]", 2, "", -1,
+     "", "", -1},
+    {"--table-file", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_FILE,
+     "PATH", "Read one ROW VALUE line per cared row (ROW decimal or hex, VALUE 0/1; unlisted rows are don't-care); replaces --tt and --care", "none",
+     " | --table-file PATH)", 3, "", -1,
+     "", "", -1},
+    {"--start", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_SIGNED_INT,
+     "LB", "Proved lower-bound starting gate budget (minimum-only search)", "required (unless --bound-only/--construct-only)",
+     " --start LB", 4, "", -1,
+     "start-note", "--start", 0},
+    {"--max", CS_HELP_SCOPE_BOTH, CS_HELP_ARG_SIGNED_INT,
+     "K", "Maximum gate budget", "required (unless --bound-only in main mode)",
+     " --max K", 5, " --max K", 3,
+     "", "", -1},
+    {"--initial-rows", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_SIGNED_INT,
+     "N", "Initial CEGAR rows", "4",
+     " [--initial-rows N]", 7, "", -1,
+     "", "", -1},
+    {"--seed", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_UNSIGNED,
+     "N", "CEGAR row seed", "0",
+     " [--seed N]", 8, "", -1,
+     "", "", -1},
+    {"--cegar-order", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_ENUM,
+     "random|first|diverse|information-gain", "CEGAR row order policy", "random",
+     " [--cegar-order random|first|diverse|information-gain]", 9, "", -1,
+     "", "", -1},
+    {"--reuse-cegar-rows", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_NONE,
+     "", "Reuse CEGAR rows across budgets", "off",
+     " [--reuse-cegar-rows]", 10, "", -1,
+     "", "", -1},
+    {"--cegar-refine", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_ENUM,
+     "single|batch|all|adaptive", "CEGAR refinement policy", "all",
+     " [--cegar-refine single|batch|all|adaptive]", 11, "", -1,
+     "", "", -1},
+    {"--cegar-batch", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_SIGNED_INT,
+     "N", "CEGAR batch size", "4",
+     " [--cegar-batch N]", 12, "", -1,
+     "", "", -1},
+    {"--cegar-replay", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_INT_LIST,
+     "ROW,ROW,...", "Explicit CEGAR replay rows, inserted in the listed order before heuristic selection", "none",
+     " [--cegar-replay ROW,ROW,...]", 87, "", -1,
+     "", "", -1},
+    {"--trace-cnf", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_FILE,
+     "PREFIX", "Trace CEGAR CNFs under this output prefix", "none",
+     " [--trace-cnf PREFIX]", 88, "", -1,
+     "", "", -1},
+    {"--preallocate-simulation-vars", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_NONE,
+     "", "Preallocate all cared-row simulation variables before the first SAT call", "on",
+     " [--preallocate-simulation-vars", 89, "", -1,
+     "", "", -1},
+    {"--dynamic-simulation-vars", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_NONE,
+     "", "Do not preallocate simulation variables (allocate dynamically)", "on (preallocate)",
+     "|--dynamic-simulation-vars]", 90, "", -1,
+     "", "", -1},
+    {"--clause-order", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_ENUM,
+     "original|short-first|long-first|lexicographic", "Clause insertion order within a formula-construction batch", "original",
+     " [--clause-order original|short-first|long-first|lexicographic]", 91, "", -1,
+     "", "", -1},
+    {"--cardinality", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_ENUM,
+     "sequential|pairwise|hybrid|native", "Exactly-one cardinality encoding", "sequential",
+     " [--cardinality sequential|pairwise|hybrid|native]", 13, "", -1,
+     "", "", -1},
+    {"--pairwise-threshold", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_SIGNED_INT,
+     "N", "Input count at or above which the pairwise cardinality encoding is used", "8",
+     " [--pairwise-threshold N]", 14, "", -1,
+     "", "", -1},
+    {"--no-cegar", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_NONE,
+     "", "Disable CEGAR row refinement", "cegar on",
+     " [--no-cegar]", 6, "", -1,
+     "", "", -1},
+    {"--truth-table-ops", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_NONE,
+     "", "Encode operators by truth-table positions (truth-table operators)", "auto",
+     " [--truth-table-ops", 41, "", -1,
+     "", "", -1},
+    {"--no-truth-table-ops", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_NONE,
+     "", "Disable truth-table operators", "auto",
+     "|--no-truth-table-ops]", 42, "", -1,
+     "", "", -1},
+    {"--factored-mux", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_NONE,
+     "", "Factor selector-controlled fanin muxes from shared gate-operator semantics", "off",
+     " [--factored-mux]", 15, "", -1,
+     "", "", -1},
+    {"--prune-output-canalization", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_NONE,
+     "", "Prune by target-derived restrictions on the final gate and primary-input fanout", "off",
+     " [--prune-output-canalization]", 16, "", -1,
+     "", "", -1},
+    {"--first-gate-bounds", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_NONE,
+     "", "Apply first-gate bounds", "off",
+     " [--first-gate-bounds]", 17, "", -1,
+     "", "", -1},
+    {"--cofactor-reader-caps", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_NONE,
+     "", "Apply cofactor reader caps", "off",
+     " [--cofactor-reader-caps]", 18, "", -1,
+     "", "", -1},
+    {"--residual-frontier", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_NONE,
+     "", "Use the residual-frontier inequality in cofactor reader caps", "off",
+     " [--residual-frontier]", 19, "", -1,
+     "", "", -1},
+    {"--complexity-bounds", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_NONE,
+     "", "Enable complexity bounds (exhaustive small-function lookup and recursive bounds)", "off",
+     " [--complexity-bounds]", 21, "", -1,
+     "", "", -1},
+    {"--fanout-elimination-bound", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_NONE,
+     "", "Generalize elimination to every cared opposite-output pair; also strengthens reader caps", "off",
+     " [--fanout-elimination-bound]", 22, "", -1,
+     "", "", -1},
+    {"--trust-archived-bounds", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_NONE,
+     "", "Trust archived bounds without proof checking; also enables --complexity-bounds", "off",
+     " [--trust-archived-bounds]", 26, "", -1,
+     "", "", -1},
+    {"--constructive", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_NONE,
+     "", "Run the constructive witness pre-search; also enables --complexity-bounds", "off",
+     " [--constructive]", 28, "", -1,
+     "", "", -1},
+    {"--construct-only", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_NONE,
+     "", "Run only the constructive search; also enables --constructive and --complexity-bounds", "off",
+     " [--construct-only]", 29, "", -1,
+     "", "", -1},
+    {"--recursive-constructive", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_NONE,
+     "", "Enable recursive constructive search; also enables --constructive and --complexity-bounds", "off",
+     " [--recursive-constructive]", 30, "", -1,
+     "", "", -1},
+    {"--constructive-attempts", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_UNSIGNED,
+     "N", "Constructive pre-search attempt cap (must be positive)", "50000",
+     " [--constructive-attempts N]", 31, "", -1,
+     "", "", -1},
+    {"--constructive-extra-gates", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_SIGNED_INT,
+     "0..3", "Extra gates allowed for the constructive search (0..3)", "2",
+     " [--constructive-extra-gates 0..3]", 32, "", -1,
+     "", "", -1},
+    {"--witness-cache", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_FILE,
+     "PATH", "Witness cache path; also enables --complexity-bounds", "none",
+     " [--witness-cache PATH]", 33, "", -1,
+     "", "", -1},
+    {"--search-profile", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_ENUM,
+     "standard|light|adaptive", "Search profile", "standard",
+     " [--search-profile standard|light|adaptive]", 34, "", -1,
+     "", "", -1},
+    {"--light-conflicts", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_UNSIGNED,
+     "N", "Conflict limit for the light search profile (must be positive)", "10000",
+     " [--light-conflicts N]", 35, "", -1,
+     "", "", -1},
+    {"--bound-only", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_NONE,
+     "", "Print only the mathematical lower bound and exit without budgeted search", "off",
+     " [--bound-only]", 27, "", -1,
+     "", "", -1},
+    {"--recursive-gate-elimination", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_NONE,
+     "", "Enable recursive gate elimination; also enables --complexity-bounds", "off",
+     " [--recursive-gate-elimination]", 36, "", -1,
+     "", "", -1},
+    {"--elimination-max-slack", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_SIGNED_INT,
+     "N", "Maximum elimination slack (must be nonnegative)", "2",
+     " [--elimination-max-slack N]", 37, "", -1,
+     "", "", -1},
+    {"--single-reader-constraints", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_NONE,
+     "", "Enable single-reader constraints", "off",
+     " [--single-reader-constraints]", 38, "", -1,
+     "", "", -1},
+    {"--reader-subsets", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_SIGNED_INT,
+     "N", "Maximum reader subset size", "1",
+     " [--reader-subsets N]", 20, "", -1,
+     "", "", -1},
+    {"--essential-input-coverage", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_NONE,
+     "", "Require essential-input coverage", "off",
+     " [--essential-input-coverage]", 39, "", -1,
+     "", "", -1},
+    {"--signed-paths", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_NONE,
+     "", "Enable signed-path constraints", "off",
+     " [--signed-paths]", 40, "", -1,
+     "", "", -1},
+    {"--prefix-colex", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_NONE,
+     "", "Encode colex order through the sequential fanin selector prefixes", "off",
+     " [--prefix-colex]", 43, "", -1,
+     "", "", -1},
+    {"--all-steps-used", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_NONE,
+     "", "Require all steps to be used (minimum-search constraint)", "on",
+     " [--all-steps-used", 77, "", -1,
+     "", "", -1},
+    {"--no-all-steps-used", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_NONE,
+     "", "Do not require all steps to be used", "on",
+     "|--no-all-steps-used]", 78, "", -1,
+     "", "", -1},
+    {"--symvar", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_NONE,
+     "", "Enable symmetric-input ordering (Percy symvar)", "auto",
+     " [--symvar", 63, "", -1,
+     "", "", -1},
+    {"--no-symvar", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_NONE,
+     "", "Disable symmetric-input ordering", "auto",
+     "|--no-symvar]", 64, "", -1,
+     "", "", -1},
+    {"--auto", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_NONE,
+     "", "Interleave several solver configurations per budget, Levin-style (auto mode)", "off",
+     " [--auto", 68, "", -1,
+     "", "", -1},
+    {"--conflict-budget", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_UNSIGNED,
+     "N", "Per-budget cumulative conflict budget across incremental SAT calls (0 = none)", "0 (none)",
+     " [--conflict-budget N]", 70, "", -1,
+     "", "", -1},
+    {"--auto-conflicts", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_UNSIGNED,
+     "N", "Per-slice conflict budget in --auto mode", "20000",
+     " [--auto-conflicts N]]", 69, "", -1,
+     "", "", -1},
+    {"--time-limit", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_NONNEG_SECONDS,
+     "S", "Overall time limit in seconds (nonnegative; 0 = none); --auto extrapolation stops past it", "0 (none)",
+     " [--time-limit S]", 71, "", -1,
+     "", "", -1},
+    {"--symgroup", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_NONE,
+     "", "Enable signed-symmetry ordering", "auto",
+     " [--symgroup", 65, "", -1,
+     "", "", -1},
+    {"--no-symgroup", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_NONE,
+     "", "Disable signed-symmetry ordering", "auto",
+     "|--no-symgroup]", 66, "", -1,
+     "", "", -1},
+    {"--symmetry-limit", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_SIGNED_INT,
+     "N", "Maximum symmetries considered in symmetry ordering (smallest support first)", "64",
+     " [--symmetry-limit N]", 67, "", -1,
+     "", "", -1},
+    {"--colex-fanins", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_NONE,
+     "", "Enforce colex fanin order", "on",
+     " [--colex-fanins", 79, "", -1,
+     "", "", -1},
+    {"--no-colex-fanins", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_NONE,
+     "", "Disable colex fanin order (also clears --prefix-colex)", "on",
+     "|--no-colex-fanins]", 80, "", -1,
+     "", "", -1},
+    {"--operator-order", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_ENUM,
+     "native|percy|none", "Operator order policy", "native",
+     " [--operator-order native|percy|none]", 81, "", -1,
+     "", "", -1},
+    {"--no-operator-order", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_NONE,
+     "", "Disable operator-order constraints", "native (on)",
+     "", -1, "", -1,
+     "", "", -1},
+    {"--no-basic-noreapply", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_NONE,
+     "", "Disable basic no-reapplication constraints", "on",
+     " [--no-basic-noreapply]", 82, "", -1,
+     "", "", -1},
+    {"--no-basic-and-absorption", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_NONE,
+     "", "Disable basic AND-absorption constraints", "on",
+     " [--no-basic-and-absorption]", 83, "", -1,
+     "", "", -1},
+    {"--no-basic-or-absorption", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_NONE,
+     "", "Disable basic OR-absorption constraints", "on",
+     " [--no-basic-or-absorption]", 84, "", -1,
+     "", "", -1},
+    {"--blocking-literals", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_NONE,
+     "", "Enable blocking literals (the default; kept for old scripts)", "on",
+     "", -1, "", -1,
+     "", "", -1},
+    {"--no-blocking-literals", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_NONE,
+     "", "Disable blocking literals", "on",
+     " [--no-blocking-literals]", 61, "", -1,
+     "", "", -1},
+    {"--shrink", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_NONE,
+     "", "Enable learned-clause shrinking", "off",
+     " [--shrink]", 62, "", -1,
+     "", "", -1},
+    {"--no-shrink", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_NONE,
+     "", "Disable learned-clause shrinking", "off",
+     "", -1, "", -1,
+     "", "", -1},
+    {"--synthesis-branching", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_NONE,
+     "", "Enable synthesis branching", "off",
+     " [--synthesis-branching]", 105, "", -1,
+     "", "", -1},
+    {"--clause-subsumption", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_NONE,
+     "", "Enable clause subsumption", "off",
+     " [--clause-subsumption]", 75, "", -1,
+     "", "", -1},
+    {"--binary-implication-simplification", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_NONE,
+     "", "Enable binary implication simplification", "off",
+     " [--binary-implication-simplification]", 76, "", -1,
+     "", "", -1},
+    {"--no-clause-minimization", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_NONE,
+     "", "Disable clause minimization", "on",
+     " [--no-clause-minimization]", 74, "", -1,
+     "", "", -1},
+    {"--fence-topology", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_NONE,
+     "", "Enable the topology fence", "off",
+     " [--fence-topology]", 44, "", -1,
+     "", "", -1},
+    {"--filter-fences", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_NONE,
+     "", "Skip fences violating higher-level fanin-slot capacity", "off",
+     " [--filter-fences]", 45, "", -1,
+     "", "", -1},
+    {"--fence-workers", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_SIGNED_INT,
+     "N", "Topology fence worker pool size", "1",
+     " [--fence-workers N]", 46, "", -1,
+     "", "", -1},
+    {"--portfolio", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_SIGNED_INT,
+     "N", "Portfolio workers per budget (N >= 1)", "1",
+     " [--portfolio N]", 47, "", -1,
+     "", "", -1},
+    {"--portfolio-diversify-restarts", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_NONE,
+     "", "Rotate CDCL restarts across portfolio workers", "off",
+     " [--portfolio-diversify-restarts]", 48, "", -1,
+     "", "", -1},
+    {"--cubes", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_SIGNED_INT,
+     "N", "Cube workers per budget (0 = off; the internal default is auto)", "auto (-1; --cubes 0 = off)",
+     " [--cubes N]", 49, "", -1,
+     "", "", -1},
+    {"--cube-depth", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_SIGNED_INT,
+     "d", "Cube split depth in gates (d >= 1)", "2",
+     " [--cube-depth d]", 50, "", -1,
+     "", "", -1},
+    {"--no-cube-reuse", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_NONE,
+     "", "Disable per-thread encoding reuse across cubes", "on",
+     "", -1, "", -1,
+     "", "", -1},
+    {"--no-cube-split", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_NONE,
+     "", "Disable splitting long-running cubes", "on",
+     " [--no-cube-split]", 51, "", -1,
+     "", "", -1},
+    {"--cube-hard-first", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_NONE,
+     "", "Hand out base cubes in reverse index order (hard cubes first)", "off",
+     " [--cube-hard-first]", 59, "", -1,
+     "", "", -1},
+    {"--no-cube-hard-defaults", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_NONE,
+     "", "Disable the hard-budget cube defaults", "on",
+     " [--no-cube-hard-defaults]", 58, "", -1,
+     "", "", -1},
+    {"--cube-core-skip", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_NONE,
+     "", "Skip cubes ruled out by a refuting cube's assumption core", "off",
+     " [--cube-core-skip]", 55, "", -1,
+     "", "", -1},
+    {"--cube-share", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_NONE,
+     "", "Share learned clauses between cube workers", "off",
+     " [--cube-share", 56, "", -1,
+     "", "", -1},
+    {"--cube-share-live", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_NONE,
+     "", "Exchange cube clauses live, during search, with adaptive LBD filtering", "off",
+     "", -1, "", -1,
+     "cube-share-live", "--cube-share-live", 0},
+    {"--cube-share-size", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_SIGNED_INT,
+     "N", "Maximum literals in a shared cube clause (N >= 1; 0 size disables internally)", "2",
+     " [--cube-share-size N]]", 57, "", -1,
+     "", "", -1},
+    {"--cube-split-levels", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_SIGNED_INT,
+     "L", "Cube split levels in gates deeper (L >= 1)", "1",
+     " [--cube-split-levels L]", 52, "", -1,
+     "", "", -1},
+    {"--cube-split-factor", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_NONNEG_NUMBER,
+     "F", "Cube split factor times the mean finished cube runtime (F >= 0)", "0",
+     " [--cube-split-factor F]", 53, "", -1,
+     "", "", -1},
+    {"--cube-split-min-seconds", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_NONNEG_SECONDS,
+     "S", "Minimum cube runtime in seconds before it may split (S >= 0)", "1",
+     " [--cube-split-min-seconds S]", 54, "", -1,
+     "", "", -1},
+    {"--full-noreapply", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_NONE,
+     "", "Enable full no-reapplication constraints", "off",
+     " [--full-noreapply]", 85, "", -1,
+     "", "", -1},
+    {"--signed-reconvergence-noreapply", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_NONE,
+     "", "Enable signed-reconvergence no-reapplication constraints", "off",
+     " [--signed-reconvergence-noreapply]", 86, "", -1,
+     "", "", -1},
+    {"--initial-variable-order", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_ENUM,
+     "creation|reverse|role", "Initial variable order", "creation",
+     " [--initial-variable-order creation|reverse|role]", 92, "", -1,
+     "", "", -1},
+    {"--initial-polarity", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_ENUM,
+     "positive|negative", "Initial variable polarity", "positive",
+     " [--initial-polarity positive|negative]", 93, "", -1,
+     "", "", -1},
+    {"--inprocess", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_NONE,
+     "", "Enable probing, vivification and subsumption inprocessing at solve starts and between rounds", "off",
+     " [--inprocess]", 95, "", -1,
+     "", "", -1},
+    {"--reduce", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_ENUM,
+     "lbd|size|scope|tiered-lbd|cadical|kissat", "Learned-clause reduction policy", "lbd",
+     " [--reduce lbd|size|scope|tiered-lbd|cadical|kissat]", 94, "", -1,
+     "", "", -1},
+    {"--reduce-interval", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_UNSIGNED,
+     "N", "Learned-clause reduction interval", "2000",
+     " [--reduce-interval N]", 96, "", -1,
+     "", "", -1},
+    {"--reduce-increment", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_UNSIGNED,
+     "N", "Learned-clause reduction increment (0 = geometric growth)", "300",
+     " [--reduce-increment N]", 97, "", -1,
+     "", "", -1},
+    {"--restart", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_ENUM,
+     "geometric|luby|dynamic-lbd", "Restart policy", "geometric",
+     " [--restart geometric|luby|dynamic-lbd]", 98, "", -1,
+     "", "", -1},
+    {"--proof-prefix", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_FILE,
+     "PATH", "Write DRUP proofs under this output prefix; enables proof production", "none",
+     " [--proof-prefix PATH", 99, "", -1,
+     "", "", -1},
+    {"--lrup-prefix", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_FILE,
+     "PATH", "Write ASCII LRUP proofs under this output prefix; enables proof production", "none",
+     " | --lrup-prefix PATH", 100, "", -1,
+     "", "", -1},
+    {"--aiger-out", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_FILE,
+     "FILE", "Write a SAT witness as ASCII AIGER (.aag); no file is written without a witness", "none",
+     " [--aiger-out FILE]", 102, "", -1,
+     "aiger-note", "--aiger-out", 0},
+    {"--lrup-binary-prefix", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_FILE,
+     "PATH", "Write binary LRUP proofs under this output prefix; enables proof production", "none",
+     " | --lrup-binary-prefix PATH]", 101, "", -1,
+     "", "", -1},
+    {"--cube-lrup", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_NONE,
+     "", "Keep and check the cube LRUP package; enables proof production and proof checking", "off",
+     " [--cube-lrup]", 60, "", -1,
+     "", "", -1},
+    {"--math-certificate", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_FILE,
+     "PATH", "Write a textual mathematical certificate to PATH; enables proof production and checking", "none",
+     " [--math-certificate PATH", 23, "", -1,
+     "", "", -1},
+    {"--math-certificate-db", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_FILE,
+     "DIR", "Mathematical-certificate database directory; enables proof production and checking", "none",
+     " | --math-certificate-db DIR]", 24, "", -1,
+     "", "", -1},
+    {"--certified-enum4", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_NONE,
+     "", "Use the certified four-input enumeration bounds", "off",
+     " [--certified-enum4]", 25, "", -1,
+     "", "", -1},
+    {"--check-proofs", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_NONE,
+     "", "Check every UNSAT budget certificate with the independent checker before reporting it; enables proof production", "off",
+     " [--check-proofs]", 73, "", -1,
+     "", "", -1},
+    {"--check-joined-drup", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_NONE,
+     "", "Check joined DRUP proofs; also enables --check-proofs and proof production", "off",
+     " [--check-joined-drup]", 104, "", -1,
+     "", "", -1},
+    {"--proof-timing", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_NONE,
+     "", "Measure hot proof-recording code", "off",
+     " [--proof-timing]", 103, "", -1,
+     "", "", -1},
+    {"--monotone", CS_HELP_SCOPE_MAIN, CS_HELP_ARG_NONE,
+     "", "Restrict to the monotone AND/OR basis (no free input or output negation)", "off",
+     " [--monotone]", 72, "", -1,
+     "", "", -1},
+    {"--target", CS_HELP_SCOPE_MULTI, CS_HELP_ARG_HEX_U64,
+     "HEX[/CARE]", "Multi-output target truth table with optional /CARE mask (repeatable)", "required",
+     "", -1, " --target HEX[/CARE] [--target HEX[/CARE] ...]", 2,
+     "", "", -1},
+    {"--conflict-limit", CS_HELP_SCOPE_MULTI, CS_HELP_ARG_UNSIGNED,
+     "N", "Multi-output conflict limit (0 = none)", "0 (none)",
+     "", -1, " [--conflict-limit N]", 7,
+     "", "", -1},
+    {"--component-support-bound", CS_HELP_SCOPE_MULTI, CS_HELP_ARG_ENUM,
+     "true", "Enable the component-support bound in multi-output search (only the value true is accepted)", "off",
+     "", -1, " [--component-support-bound true]", 5,
+     "", "", -1},
+    {"--quadratic-profile-bound", CS_HELP_SCOPE_MULTI, CS_HELP_ARG_ENUM,
+     "true", "Enable the quadratic-profile bound in multi-output search (only the value true is accepted)", "off",
+     "", -1, " [--quadratic-profile-bound true]", 6,
+     "", "", -1},
+    {"--basis", CS_HELP_SCOPE_MULTI, CS_HELP_ARG_ENUM,
+     "free-complement|counted-not", "Multi-output gate basis", "free-complement",
+     "", -1, " [--basis free-complement|counted-not]", 4,
+     "", "", -1},
+};
+
+static void print_help_section(FILE *out, const char *id) {
+  size_t s;
+  int order;
+  size_t i;
+  for (s = 0; s < sizeof(kHelpSections) / sizeof(kHelpSections[0]); ++s) {
+    if (strcmp(kHelpSections[s].id, id) != 0) continue;
+    fputs(kHelpSections[s].prefix, out);
+    for (order = 0; order < (int)(sizeof(kHelpTable) / sizeof(kHelpTable[0]));
+         ++order) {
+      for (i = 0; i < sizeof(kHelpTable) / sizeof(kHelpTable[0]); ++i) {
+        if (strcmp(kHelpTable[i].section, kHelpSections[s].id) == 0 &&
+            kHelpTable[i].section_order == order)
+          fputs(kHelpTable[i].help_piece, out);
+      }
+    }
+    fputs(kHelpSections[s].suffix, out);
+    fputc('\n', out);
+  }
+}
+
 static void print_usage(FILE *out) {
-  fprintf(out,
-      "usage: synsat_synth_c --n N (--tt HEX [--care HEX] | --table-file PATH) "
-      "[--bound-only | --construct-only --max K | --start LB --max K] "
-      "[--no-cegar] [--initial-rows N] [--seed N] "
-      "[--cegar-order random|first|diverse|information-gain] "
-      "[--cegar-refine single|batch|all|adaptive] [--cegar-batch N] "
-      "[--trace-cnf PREFIX] [--preallocate-simulation-vars] "
-      "[--cardinality sequential|pairwise|hybrid] [--pairwise-threshold N] "
-      "[--all-steps-used|--no-all-steps-used] "
-      "[--colex-fanins|--no-colex-fanins] "
-      "[--operator-order native|percy|none|--no-operator-order] "
-      "[--no-basic-noreapply] [--no-basic-and-absorption] "
-      "[--no-basic-or-absorption] "
-      "[--truth-table-ops|--no-truth-table-ops] [--monotone] "
-      "[--first-gate-bounds] [--symvar|--no-symvar] "
-      "[--symgroup|--no-symgroup] [--symmetry-limit N] "
-      "[--conflict-budget N] [--time-limit S] "
-      "[--initial-variable-order creation|reverse|role] "
-      "[--initial-polarity positive|negative] "
-      "[--reduce lbd|size|scope|tiered-lbd|cadical|kissat] "
-      "[--reduce-interval N] [--reduce-increment N] "
-      "[--restart geometric|luby|dynamic-lbd] "
-      "[--blocking-literals|--no-blocking-literals] [--shrink|--no-shrink] "
-      "[--no-clause-minimization] [--clause-subsumption] "
-      "[--binary-implication-simplification] [--synthesis-branching] "
-      "[--search-profile standard] [--portfolio 1] [--cubes 0] "
-      "[--proof-prefix PATH|--lrup-prefix PATH|--lrup-binary-prefix PATH] "
-      "[--math-certificate PATH|--math-certificate-db DIR] "
-      "[--certified-enum4] "
-      "[--check-proofs] [--proof-timing] [--cube-lrup] "
-      "[--check-joined-drup] "
-      "[--aiger-out FILE] [--witness-cache PATH] [--trust-archived-bounds] "
-      "[--fanout-elimination-bound] [--complexity-bounds] [--constructive] "
-      "[--constructive-attempts N] [--constructive-extra-gates 0..3] "
-      "[--recursive-constructive]\n"
-      "truth-table bit t is the target value at assignment row t; input i is "
-      "bit i of t.\n"
-      "--start must be a proved lower bound for nontrivial functions. The "
-      "search is minimum-only.\n"
-      "This build implements the solver-free subset plus single-thread "
-      "search with single-solver proofs;\n"
-      "multi-output mode: synsat_synth_c --multi-output --n N "
-      "[--target HEX[/CARE] ...] --max K;\n"
-      "cube packages, parallel and encoder-zoo flags are "
-      "rejected with exit 2.\n");
+  int order;
+  size_t i;
+  fputs("usage: ", out);
+  fputs(kProg, out);
+  for (order = 0; order < (int)(sizeof(kHelpTable) / sizeof(kHelpTable[0]));
+       ++order) {
+    for (i = 0; i < sizeof(kHelpTable) / sizeof(kHelpTable[0]); ++i) {
+      if (kHelpTable[i].usage_order == order)
+        fputs(kHelpTable[i].usage_piece, out);
+    }
+  }
+  fputc('\n', out);
+  print_help_section(out, "cube-share-live");
+  fputs("       ", out);
+  fputs(kProg, out);
+  for (order = 0; order < (int)(sizeof(kHelpTable) / sizeof(kHelpTable[0]));
+       ++order) {
+    for (i = 0; i < sizeof(kHelpTable) / sizeof(kHelpTable[0]); ++i) {
+      if (kHelpTable[i].multi_usage_order == order)
+        fputs(kHelpTable[i].multi_usage_piece, out);
+    }
+  }
+  fputc('\n', out);
+  fputs("truth-table bit t is the target value at assignment row t; "
+      "input i is bit i of t.\n", out);
+  print_help_section(out, "start-note");
+  print_help_section(out, "aiger-note");
 }
 
 static int fail2(const char *msg) {
