@@ -19,6 +19,13 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* Variables below this bound use the dense per-variable tables, whose
+ * sizes are proportional to the largest dense variable seen; the bound
+ * caps that growth (the same 2^20 rationale as the LRUP CfVarSet bitmap
+ * limit in cf_lrup.c). Variables at or above it use the exact sparse
+ * index below, so arbitrarily large ids cost O(distinct variables)
+ * memory and expected O(1) lookups instead of O(max variable) tables
+ * or a linear scan over every sparse variable seen so far. */
 #define CF_DRUP_DENSE_LIMIT (1 << 20)
 #define CF_DRUP_POLL_RECORDS 1024ULL
 
@@ -265,10 +272,126 @@ void cf_drup_result_init(CfDrupResult* result) {
 
 /* ---------------- forward RupChecker ---------------- */
 
+/* Exact sparse-variable index for variables >= CF_DRUP_DENSE_LIMIT:
+ * one open-addressing map per replay, keyed by variable id, with exact
+ * key equality (a hash collision only lengthens a probe run, never
+ * changes a result). A cell carries every piece of per-variable sparse
+ * state the former parallel linear lists held separately - the forward
+ * assignment value, both watch-list positions, both RAT occurrence-list
+ * positions, and the backward reason, trail position, stamp and
+ * root-done marks - so each sparse variable costs one map entry and
+ * every lookup is expected O(1) instead of a scan of all sparse
+ * variables inserted so far. The two position pairs hold one-based
+ * indices into the existing sparse watch/occurrence arrays (0 = list
+ * not created yet), never pointers, because growing any of those
+ * arrays (or the map itself) moves the storage; callers must likewise
+ * not retain a cell pointer across an insertion. The propagation
+ * loops already reacquire watch lists after every call that may grow
+ * a table.
+ *
+ * Semantics match the linear lists exactly. An absent variable reads
+ * as the list default (value 0, reason -1, position/stamp 0, not
+ * root-done); clearing a value writes 0 where the lists removed the
+ * entry (reads are identical); and the backward stamp/root-done
+ * resets clear the cell fields in place. Insertion grows the table on
+ * demand at load factor 1/2 and reports allocation failure (NULL) to
+ * the same OOM paths the lists used. Key 0 is the empty-slot sentinel;
+ * sparse keys are >= CF_DRUP_DENSE_LIMIT > 0, and variable 0 (an
+ * invalid literal, rejected upstream) never reaches this map. This
+ * helper is duplicated here rather than factored into cf_util: the
+ * LRUP CfVarSet it mirrors is likewise file-local, and a shared helper
+ * would put unrelated consumers at risk for no reuse today. */
 typedef struct {
-  int32_t var;
-  int8_t raw;
-} CfSparseValue;
+  uint32_t key; /* variable id, 0 = empty slot */
+  uint32_t stamp; /* backward analysis mark */
+  int64_t reason; /* backward implication reason, -1 = none */
+  size_t position; /* backward trail position */
+  size_t watch[2]; /* one-based sparse-watches index, by literal sign */
+  size_t occ[2]; /* one-based RAT sparse-occurrence index, by literal sign */
+  int8_t raw; /* assignment value by variable (callers apply the sign) */
+  bool done; /* backward root-marking flag */
+} CfDrupSparseCell;
+
+typedef struct {
+  CfDrupSparseCell* t;
+  size_t cap; /* power of two, 0 = no table allocated yet */
+  size_t len; /* occupied cells; kept <= cap/2 by insertion growth */
+} CfDrupSparseMap;
+
+/* Lookup and insertion are kept out of line on purpose: they are only
+ * reached from the sparse branches, and inlining the probe loop (or
+ * the growth/rehash path) into the value/watch accessors bloats those
+ * hot dense accessors, which the dense control cases run entirely
+ * through. The slot probe still inlines into the lookup. */
+#if defined(_MSC_VER)
+#define CF_DRUP_SPARSE_NOINLINE __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+#define CF_DRUP_SPARSE_NOINLINE __attribute__((noinline))
+#else
+#define CF_DRUP_SPARSE_NOINLINE
+#endif
+
+static size_t cf_drup_sparse_slot(const CfDrupSparseMap* map, uint32_t key) {
+  uint32_t x = key;
+  x ^= x >> 16;
+  x *= 0x7feb352du;
+  x ^= x >> 15;
+  size_t at = (size_t)x & (map->cap - 1);
+  while (map->t[at].key != 0 && map->t[at].key != key)
+    at = (at + 1) & (map->cap - 1);
+  return at;
+}
+
+CF_DRUP_SPARSE_NOINLINE static CfDrupSparseCell* cf_drup_sparse_find(
+    const CfDrupSparseMap* map, int32_t variable) {
+  if (map->cap == 0 || variable <= 0) return NULL;
+  size_t at = cf_drup_sparse_slot(map, (uint32_t)variable);
+  return map->t[at].key != 0 ? &map->t[at] : NULL;
+}
+
+/* Returns the cell for variable, inserting a default cell (reason -1,
+ * everything else zero) when absent. NULL = allocation failure; the
+ * map is unchanged in that case. */
+CF_DRUP_SPARSE_NOINLINE static CfDrupSparseCell* cf_drup_sparse_new(
+    CfDrupSparseMap* map, int32_t variable) {
+  if (variable <= 0) return NULL;
+  CfDrupSparseCell* cell = cf_drup_sparse_find(map, variable);
+  if (cell != NULL) return cell;
+  if (map->len >= map->cap / 2) {
+    size_t new_cap = map->cap != 0 ? map->cap * 2 : 32;
+    if (map->cap > SIZE_MAX / (2 * sizeof(CfDrupSparseCell))) return NULL;
+    CfDrupSparseCell* table =
+        (CfDrupSparseCell*)calloc(new_cap, sizeof(CfDrupSparseCell));
+    if (table == NULL) return NULL;
+    CfDrupSparseMap grown;
+    grown.t = table;
+    grown.cap = new_cap;
+    grown.len = map->len;
+    for (size_t i = 0; i < map->cap; i++) {
+      if (map->t[i].key != 0)
+        grown.t[cf_drup_sparse_slot(&grown, map->t[i].key)] = map->t[i];
+    }
+    free(map->t);
+    *map = grown;
+  }
+  CfDrupSparseCell* slot = &map->t[cf_drup_sparse_slot(map, (uint32_t)variable)];
+  memset(slot, 0, sizeof(*slot));
+  slot->key = (uint32_t)variable;
+  slot->reason = -1;
+  map->len++;
+  return slot;
+}
+
+static void cf_drup_sparse_reset_stamps(CfDrupSparseMap* map) {
+  for (size_t i = 0; i < map->cap; i++) map->t[i].stamp = 0;
+}
+
+static void cf_drup_sparse_reset_stamp_done(CfDrupSparseMap* map) {
+  for (size_t i = 0; i < map->cap; i++) {
+    map->t[i].stamp = 0;
+    map->t[i].done = false;
+  }
+}
 
 typedef struct {
   size_t key; /* literal index for watches / RAT occurrence lists */
@@ -289,9 +412,7 @@ typedef struct {
   int8_t* values; /* dense, by variable */
   size_t values_len;
   size_t values_cap;
-  CfSparseValue* sparse_values;
-  size_t sparse_values_len;
-  size_t sparse_values_cap;
+  CfDrupSparseMap sparse_map;
   CfSparseVecList* sparse_watches;
   size_t sparse_watches_len;
   size_t sparse_watches_cap;
@@ -331,7 +452,7 @@ static void cf_rup_free(CfRup* rup) {
   for (size_t i = 0; i < rup->watches_len; i++) cf_intvec_free(&rup->watches[i]);
   free(rup->watches);
   free(rup->values);
-  free(rup->sparse_values);
+  free(rup->sparse_map.t);
   for (size_t i = 0; i < rup->sparse_watches_len; i++)
     cf_intvec_free(&rup->sparse_watches[i].vec);
   free(rup->sparse_watches);
@@ -380,12 +501,8 @@ static int cf_rup_value(const CfRup* rup, int32_t literal) {
   if ((size_t)var < (size_t)CF_DRUP_DENSE_LIMIT) {
     if ((size_t)var < rup->values_len) raw = rup->values[var];
   } else {
-    for (size_t i = 0; i < rup->sparse_values_len; i++) {
-      if (rup->sparse_values[i].var == var) {
-        raw = rup->sparse_values[i].raw;
-        break;
-      }
-    }
+    const CfDrupSparseCell* cell = cf_drup_sparse_find(&rup->sparse_map, var);
+    if (cell != NULL) raw = cell->raw;
   }
   return literal > 0 ? raw : -raw;
 }
@@ -397,20 +514,12 @@ static bool cf_rup_set_value(CfRup* rup, int32_t variable, int8_t raw) {
     rup->values[variable] = raw;
     return true;
   }
-  for (size_t i = 0; i < rup->sparse_values_len; i++) {
-    if (rup->sparse_values[i].var == variable) {
-      rup->sparse_values[i].raw = raw;
-      return true;
-    }
-  }
-  if (!cfcert_grow((void**)&rup->sparse_values, &rup->sparse_values_cap,
-                   rup->sparse_values_len + 1, sizeof(CfSparseValue))) {
+  CfDrupSparseCell* cell = cf_drup_sparse_new(&rup->sparse_map, variable);
+  if (cell == NULL) {
     rup->oom = true;
     return false;
   }
-  rup->sparse_values[rup->sparse_values_len].var = variable;
-  rup->sparse_values[rup->sparse_values_len].raw = raw;
-  rup->sparse_values_len++;
+  cell->raw = raw;
   return true;
 }
 
@@ -419,29 +528,30 @@ static void cf_rup_clear_value(CfRup* rup, int32_t variable) {
     if ((size_t)variable < rup->values_len) rup->values[variable] = 0;
     return;
   }
-  for (size_t i = 0; i < rup->sparse_values_len; i++) {
-    if (rup->sparse_values[i].var == variable) {
-      rup->sparse_values[i] = rup->sparse_values[rup->sparse_values_len - 1];
-      rup->sparse_values_len--;
-      return;
-    }
-  }
+  CfDrupSparseCell* cell = cf_drup_sparse_find(&rup->sparse_map, variable);
+  if (cell != NULL) cell->raw = 0;
 }
 
 static CfIntVec* cf_rup_watch_ptr(CfRup* rup, int32_t literal) {
   if ((size_t)cf_var_of(literal) >= (size_t)CF_DRUP_DENSE_LIMIT) {
     size_t key = cf_lit_index(literal);
-    for (size_t i = 0; i < rup->sparse_watches_len; i++) {
-      if (rup->sparse_watches[i].key == key) return &rup->sparse_watches[i].vec;
+    CfDrupSparseCell* cell =
+        cf_drup_sparse_new(&rup->sparse_map, cf_var_of(literal));
+    if (cell == NULL) {
+      rup->oom = true;
+      return NULL;
     }
+    size_t* at = &cell->watch[key & 1];
+    if (*at != 0) return &rup->sparse_watches[*at - 1].vec;
     if (!cfcert_grow((void**)&rup->sparse_watches, &rup->sparse_watches_cap,
                      rup->sparse_watches_len + 1, sizeof(CfSparseVecList))) {
       rup->oom = true;
       return NULL;
     }
-    CfSparseVecList* slot = &rup->sparse_watches[rup->sparse_watches_len++];
+    CfSparseVecList* slot = &rup->sparse_watches[rup->sparse_watches_len];
     memset(slot, 0, sizeof(*slot));
     slot->key = key;
+    *at = ++rup->sparse_watches_len;
     return &slot->vec;
   }
   if (cf_lit_index(literal) >= rup->watches_len && !cf_rup_grow(rup, literal))
@@ -502,17 +612,23 @@ static bool cf_rup_store_clause(CfRup* rup, CfIntVec* open, const int32_t* full_
 static CfIntVec* cf_rup_rat_occ_ptr(CfRup* rup, int32_t literal) {
   if ((size_t)cf_var_of(literal) >= (size_t)CF_DRUP_DENSE_LIMIT) {
     size_t key = cf_lit_index(literal);
-    for (size_t i = 0; i < rup->rat_sparse_occ_len; i++) {
-      if (rup->rat_sparse_occ[i].key == key) return &rup->rat_sparse_occ[i].vec;
+    CfDrupSparseCell* cell =
+        cf_drup_sparse_new(&rup->sparse_map, cf_var_of(literal));
+    if (cell == NULL) {
+      rup->oom = true;
+      return NULL;
     }
+    size_t* at = &cell->occ[key & 1];
+    if (*at != 0) return &rup->rat_sparse_occ[*at - 1].vec;
     if (!cfcert_grow((void**)&rup->rat_sparse_occ, &rup->rat_sparse_occ_cap,
                      rup->rat_sparse_occ_len + 1, sizeof(CfSparseVecList))) {
       rup->oom = true;
       return NULL;
     }
-    CfSparseVecList* slot = &rup->rat_sparse_occ[rup->rat_sparse_occ_len++];
+    CfSparseVecList* slot = &rup->rat_sparse_occ[rup->rat_sparse_occ_len];
     memset(slot, 0, sizeof(*slot));
     slot->key = key;
+    *at = ++rup->rat_sparse_occ_len;
     return &slot->vec;
   }
   size_t need = cf_lit_index(literal) + 1;
@@ -534,9 +650,10 @@ static const CfIntVec* cf_rup_rat_occ_find(const CfRup* rup, int32_t literal) {
   static const CfIntVec empty_vec = {NULL, 0, 0};
   if ((size_t)cf_var_of(literal) >= (size_t)CF_DRUP_DENSE_LIMIT) {
     size_t key = cf_lit_index(literal);
-    for (size_t i = 0; i < rup->rat_sparse_occ_len; i++) {
-      if (rup->rat_sparse_occ[i].key == key) return &rup->rat_sparse_occ[i].vec;
-    }
+    const CfDrupSparseCell* cell =
+        cf_drup_sparse_find(&rup->sparse_map, cf_var_of(literal));
+    if (cell != NULL && cell->occ[key & 1] != 0)
+      return &rup->rat_sparse_occ[cell->occ[key & 1] - 1].vec;
     return &empty_vec;
   }
   size_t at = cf_lit_index(literal);
@@ -1660,33 +1777,7 @@ typedef struct {
   uint32_t* stamp;
   size_t stamp_len;
   size_t stamp_cap;
-  CfSparseValue* sparse_values;
-  size_t sparse_values_len;
-  size_t sparse_values_cap;
-  struct {
-    int32_t var;
-    int64_t value;
-  } * sparse_reason;
-  size_t sparse_reason_len;
-  size_t sparse_reason_cap;
-  struct {
-    int32_t var;
-    size_t value;
-  } * sparse_position;
-  size_t sparse_position_len;
-  size_t sparse_position_cap;
-  struct {
-    int32_t var;
-    uint32_t value;
-  } * sparse_stamp;
-  size_t sparse_stamp_len;
-  size_t sparse_stamp_cap;
-  struct {
-    int32_t var;
-    uint8_t done;
-  } * sparse_root_done;
-  size_t sparse_root_done_len;
-  size_t sparse_root_done_cap;
+  CfDrupSparseMap sparse_map;
   CfSparseWatchList* sparse_watches;
   size_t sparse_watches_len;
   size_t sparse_watches_cap;
@@ -1735,11 +1826,7 @@ static void cf_bwd_free(CfBwd* bwd) {
   free(bwd->position);
   free(bwd->root_done);
   free(bwd->stamp);
-  free(bwd->sparse_values);
-  free(bwd->sparse_reason);
-  free(bwd->sparse_position);
-  free(bwd->sparse_stamp);
-  free(bwd->sparse_root_done);
+  free(bwd->sparse_map.t);
   for (size_t i = 0; i < bwd->sparse_watches_len; i++)
     free(bwd->sparse_watches[i].vec.data);
   free(bwd->sparse_watches);
@@ -1794,12 +1881,8 @@ static int cf_bwd_value(const CfBwd* bwd, int32_t literal) {
   if ((size_t)var < (size_t)CF_DRUP_DENSE_LIMIT) {
     if ((size_t)var < bwd->dense_len) raw = bwd->values[var];
   } else {
-    for (size_t i = 0; i < bwd->sparse_values_len; i++) {
-      if (bwd->sparse_values[i].var == var) {
-        raw = bwd->sparse_values[i].raw;
-        break;
-      }
-    }
+    const CfDrupSparseCell* cell = cf_drup_sparse_find(&bwd->sparse_map, var);
+    if (cell != NULL) raw = cell->raw;
   }
   return literal > 0 ? raw : -raw;
 }
@@ -1810,18 +1893,9 @@ static bool cf_bwd_set_value(CfBwd* bwd, int32_t variable, int8_t raw) {
     bwd->values[variable] = raw;
     return true;
   }
-  for (size_t i = 0; i < bwd->sparse_values_len; i++) {
-    if (bwd->sparse_values[i].var == variable) {
-      bwd->sparse_values[i].raw = raw;
-      return true;
-    }
-  }
-  if (!cfcert_grow((void**)&bwd->sparse_values, &bwd->sparse_values_cap,
-                   bwd->sparse_values_len + 1, sizeof(CfSparseValue)))
-    return cf_bwd_fail_oom(bwd);
-  bwd->sparse_values[bwd->sparse_values_len].var = variable;
-  bwd->sparse_values[bwd->sparse_values_len].raw = raw;
-  bwd->sparse_values_len++;
+  CfDrupSparseCell* cell = cf_drup_sparse_new(&bwd->sparse_map, variable);
+  if (cell == NULL) return cf_bwd_fail_oom(bwd);
+  cell->raw = raw;
   return true;
 }
 
@@ -1830,23 +1904,16 @@ static void cf_bwd_clear_value(CfBwd* bwd, int32_t variable) {
     if ((size_t)variable < bwd->dense_len) bwd->values[variable] = 0;
     return;
   }
-  for (size_t i = 0; i < bwd->sparse_values_len; i++) {
-    if (bwd->sparse_values[i].var == variable) {
-      bwd->sparse_values[i] = bwd->sparse_values[bwd->sparse_values_len - 1];
-      bwd->sparse_values_len--;
-      return;
-    }
-  }
+  CfDrupSparseCell* cell = cf_drup_sparse_find(&bwd->sparse_map, variable);
+  if (cell != NULL) cell->raw = 0;
 }
 
 static int64_t cf_bwd_reason_of(const CfBwd* bwd, int32_t variable) {
   if ((size_t)variable < (size_t)CF_DRUP_DENSE_LIMIT) {
     return (size_t)variable < bwd->dense_len ? bwd->reason[variable] : -1;
   }
-  for (size_t i = 0; i < bwd->sparse_reason_len; i++) {
-    if (bwd->sparse_reason[i].var == variable) return bwd->sparse_reason[i].value;
-  }
-  return -1;
+  const CfDrupSparseCell* cell = cf_drup_sparse_find(&bwd->sparse_map, variable);
+  return cell != NULL ? cell->reason : -1;
 }
 
 static bool cf_bwd_set_reason(CfBwd* bwd, int32_t variable, int64_t reason) {
@@ -1855,18 +1922,9 @@ static bool cf_bwd_set_reason(CfBwd* bwd, int32_t variable, int64_t reason) {
     bwd->reason[variable] = reason;
     return true;
   }
-  for (size_t i = 0; i < bwd->sparse_reason_len; i++) {
-    if (bwd->sparse_reason[i].var == variable) {
-      bwd->sparse_reason[i].value = reason;
-      return true;
-    }
-  }
-  if (!cfcert_grow((void**)&bwd->sparse_reason, &bwd->sparse_reason_cap,
-                   bwd->sparse_reason_len + 1, sizeof(bwd->sparse_reason[0])))
-    return cf_bwd_fail_oom(bwd);
-  bwd->sparse_reason[bwd->sparse_reason_len].var = variable;
-  bwd->sparse_reason[bwd->sparse_reason_len].value = reason;
-  bwd->sparse_reason_len++;
+  CfDrupSparseCell* cell = cf_drup_sparse_new(&bwd->sparse_map, variable);
+  if (cell == NULL) return cf_bwd_fail_oom(bwd);
+  cell->reason = reason;
   return true;
 }
 
@@ -1874,10 +1932,8 @@ static size_t cf_bwd_position_of(const CfBwd* bwd, int32_t variable) {
   if ((size_t)variable < (size_t)CF_DRUP_DENSE_LIMIT) {
     return (size_t)variable < bwd->dense_len ? bwd->position[variable] : 0;
   }
-  for (size_t i = 0; i < bwd->sparse_position_len; i++) {
-    if (bwd->sparse_position[i].var == variable) return bwd->sparse_position[i].value;
-  }
-  return 0;
+  const CfDrupSparseCell* cell = cf_drup_sparse_find(&bwd->sparse_map, variable);
+  return cell != NULL ? cell->position : 0;
 }
 
 static bool cf_bwd_set_position(CfBwd* bwd, int32_t variable, size_t pos) {
@@ -1886,18 +1942,9 @@ static bool cf_bwd_set_position(CfBwd* bwd, int32_t variable, size_t pos) {
     bwd->position[variable] = pos;
     return true;
   }
-  for (size_t i = 0; i < bwd->sparse_position_len; i++) {
-    if (bwd->sparse_position[i].var == variable) {
-      bwd->sparse_position[i].value = pos;
-      return true;
-    }
-  }
-  if (!cfcert_grow((void**)&bwd->sparse_position, &bwd->sparse_position_cap,
-                   bwd->sparse_position_len + 1, sizeof(bwd->sparse_position[0])))
-    return cf_bwd_fail_oom(bwd);
-  bwd->sparse_position[bwd->sparse_position_len].var = variable;
-  bwd->sparse_position[bwd->sparse_position_len].value = pos;
-  bwd->sparse_position_len++;
+  CfDrupSparseCell* cell = cf_drup_sparse_new(&bwd->sparse_map, variable);
+  if (cell == NULL) return cf_bwd_fail_oom(bwd);
+  cell->position = pos;
   return true;
 }
 
@@ -1905,10 +1952,8 @@ static uint32_t cf_bwd_stamp_of(const CfBwd* bwd, int32_t variable) {
   if ((size_t)variable < (size_t)CF_DRUP_DENSE_LIMIT) {
     return (size_t)variable < bwd->stamp_len ? bwd->stamp[variable] : 0;
   }
-  for (size_t i = 0; i < bwd->sparse_stamp_len; i++) {
-    if (bwd->sparse_stamp[i].var == variable) return bwd->sparse_stamp[i].value;
-  }
-  return 0;
+  const CfDrupSparseCell* cell = cf_drup_sparse_find(&bwd->sparse_map, variable);
+  return cell != NULL ? cell->stamp : 0;
 }
 
 static bool cf_bwd_set_stamp(CfBwd* bwd, int32_t variable, uint32_t stamp) {
@@ -1916,18 +1961,9 @@ static bool cf_bwd_set_stamp(CfBwd* bwd, int32_t variable, uint32_t stamp) {
     if ((size_t)variable < bwd->stamp_len) bwd->stamp[variable] = stamp;
     return true;
   }
-  for (size_t i = 0; i < bwd->sparse_stamp_len; i++) {
-    if (bwd->sparse_stamp[i].var == variable) {
-      bwd->sparse_stamp[i].value = stamp;
-      return true;
-    }
-  }
-  if (!cfcert_grow((void**)&bwd->sparse_stamp, &bwd->sparse_stamp_cap,
-                   bwd->sparse_stamp_len + 1, sizeof(bwd->sparse_stamp[0])))
-    return cf_bwd_fail_oom(bwd);
-  bwd->sparse_stamp[bwd->sparse_stamp_len].var = variable;
-  bwd->sparse_stamp[bwd->sparse_stamp_len].value = stamp;
-  bwd->sparse_stamp_len++;
+  CfDrupSparseCell* cell = cf_drup_sparse_new(&bwd->sparse_map, variable);
+  if (cell == NULL) return cf_bwd_fail_oom(bwd);
+  cell->stamp = stamp;
   return true;
 }
 
@@ -1935,10 +1971,8 @@ static bool cf_bwd_root_done_of(const CfBwd* bwd, int32_t variable) {
   if ((size_t)variable < (size_t)CF_DRUP_DENSE_LIMIT) {
     return (size_t)variable < bwd->root_done_len && bwd->root_done[variable] != 0;
   }
-  for (size_t i = 0; i < bwd->sparse_root_done_len; i++) {
-    if (bwd->sparse_root_done[i].var == variable) return bwd->sparse_root_done[i].done != 0;
-  }
-  return false;
+  const CfDrupSparseCell* cell = cf_drup_sparse_find(&bwd->sparse_map, variable);
+  return cell != NULL && cell->done;
 }
 
 static bool cf_bwd_set_root_done(CfBwd* bwd, int32_t variable, bool done) {
@@ -1947,46 +1981,33 @@ static bool cf_bwd_set_root_done(CfBwd* bwd, int32_t variable, bool done) {
       bwd->root_done[variable] = done ? 1 : 0;
     return true;
   }
-  if (!done) {
-    for (size_t i = 0; i < bwd->sparse_root_done_len; i++) {
-      if (bwd->sparse_root_done[i].var == variable) {
-        bwd->sparse_root_done[i] =
-            bwd->sparse_root_done[bwd->sparse_root_done_len - 1];
-        bwd->sparse_root_done_len--;
-        break;
-      }
-    }
-    return true;
-  }
-  for (size_t i = 0; i < bwd->sparse_root_done_len; i++) {
-    if (bwd->sparse_root_done[i].var == variable) {
-      bwd->sparse_root_done[i].done = 1;
-      return true;
-    }
-  }
-  if (!cfcert_grow((void**)&bwd->sparse_root_done, &bwd->sparse_root_done_cap,
-                   bwd->sparse_root_done_len + 1, sizeof(bwd->sparse_root_done[0])))
-    return cf_bwd_fail_oom(bwd);
-  bwd->sparse_root_done[bwd->sparse_root_done_len].var = variable;
-  bwd->sparse_root_done[bwd->sparse_root_done_len].done = 1;
-  bwd->sparse_root_done_len++;
+  CfDrupSparseCell* cell = done ? cf_drup_sparse_new(&bwd->sparse_map, variable)
+                                : cf_drup_sparse_find(&bwd->sparse_map, variable);
+  if (cell == NULL) return !done || cf_bwd_fail_oom(bwd);
+  cell->done = done;
   return true;
 }
 
 static CfBWatchVec* cf_bwd_watch_ptr(CfBwd* bwd, int32_t literal) {
   if ((size_t)cf_var_of(literal) >= (size_t)CF_DRUP_DENSE_LIMIT) {
     size_t key = cf_lit_index(literal);
-    for (size_t i = 0; i < bwd->sparse_watches_len; i++) {
-      if (bwd->sparse_watches[i].key == key) return &bwd->sparse_watches[i].vec;
+    CfDrupSparseCell* cell =
+        cf_drup_sparse_new(&bwd->sparse_map, cf_var_of(literal));
+    if (cell == NULL) {
+      cf_bwd_fail_oom(bwd);
+      return NULL;
     }
+    size_t* at = &cell->watch[key & 1];
+    if (*at != 0) return &bwd->sparse_watches[*at - 1].vec;
     if (!cfcert_grow((void**)&bwd->sparse_watches, &bwd->sparse_watches_cap,
                      bwd->sparse_watches_len + 1, sizeof(CfSparseWatchList))) {
       cf_bwd_fail_oom(bwd);
       return NULL;
     }
-    CfSparseWatchList* slot = &bwd->sparse_watches[bwd->sparse_watches_len++];
+    CfSparseWatchList* slot = &bwd->sparse_watches[bwd->sparse_watches_len];
     memset(slot, 0, sizeof(*slot));
     slot->key = key;
+    *at = ++bwd->sparse_watches_len;
     return &slot->vec;
   }
   if (cf_lit_index(literal) >= bwd->watches_len && !cf_bwd_grow(bwd, literal))
@@ -2272,7 +2293,7 @@ static bool cf_bwd_analyze(CfBwd* bwd, size_t conflict_item, size_t mark) {
   if (++bwd->current_stamp == 0) {
     if (bwd->stamp_len != 0)
       memset(bwd->stamp, 0, bwd->stamp_len * sizeof(uint32_t));
-    bwd->sparse_stamp_len = 0;
+    cf_drup_sparse_reset_stamps(&bwd->sparse_map);
     bwd->current_stamp = 1;
   }
   bwd->marked[conflict_item] = 1;
@@ -2422,8 +2443,7 @@ static CfDrupResult cf_bwd_finish(CfBwd* bwd) {
       cf_bwd_fail_oom(bwd);
     }
   }
-  bwd->sparse_root_done_len = 0;
-  bwd->sparse_stamp_len = 0;
+  cf_drup_sparse_reset_stamp_done(&bwd->sparse_map);
   if (bwd->error_kind != 0) {
     result->ok = false;
     snprintf(result->message, sizeof(result->message), "%s",

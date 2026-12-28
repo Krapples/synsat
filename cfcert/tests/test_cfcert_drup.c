@@ -450,6 +450,246 @@ static void test_sparse_watch_reuse(void) {
   cf_cnf_free(&repeated);
 }
 
+static CfCnf build_sparse_chain_cnf(size_t n_vars, int32_t stride) {
+  /* {V0}, {-Vi Vi+1}..., {-Vlast} with Vi = 2000001 + stride*i: a long
+   * sparse implication chain that root-propagates to a conflict. */
+  size_t nclauses = n_vars + 1;
+  const int32_t** ptrs =
+      (const int32_t**)malloc(nclauses * sizeof(int32_t*));
+  size_t* lens = (size_t*)malloc(nclauses * sizeof(size_t));
+  CfCnf cnf;
+  cf_cnf_init(&cnf);
+  if (ptrs == NULL || lens == NULL) {
+    free(ptrs);
+    free(lens);
+    CHECK(false, "sparse chain cnf arrays");
+    return cnf;
+  }
+  for (size_t i = 0; i < nclauses; i++) {
+    int32_t* clause = (int32_t*)malloc(2 * sizeof(int32_t));
+    if (clause == NULL) {
+      for (size_t k = 0; k < i; k++) free((void*)ptrs[k]);
+      free(ptrs);
+      free(lens);
+      CHECK(false, "sparse chain clause");
+      return cnf;
+    }
+    if (i == 0) {
+      clause[0] = 2000001;
+      lens[i] = 1;
+    } else if (i + 1 == nclauses) {
+      clause[0] = -(2000001 + stride * (int32_t)(n_vars - 1));
+      lens[i] = 1;
+    } else {
+      clause[0] = -(2000001 + stride * (int32_t)(i - 1));
+      clause[1] = 2000001 + stride * (int32_t)i;
+      lens[i] = 2;
+    }
+    ptrs[i] = clause;
+  }
+  bool ok = cf_cnf_from_clauses(ptrs, lens, nclauses,
+                                2000001 + stride * (int32_t)(n_vars - 1), &cnf);
+  for (size_t i = 0; i < nclauses; i++) free((void*)ptrs[i]);
+  free(ptrs);
+  free(lens);
+  CHECK(ok, "sparse chain cnf build");
+  return cnf;
+}
+
+static void test_sparse_index(void) {
+  /* Sparse-index parity battery over variables at/above the dense
+   * limit (and straddling it). Every expectation was verified
+   * identically against the pre-index C checker and the C++ drup_check
+   * oracle on the same inputs (verdict, exit class, failed position,
+   * counters). */
+  bool loaded = false;
+  CfDrupResult r;
+
+  /* Dense-limit boundary: 1048575 is the last dense variable,
+   * 1048576 the first sparse one; one replay uses both tables. */
+  CfCnf boundary = load_cnf_from_string(
+      "p cnf 1048576 4\n1048575 1048576 0\n1048575 -1048576 0\n-1048575 "
+      "1048576 0\n-1048575 -1048576 0\n",
+      &loaded);
+  CHECK(loaded, "sparse boundary cnf load");
+  r = check_forward(&boundary, "1048576 0\n0\n", CF_NO_DEADLINE);
+  CHECK(refutes(&r) && r.lemmas == 2 && r.checked_lemmas == 2,
+        "sparse boundary forward refutes msg=%s", r.message);
+  r = check_backward(&boundary, "1048576 0\n0\n");
+  CHECK(refutes(&r) && r.checked_lemmas == 1,
+        "sparse boundary backward refutes checked=%zu msg=%s",
+        r.checked_lemmas, r.message);
+  cf_cnf_free(&boundary);
+
+  /* Sparse gap and INT32_MAX, the latter mixed with dense variable 1
+   * in one replay. */
+  CfCnf gap = load_cnf_from_string(
+      "p cnf 2000000000 4\n2000001 2000000000 0\n2000001 -2000000000 "
+      "0\n-2000001 2000000000 0\n-2000001 -2000000000 0\n",
+      &loaded);
+  CHECK(loaded, "sparse gap cnf load");
+  r = check_forward(&gap, "2000001 0\n0\n", CF_NO_DEADLINE);
+  CHECK(refutes(&r) && r.lemmas == 2, "sparse gap forward msg=%s", r.message);
+  r = check_backward(&gap, "2000001 0\n0\n");
+  CHECK(refutes(&r) && r.checked_lemmas == 1, "sparse gap backward msg=%s",
+        r.message);
+  cf_cnf_free(&gap);
+
+  CfCnf huge = load_cnf_from_string(
+      "p cnf 2147483647 4\n1 2147483647 0\n1 -2147483647 0\n-1 "
+      "2147483647 0\n-1 -2147483647 0\n",
+      &loaded);
+  CHECK(loaded, "int32max cnf load");
+  r = check_forward(&huge, "1 0\n0\n", CF_NO_DEADLINE);
+  CHECK(refutes(&r) && r.lemmas == 2, "int32max forward msg=%s", r.message);
+  r = check_backward(&huge, "1 0\n0\n");
+  CHECK(refutes(&r) && r.checked_lemmas == 1, "int32max backward msg=%s",
+        r.message);
+  cf_cnf_free(&huge);
+
+  /* RAT over sparse occurrence lists: a fresh sparse unit, and a
+   * tautological-resolvent RAT lemma that backward (RUP-only, no empty
+   * clause derived) rejects. */
+  CfCnf xor4 = load_cnf_from_string(
+      "p cnf 2000003 4\n2000001 2000002 0\n2000001 -2000002 "
+      "0\n-2000001 2000002 0\n-2000001 -2000002 0\n",
+      &loaded);
+  CHECK(loaded, "sparse rat xor cnf load");
+  r = check_forward(&xor4, "2000003 0\n2000001 0\n0\n", CF_NO_DEADLINE);
+  CHECK(refutes(&r) && r.rat_steps == 1 && r.lemmas == 3,
+        "sparse fresh RAT forward rat=%zu msg=%s", r.rat_steps, r.message);
+  r = check_backward(&xor4, "2000003 0\n2000001 0\n0\n");
+  CHECK(refutes(&r) && r.rat_steps == 0 && r.checked_lemmas == 1,
+        "sparse fresh RAT backward checked=%zu msg=%s", r.checked_lemmas,
+        r.message);
+
+  /* Sparse deletion: corrupting (forward and backward fail at the same
+   * lemma) and persistent root unit (accepted in both). */
+  CfCnf xor5s = load_cnf_from_string(
+      "p cnf 2000003 5\n2000001 2000002 0\n2000001 -2000002 "
+      "0\n-2000001 2000002 0\n-2000001 -2000002 0\n2000001 2000002 "
+      "2000003 0\n",
+      &loaded);
+  CHECK(loaded, "sparse del cnf load");
+  r = check_forward(&xor5s, "d 2000001 2000002 0\n2000001 0\n0\n",
+                    CF_NO_DEADLINE);
+  CHECK(!r.ok && !r.refuted && r.failed_lemma == 1 && r.deletions == 1 &&
+            strcmp(r.message, "lemma is not RUP or RAT") == 0,
+        "sparse del forward failed=%zu del=%zu msg=%s", r.failed_lemma,
+        r.deletions, r.message);
+  r = check_backward(&xor5s, "d 2000001 2000002 0\n2000001 0\n0\n");
+  CHECK(!r.ok && r.failed_lemma == 1 && r.deletions == 1 &&
+            strcmp(r.message, "lemma is not RUP") == 0,
+        "sparse del backward failed=%zu del=%zu msg=%s", r.failed_lemma,
+        r.deletions, r.message);
+  cf_cnf_free(&xor5s);
+
+  CfCnf persist = load_cnf_from_string(
+      "p cnf 2000003 4\n2000001 2000002 0\n-2000002 0\n-2000001 "
+      "2000003 0\n-2000001 -2000003 0\n",
+      &loaded);
+  CHECK(loaded, "sparse persistent cnf load");
+  r = check_forward(&persist, "d -2000002 0\n0\n", CF_NO_DEADLINE);
+  CHECK(refutes(&r) && r.lemmas == 1, "sparse persistent forward msg=%s",
+        r.message);
+  r = check_backward(&persist, "d -2000002 0\n0\n");
+  CHECK(refutes(&r) && r.checked_lemmas == 0,
+        "sparse persistent backward checked=%zu msg=%s", r.checked_lemmas,
+        r.message);
+  cf_cnf_free(&persist);
+
+  /* Steps API over sparse ids: RUP lemma with its required exclusion
+   * present, a RAT-only lemma rejected (steps are RUP-only), and a
+   * corrupting sparse deletion failing the next lemma. */
+  static const int32_t sparse_one[] = {2000001};
+  static const int32_t sparse_three[] = {2000003};
+  static const int32_t sparse_pair[] = {2000001, 2000002};
+  CfDrupStep step_one = {sparse_one, 1, false};
+  CfDrupStep step_rat = {sparse_three, 1, false};
+  CfDrupStep step_delete = {sparse_pair, 2, true};
+  CfClauseRef req_one = {sparse_one, 1};
+  CfClauseRef req_three = {sparse_three, 1};
+  r = cf_check_drup_steps(&xor4, &step_one, 1, &req_one, 1);
+  CHECK(r.ok && !r.refuted && r.lemmas == 1 && r.lemmas_kept == 1,
+        "sparse steps RUP ok msg=%s", r.message);
+  r = cf_check_drup_steps(&xor4, &step_rat, 1, &req_three, 1);
+  CHECK(!r.ok && r.failed_lemma == 1 && r.rat_steps == 0,
+        "sparse steps RAT rejected failed=%zu msg=%s", r.failed_lemma,
+        r.message);
+  CfDrupStep step_del_then_one[2] = {step_delete, step_one};
+  r = cf_check_drup_steps(&xor4, step_del_then_one, 2, NULL, 0);
+  CHECK(!r.ok && r.failed_lemma == 1 && r.deletions == 1,
+        "sparse steps deletion failed=%zu del=%zu msg=%s", r.failed_lemma,
+        r.deletions, r.message);
+  cf_cnf_free(&xor4);
+
+  /* Tautological-resolvent RAT and non-RAT sparse lemmas. */
+  CfCnf taut = load_cnf_from_string(
+      "p cnf 2000005 3\n-2000005 2000001 0\n-2000005 2000002 "
+      "0\n-2000001 2000002 0\n",
+      &loaded);
+  CHECK(loaded, "sparse taut cnf load");
+  r = check_forward(&taut, "2000005 -2000001 0\n", CF_NO_DEADLINE);
+  CHECK(r.ok && !r.refuted && r.rat_steps == 1 && r.lemmas == 1,
+        "sparse taut RAT forward rat=%zu msg=%s", r.rat_steps, r.message);
+  r = check_backward(&taut, "2000005 -2000001 0\n");
+  CHECK(!r.ok && !r.refuted && r.failed_lemma == 0 &&
+            strcmp(r.message, "proof does not derive the empty clause") == 0,
+        "sparse taut backward msg=%s", r.message);
+  cf_cnf_free(&taut);
+
+  CfCnf nonrat = load_cnf_from_string(
+      "p cnf 2000002 2\n2000001 2000002 0\n-2000001 2000002 0\n", &loaded);
+  CHECK(loaded, "sparse nonrat cnf load");
+  r = check_forward(&nonrat, "-2000002 0\n", CF_NO_DEADLINE);
+  CHECK(!r.ok && r.failed_lemma == 1 && r.rat_steps == 0 &&
+            strcmp(r.message, "lemma is not RUP or RAT") == 0,
+        "sparse nonrat forward msg=%s", r.message);
+  r = check_backward(&nonrat, "-2000002 0\n");
+  CHECK(!r.ok && r.failed_lemma == 0 &&
+            strcmp(r.message, "proof does not derive the empty clause") == 0,
+        "sparse nonrat backward msg=%s", r.message);
+  cf_cnf_free(&nonrat);
+
+  /* Long sparse chains: many distinct sparse variables force repeated
+   * index growth/rehash; strides 1000 and 65536 (same low bits) probe
+   * clustering. The chain root-propagates to a conflict, so the empty
+   * clause alone refutes in both engines. */
+  CfCnf chain = build_sparse_chain_cnf(200, 1000);
+  r = check_forward(&chain, "0\n", CF_NO_DEADLINE);
+  CHECK(refutes(&r) && r.lemmas == 1, "sparse chain200 forward msg=%s",
+        r.message);
+  r = check_backward(&chain, "0\n");
+  CHECK(refutes(&r) && r.lemmas == 1 && r.checked_lemmas == 0,
+        "sparse chain200 backward checked=%zu msg=%s", r.checked_lemmas,
+        r.message);
+  cf_cnf_free(&chain);
+
+  CfCnf stride = build_sparse_chain_cnf(64, 65536);
+  r = check_forward(&stride, "0\n", CF_NO_DEADLINE);
+  CHECK(refutes(&r) && r.lemmas == 1, "sparse stride64 forward msg=%s",
+        r.message);
+  r = check_backward(&stride, "0\n");
+  CHECK(refutes(&r) && r.lemmas == 1 && r.checked_lemmas == 0,
+        "sparse stride64 backward checked=%zu msg=%s", r.checked_lemmas,
+        r.message);
+  cf_cnf_free(&stride);
+
+  /* Chain without the closing unit: the empty clause is not RUP. */
+  CfCnf open_chain = load_cnf_from_string(
+      "p cnf 2001001 2\n2000001 0\n-2000001 2001001 0\n", &loaded);
+  CHECK(loaded, "sparse open chain load");
+  r = check_forward(&open_chain, "0\n", CF_NO_DEADLINE);
+  CHECK(!r.ok && r.failed_lemma == 1 &&
+            strcmp(r.message, "empty clause is not RUP") == 0,
+        "sparse open chain forward msg=%s", r.message);
+  r = check_backward(&open_chain, "0\n");
+  CHECK(!r.ok && r.failed_lemma == 1 &&
+            strcmp(r.message, "empty clause is not RUP") == 0,
+        "sparse open chain backward msg=%s", r.message);
+  cf_cnf_free(&open_chain);
+}
+
 static void test_rat_budget(void) {
   /* 5000 copies each of {1,2} and {-1,2}: lemma {1} needs 5000 resolvent
    * checks, exceeding the 4096 cap; fail closed with the budget message. */
@@ -668,6 +908,7 @@ int main(void) {
   test_rat();
   test_backward_rat_trace();
   test_sparse_watch_reuse();
+  test_sparse_index();
   test_rat_budget();
   test_deadline_cancel();
   test_steps();
