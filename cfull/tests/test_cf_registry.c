@@ -11,7 +11,7 @@
  * 100-column wrap, the three stage-1 flags absent from --help text).
  * Byte-identity of --help against the C++ solver is verified outside
  * CTest (captured oracle diff; see the Phase 2b report). The extra
- * c_status field pins cf_main.c's accepted/deferred split (73/20). */
+ * c_status field pins cf_main.c's accepted/deferred split (76/17). */
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -161,8 +161,8 @@ static void test_name_inventory(void) {
           "registry names differ from the parser inventory at %zu: %s vs %s",
           i, got[i], kExpectedNames[i]);
   /* cf_main.c accepted/deferred split pinned by the registry status. */
-  CHECK(accepted == 73, "accepted count %d != 73", accepted);
-  CHECK(deferred == 20, "deferred count %d != 20", deferred);
+  CHECK(accepted == 76, "accepted count %d != 76", accepted);
+  CHECK(deferred == 17, "deferred count %d != 17", deferred);
   CHECK(cf_registry_find("--inprocess") != NULL &&
             cf_registry_find("--inprocess")->status == CF_OPT_ACCEPTED,
         "--inprocess accepted (Phase 9)");
@@ -242,6 +242,15 @@ static void test_name_inventory(void) {
   CHECK(cf_registry_find("--kissat-wrapper") != NULL &&
             cf_registry_find("--kissat-wrapper")->status == CF_OPT_ACCEPTED,
         "--kissat-wrapper accepted (Phase 10b)");
+  CHECK(cf_registry_find("--certified") != NULL &&
+            cf_registry_find("--certified")->status == CF_OPT_ACCEPTED,
+        "--certified accepted (Phase 12)");
+  CHECK(cf_registry_find("--require-proof") != NULL &&
+            cf_registry_find("--require-proof")->status == CF_OPT_ACCEPTED,
+        "--require-proof accepted (Phase 12)");
+  CHECK(cf_registry_find("--check-proof") != NULL &&
+            cf_registry_find("--check-proof")->status == CF_OPT_ACCEPTED,
+        "--check-proof accepted (Phase 12)");
   CHECK(cf_registry_find("--progress") != NULL &&
             cf_registry_find("--progress")->status == CF_OPT_ACCEPTED,
         "--progress accepted");

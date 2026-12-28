@@ -15,8 +15,8 @@ the default
 .B synsat
 executable in a current build is the native C solver (\fBcfull/\fR).
 This page documents that program. Of the 93 names in its option
-registry (cfull/cf_registry.h), 73 are accepted and implemented;
-the remaining 20 are listed under UNSUPPORTED FLAGS below and
+registry (cfull/cf_registry.h), 76 are accepted and implemented;
+the remaining 17 are listed under UNSUPPORTED FLAGS below and
 exit 2 with the message \fBunsupported in cfull prototype:\fR \fIflag\fR.
 The \fB\-\-help\fR text lists all 93 names unmarked; this page is
 the record of which names the built executable actually accepts.
@@ -43,9 +43,10 @@ refutation proof (\fB\-\-proof\fR DRUP, \fB\-\-lrup\fR ASCII LRUP, or
 .BR drup_check (1)
 and
 .BR lrup_check (1)
-programs verify such proofs. Verifying a proof in\-process with
-\fB\-\-check\-proof\fR is not yet available in this build (see
-UNSUPPORTED FLAGS). Run the built executable's
+programs verify such proofs. A proof can also be verified
+in\-process with
+\fB\-\-check\-proof\fR \fICNF PROOF\fR, which prints a JSON verdict
+(exit 0 verified, 1 rejected, 2 usage/io error). Run the built executable's
 .B \-\-help
 for the usage synopsis; the option entries below follow the
 registry order.
@@ -98,6 +99,12 @@ Force periodic progress updates on stderr. With a finite \fB\-\-time\-limit\fR t
 .B \-\-no-progress
 Disable progress updates. By default updates are enabled only when stderr is a terminal and TERM is not dumb; the SYNSAT_PROGRESS environment variable accepts force, off, or auto; the command\-line options take precedence. Force\-on mode is not suitable for benchmark timing. Set NO_COLOR to omit the progress\-bar brackets.
 .TP
+.B \-\-certified
+Require a proof\-backed emitted verdict. Internal proof recording is enabled even when no proof file is requested (no artifact is written then); the sequential \fB\-\-symmetry\fR/\fB\-\-feature\-transform\fR/\fB\-\-binary\-factor\fR transforms are fenced off with a \fBc certified:\fR notice and the original CNF is proof\-solved instead, \fB\-\-xor\-gauss\fR self\-checked builders run as under \fB\-\-lrup\fR, and an UNSAT verdict without a proof\-backed tier is demoted to UNKNOWN (exit 0). Also spelled \fB\-\-require\-proof\fR. The competitive/cube certified paths remain deferred in this build (exit 2).
+.TP
+.B \-\-require-proof
+Alias spelling of \fB\-\-certified\fR (reporting only): an UNSAT verdict is emitted only with a proof\-backed tier, otherwise UNKNOWN/exit 0; SAT with \fB\-\-no\-model\fR stays unverified exit 10.
+.TP
 .B \-\-print-config
 Print the effective key=value configuration to stdout and exit 0 without solving.
 .TP
@@ -106,6 +113,9 @@ Load the input and print a scout report (vars/clauses/length histogram, router f
 .TP
 .B \-\-no-model
 Suppress model (v\-line) output on satisfiable inputs. The SAT verdict is then unverified (see TRUST TIERS).
+.TP
+.B \-\-check-proof
+Verify a proof against a CNF (\fBsynsat \-\-check\-proof\fR \fICNF PROOF\fR): sniffs DRUP text, LRUP text, LRUP binary, and Farkas v1/v2\-staged certificates and prints a one\-line JSON verdict to stdout, exiting 0 when verified and 1 when rejected (2 on usage/io error). No solving happens in this mode; combining it with \fB\-\-diagnose\fR is refused (exit 2).
 .TP
 .BI \-\-dump-transformed-cnf "FILE"
 Write the transformed CNF (\fB\-\-symmetry\fR/\fB\-\-feature\-transform\fR/\fB\-\-binary\-factor\fR).
@@ -283,15 +293,6 @@ with \fBunsupported in cfull prototype:\fR \fIflag\fR (for
 for the values auto, competitive, and cubes). They are grouped
 by the phase that owns the implementation.
 .TP
-.B \-\-certified
-Require a proof\-backed emitted verdict (fences off unverified lanes; competitive UNSAT is re\-solved with proof recording). Deferred in this build (exit 2, Phase 12 proof\-wiring completion); request a proof file with \fB\-\-lrup\fR instead.
-.TP
-.B \-\-require-proof
-Alias of \fB\-\-certified\fR. Deferred in this build (exit 2, Phase 12 proof\-wiring completion).
-.TP
-.B \-\-check-proof
-Verify a DRUP/LRUP proof (--check-proof CNF PROOF); JSON verdict on stdout, exits 0 (verified), 1 (rejected), or 2 (usage/io error). Deferred in this build: a standalone \fB\-\-check\-proof\fR exits 2 (unsupported in cfull prototype: \-\-check\-proof); the in\-process checker dispatch is the Phase 12 completeness slice. Combining it with \fB\-\-diagnose\fR is refused with its own message (exit 2).
-.TP
 .BI \-\-competitive-threads "N"
 Cap competitive lane threads (0 = auto). Deferred in this build (exit 2, Phase 11 competitive portfolio).
 .TP
@@ -362,16 +363,17 @@ rewrite has no proof against the original clauses
 refutations, xor\-gauss elimination without a certified LRUP
 builder, kissat\-wrapper kissat\-slice UNSAT), or UNSAT
 without proof recording and without \fB\-\-certified\fR/
-\fB\-\-require\-proof\fR (both deferred, see above).
+\fB\-\-require\-proof\fR (under either flag such an UNSAT is
+demoted to UNKNOWN/exit 0 instead of being emitted).
 .TP
 .B unknown
 No verdict was reached (limit stop).
 .PP
-Proof recording is on only when a proof file is requested
-(\fB\-\-proof\fR/\fB\-\-lrup\fR/\fB\-\-lrup\-binary\fR); there is no file\-less
-internal recording path in this build, so a plain UNSAT answer
-without a proof file is unverified even though the same run
-with \fB\-\-lrup\fR would be proof\-backed. DRUP recording disables
+Proof recording is on when a proof file is requested
+(\fB\-\-proof\fR/\fB\-\-lrup\fR/\fB\-\-lrup\-binary\fR) or under
+\fB\-\-certified\fR/\fB\-\-require\-proof\fR (internal DRUP recording
+with no file written); otherwise a plain UNSAT answer is
+unverified. DRUP recording disables
 inprocessing; LRUP recording keeps it.
 .SH "EXIT STATUS"
 .TP
@@ -390,9 +392,8 @@ Usage or input/output error, including every unsupported flag
 in UNSUPPORTED FLAGS (message: unsupported in cfull
 prototype: flag) and unknown options.
 .PP
-Exit 1 (proof rejected) exists in the registry's \fB\-\-help\fR
-trailer for the deferred \fB\-\-check\-proof\fR mode only; it is not
-reachable in this build, where \fB\-\-check\-proof\fR exits 2.
+Exit 1 (proof rejected) is reachable only in \fB\-\-check\-proof\fR
+mode, whose JSON verdict goes to stdout (see OPTIONS).
 .SH SYNTHESIS
 See
 .BR synsat_synth (1)

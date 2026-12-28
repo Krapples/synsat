@@ -9,14 +9,15 @@
  * mechanically from the C++ registry; the hand-written parser
  * in cf_main.c remains authoritative for parsing, and the
  * extra c_status field records cf_main.c's current
- * accepted/deferred split (73 accepted incl. --strategy for
+ * accepted/deferred split (76 accepted incl. --strategy for
  * the values "cdcl"/"binary-factor"/"feature-transform"/"xor-gauss"/
  * "symmetry" only, --proof/--lrup/--lrup-binary since Phase 5 and
  * --binary-factor flags, --feature-transform and --xor-gauss since
  * Phase 9, --diagnose since Phase 9, the ten --inprocess* lane
  * flags since Phase 9, --symmetry/--satsuma/--symmetry-limit/
  * --dump-transformed-cnf/--kissat/--kissat-wrapper since Phase 10b,
- * 20 deferred exit-2).
+ * --certified/--require-proof/--check-proof since Phase 12,
+ * 17 deferred exit-2).
  * "--stats=json"
  * is an alias spelling of --stats-json, not a separate entry
  * (same convention as the C++ table).
@@ -334,7 +335,7 @@ static const CfOption cf_registry_table[CF_REGISTRY_COUNT] = {
         "ved with proof recording even when no proof file is requested; default off; " 
         "also spelled --require-proof; for a proof file prefer --lrup over --proof, s" 
         "ince DRUP disables inprocessing and LRUP keeps it)",
-        0, CF_OPT_DEFERRED},
+        0, CF_OPT_ACCEPTED},
     {
         "--require-proof", CF_ARG_NONE,
         "",
@@ -348,7 +349,7 @@ static const CfOption cf_registry_table[CF_REGISTRY_COUNT] = {
         " a proof-backed tier, otherwise UNKNOWN/exit 0; SAT --no-model/truncated sta" 
         "ys unverified exit 10, so check model_emitted for a witness guarantee; defau" 
         "lt off)",
-        1, CF_OPT_DEFERRED},
+        1, CF_OPT_ACCEPTED},
     {
         "--print-config", CF_ARG_NONE,
         "",
@@ -394,7 +395,7 @@ static const CfOption cf_registry_table[CF_REGISTRY_COUNT] = {
         "quality-of-life",
         "--check-proof CNF PROOF (verify a DRUP/LRUP proof, JSON verdict to stdout; e" 
         "xit 0 verified, 1 rejected, 2 usage/io error)",
-        10, CF_OPT_DEFERRED},
+        10, CF_OPT_ACCEPTED},
     {
         "--dump-transformed-cnf", CF_ARG_FILE,
         "FILE",

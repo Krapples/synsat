@@ -156,31 +156,45 @@ else()
 endif()
 
 # Phase 12 --check-proof dispatch: the exe compiles the cfcert
-# dispatch helper + DRUP checker + LRUP checker TUs directly
-# (unrenamed), instead of linking cfcert_lib. Co-linking cfull_lib +
-# cfcert_lib in one binary is unsupported (Phase 5 divergence 2:
-# cf_cnf.c defines the cfp_* allocator globals cf_solver.c also
-# defines; cf_util/cf_dimacs objects exist in both archives), and
-# cfcert_lib does not exist yet when this directory is processed
-# (root order cfull -> cfcert), so a forward reference cannot work
-# either. This is the Phase 9 precedent applied to the exe: the
-# cfull_lib copies of cf_lrup.c (renamed cf_xgchk_*), cf_gf2dep.c
-# and cf_farkas.c stay as they are; this unrenamed cf_lrup.c copy
-# provides cf_check_lrup/cf_check_lrup_binary/cf_deadline_poll for
-# cf_check_proof.c + cf_drup.c under their original names (the
-# renamed copy's symbols are cf_xgchk_*, so nothing collides), the
-# cf_cnf_* link symbols come from cf_xor_gauss.c inside cfull_lib,
-# the cfcert_* helpers from the cf_util.c copy in cfull_lib, and
-# the Farkas checkers from the cf_farkas.c copy in cfull_lib.
-# Standalone `cmake -S cfull` keeps working: the sources are the
-# sibling ../cfcert/ files, exactly like the cfull_lib entries
-# above, in both build modes.
+# dispatch helper + DRUP checker TUs directly, instead of linking
+# cfcert_lib. Co-linking cfull_lib + cfcert_lib in one binary is
+# unsupported (Phase 5 divergence 2: cf_cnf.c defines the cfp_*
+# allocator globals cf_solver.c also defines; cf_util/cf_dimacs
+# objects exist in both archives), and cfcert_lib does not exist
+# yet when this directory is processed (root order cfull ->
+# cfcert), so a forward reference cannot work either. The LRUP
+# checker calls resolve to the cfull_lib copy of cf_lrup.c (the
+# cf_xgchk_* renamed copy above) through the same macro-renaming
+# test_cf_xor_gauss uses: the exe target defines the twelve
+# cf_lrup.h entry-point names to their cf_xgchk_* spellings, so
+# cf_check_proof.c/cf_drup.c bind to that copy (a second cf_lrup.c
+# compilation here would inherit the directory source-file property
+# above and collide anyway, and cf_solver.c already provides the
+# one cf_lrup_clause_id definition). The cf_cnf_* link symbols
+# come from cf_xor_gauss.c inside cfull_lib, the cfcert_* helpers
+# from the cf_util.c copy in cfull_lib, and the Farkas checkers
+# from the cf_farkas.c copy in cfull_lib. Standalone
+# `cmake -S cfull` keeps working: the sources are the sibling
+# ../cfcert/ files, exactly like the cfull_lib entries above, in
+# both build modes.
 add_executable(synsat_cfull cf_main.c
   ../cfcert/cf_check_proof.c
   ../cfcert/cf_drup.c
-  ../cfcert/cf_lrup.c
 )
 target_include_directories(synsat_cfull PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../cfcert)
+target_compile_definitions(synsat_cfull PRIVATE
+  cf_cancel_flag_init=cf_xgchk_cancel_flag_init
+  cf_cancel_set=cf_xgchk_cancel_set
+  cf_cancel_is_set=cf_xgchk_cancel_is_set
+  cf_now_ms=cf_xgchk_now_ms
+  cf_deadline_from_now_ms=cf_xgchk_deadline_from_now_ms
+  cf_deadline_poll=cf_xgchk_deadline_poll
+  cf_lrup_clause_id=cf_xgchk_lrup_clause_id
+  cf_lrup_result_init=cf_xgchk_lrup_result_init
+  cf_check_lrup=cf_xgchk_check_lrup
+  cf_check_lrup_binary=cf_xgchk_check_lrup_binary
+  cf_check_lrup_steps=cf_xgchk_check_lrup_steps
+  cf_check_lrup_steps_source=cf_xgchk_check_lrup_steps_source)
 target_link_libraries(synsat_cfull PRIVATE cfull_lib)
 # Real --version (Phase 2b): mirror the root C++ synsat target's defines
 # (root CMakeLists.txt SYNSAT_PROJECT_VERSION/SYNSAT_GIT_HASH/
@@ -640,4 +654,43 @@ if(BUILD_TESTING)
               -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/proof_cli.cmake)
     set_tests_properties(test_cf_proof_cli PROPERTIES TIMEOUT 120)
   endif()
+  # Phase 12 --check-proof dispatch unit test: same direct-TU +
+  # cf_xgchk_* renaming linkage as the synsat_cfull exe (above), so
+  # the dispatch binds to cfull_lib's renamed cf_lrup.c copy and
+  # its cf_farkas.c copy. Works in both build modes.
+  add_executable(test_cf_check_proof
+    tests/test_cf_check_proof.c
+    ../cfcert/cf_check_proof.c
+    ../cfcert/cf_drup.c
+  )
+  target_include_directories(test_cf_check_proof PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../cfcert)
+  target_compile_definitions(test_cf_check_proof PRIVATE
+    cf_cancel_flag_init=cf_xgchk_cancel_flag_init
+    cf_cancel_set=cf_xgchk_cancel_set
+    cf_cancel_is_set=cf_xgchk_cancel_is_set
+    cf_now_ms=cf_xgchk_now_ms
+    cf_deadline_from_now_ms=cf_xgchk_deadline_from_now_ms
+    cf_deadline_poll=cf_xgchk_deadline_poll
+    cf_lrup_clause_id=cf_xgchk_lrup_clause_id
+    cf_lrup_result_init=cf_xgchk_lrup_result_init
+    cf_check_lrup=cf_xgchk_check_lrup
+    cf_check_lrup_binary=cf_xgchk_check_lrup_binary
+    cf_check_lrup_steps=cf_xgchk_check_lrup_steps
+    cf_check_lrup_steps_source=cf_xgchk_check_lrup_steps_source)
+  target_link_libraries(test_cf_check_proof PRIVATE cfull_lib)
+  set_target_properties(test_cf_check_proof PROPERTIES
+    INTERPROCEDURAL_OPTIMIZATION OFF
+  )
+  add_test(NAME test_cf_check_proof COMMAND test_cf_check_proof)
+  # Phase 12 CLI spec: --check-proof standalone JSON verdicts +
+  # --certified/--require-proof recording/fence/demote-free cases
+  # against synsat_cfull. Works in both build modes (the dispatch
+  # TUs are compiled into the exe either way).
+  add_test(NAME test_cf_check_proof_cli
+    COMMAND ${CMAKE_COMMAND}
+            -DEXE=$<TARGET_FILE:synsat_cfull>
+            -DPHP_CNF=${CMAKE_CURRENT_SOURCE_DIR}/../tests/data/lrat_isa/php65.cnf
+            -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_proof_cli.cmake)
+  set_tests_properties(test_cf_check_proof_cli PROPERTIES TIMEOUT 180)
 endif()

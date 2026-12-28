@@ -30,6 +30,7 @@ endif()
 add_library(cfcert_lib STATIC
   cf_cnf.c
   cf_util.c
+  cf_check_proof.c
   cf_lrup.c
   cf_lrup_binary.c
   cf_lrup_log.c

@@ -42,6 +42,7 @@
 #include "cf_kissat_wrapper.h"
 #include "cf_symmetry.h"
 #include "cf_tempfile.h"
+#include "cf_check_proof.h" /* Phase 12 --check-proof dispatch (cf_cnf.h too) */
 
 /* Injected by CMake for --version (synsat_cfull target only, mirroring
  * cdcl/main.cpp); fallbacks keep cf_main.c buildable standalone. */
@@ -830,6 +831,120 @@ static int cf_run_diagnose(const char* input_path, bool stats_json_requested) {
   return 0;
 }
 
+/* --check-proof standalone mode (main.cpp:2142-2301, Phase 12):
+ * usage/io errors exit 2 with the upstream lines; otherwise the
+ * proof bytes are sniffed and tried through cf_check_proof_dispatch
+ * (DRUP/LRUP text, LRUP binary, Farkas v1/staged), the upstream
+ * JSON verdict prints to stdout, and the exit code is 0 verified /
+ * 1 rejected. No solving happens and solving flags parsed alongside
+ * (--proof output paths, --certified/--require-proof alias, stats)
+ * are ignored, exactly as upstream (its block returns before every
+ * other wiring step; solver_cli.cmake pins the alias being ignored).
+ * The CNF loads through the cfcert CfCnf reader (plain DIMACS with
+ * header, like the checker executables; upstream's read_dimacs also
+ * accepts headerless clause lists -- a documented cfcert-side
+ * divergence, see cf_cnf.h). */
+static int cf_run_check_proof(const char* input_path, const char* proof_path) {
+  uint64_t check_started_ns = cf_now_ns();
+  FILE* cnf_file = NULL;
+  FILE* proof_file = NULL;
+  CfCnf cnf;
+  uint8_t* proof_bytes = NULL;
+  size_t proof_len = 0, proof_cap = 0;
+  CfProofAttempt attempt;
+  double seconds;
+  char* esc_format;
+  char* esc_mode;
+  char* esc_message;
+  int rc = 2;
+
+  if (input_path == NULL || proof_path == NULL) {
+    fprintf(stderr, "usage: synsat --check-proof <cnf> <proof>\n");
+    return 2;
+  }
+#if defined(_WIN32)
+  if (fopen_s(&cnf_file, input_path, "rb") != 0) cnf_file = NULL;
+#else
+  cnf_file = fopen(input_path, "rb");
+#endif
+  if (cnf_file == NULL) {
+    fprintf(stderr, "cannot open CNF: %s\n", input_path);
+    return 2;
+  }
+  if (!cf_cnf_load(cnf_file, &cnf)) {
+    /* cf_read_dimacs reports failure without a reason string (the
+     * cfcert checker mains emit the same generic text). */
+    fprintf(stderr, "cannot read CNF: invalid DIMACS input\n");
+    fclose(cnf_file);
+    return 2;
+  }
+  fclose(cnf_file);
+#if defined(_WIN32)
+  if (fopen_s(&proof_file, proof_path, "rb") != 0) proof_file = NULL;
+#else
+  proof_file = fopen(proof_path, "rb");
+#endif
+  if (proof_file == NULL) {
+    fprintf(stderr, "cannot open proof: %s\n", proof_path);
+    goto done;
+  }
+  for (;;) {
+    size_t got;
+    if (proof_len == proof_cap) {
+      size_t next_cap = proof_cap != 0 ? proof_cap * 2 : 65536;
+      uint8_t* next = (uint8_t*)realloc(proof_bytes, next_cap);
+      if (next == NULL) {
+        fprintf(stderr, "synsat: out of memory\n");
+        fclose(proof_file);
+        goto done;
+      }
+      proof_bytes = next;
+      proof_cap = next_cap;
+    }
+    got = fread(proof_bytes + proof_len, 1, proof_cap - proof_len, proof_file);
+    proof_len += got;
+    if (got == 0) break;
+  }
+  if (ferror(proof_file)) {
+    fprintf(stderr, "cannot read proof: %s\n", proof_path);
+    fclose(proof_file);
+    goto done;
+  }
+  fclose(proof_file);
+
+  cf_proof_attempt_init(&attempt);
+  (void)cf_check_proof_dispatch(&cnf, proof_bytes, proof_len, &attempt);
+  seconds = (double)(cf_now_ns() - check_started_ns) / 1000000000.0;
+  esc_format = cf_diag_json_escape(attempt.format);
+  esc_mode = cf_diag_json_escape(attempt.format);
+  esc_message = cf_diag_json_escape(attempt.message);
+  if (esc_format == NULL || esc_mode == NULL || esc_message == NULL) {
+    free(esc_format);
+    free(esc_mode);
+    free(esc_message);
+    fprintf(stderr, "synsat: out of memory\n");
+    goto done;
+  }
+  printf("{\"ok\":%s,\"refuted\":%s,\"verified\":%s,\"format\":\"%s\","
+         "\"mode\":\"%s\",\"clauses\":%zu,\"lemmas\":%zu,\"deletions\":%zu,"
+         "\"failed_lemma\":%zu,\"failed_line\":%zu,\"checked_lemmas\":%zu,"
+         "\"rat_steps\":%zu,\"seconds\":%g,\"message\":\"%s\"}\n",
+         attempt.ok ? "true" : "false", attempt.refuted ? "true" : "false",
+         attempt.verified ? "true" : "false", esc_format, esc_mode,
+         cf_cnf_clause_count(&cnf), attempt.lemmas, attempt.deletions,
+         attempt.failed_lemma, attempt.failed_line, attempt.checked_lemmas,
+         attempt.rat_steps, seconds, esc_message);
+  fflush(stdout);
+  free(esc_format);
+  free(esc_mode);
+  free(esc_message);
+  rc = attempt.verified ? 0 : 1;
+done:
+  free(proof_bytes);
+  cf_cnf_free(&cnf);
+  return rc;
+}
+
 static const char* cf_bool_str(bool value) { return value ? "true" : "false"; }
 static const char* cf_onoff_str(bool value) { return value ? "on" : "off"; }
 
@@ -852,7 +967,8 @@ static void cf_print_config(const char* input_path, const CfOptions* opt,
                             bool kissat_wrapper, double kwrap_gf2_slice,
                             bool kwrap_gf2_proof, double kwrap_satsuma_slice,
                             double kwrap_feature_slice,
-                            const char* dump_transformed_cnf_path) {
+                            const char* dump_transformed_cnf_path,
+                            bool certified_mode, bool require_proof_mode) {
   const char* reduce_name =
       opt->reduce_policy == CF_RED_LBD          ? "lbd"
       : opt->reduce_policy == CF_RED_SIZE       ? "size"
@@ -1011,10 +1127,11 @@ static void cf_print_config(const char* input_path, const CfOptions* opt,
   printf("proof=%s\n", proof_path != NULL ? proof_path : "");
   printf("lrup=%s\n", lrup_path != NULL ? lrup_path : "");
   printf("lrup_binary=%s\n", cf_bool_str(lrup_binary));
-  printf("certified=false\n");
-  printf("require_proof=false\n");
+  printf("certified=%s\n", cf_bool_str(certified_mode));
+  printf("require_proof=%s\n", cf_bool_str(require_proof_mode));
   printf("trust_tier_required=%s\n",
-         (proof_path != NULL || lrup_path != NULL) ? "proof-backed" : "any");
+         (proof_path != NULL || lrup_path != NULL || certified_mode) ? "proof-backed"
+                                                                      : "any");
   printf("stats=%s\n", cf_bool_str(print_stats));
   printf("stats_json=%s\n", cf_bool_str(print_stats_json));
   printf("phase_timing=%s\n", cf_bool_str(opt->phase_timing != 0));
@@ -1298,8 +1415,13 @@ int main(int argc, char** argv) {
   const char* strategy_arg = NULL;
   bool print_config = false;
   bool diagnose = false; /* --diagnose scout (Phase 9) */
-  bool check_proof_seen = false; /* --check-proof recorded at parse
-                                    time; see dispatch below */
+  bool certified = false;      /* --certified (Phase 12) */
+  bool require_proof = false;  /* --require-proof alias spelling */
+  bool check_proof = false; /* --check-proof standalone mode (Phase 12);
+                               pre-scanned below so its two positional
+                               files are accepted wherever it appears */
+  const char* check_proof_path = NULL; /* second positional in
+                                          --check-proof mode */
   const char* proof_path = NULL; /* --proof FILE (DRUP text) */
   const char* lrup_path = NULL;  /* --lrup/--lrup-binary FILE */
   bool lrup_binary = false;
@@ -1334,6 +1456,11 @@ int main(int argc, char** argv) {
   double kwrap_satsuma_slice = 0.5;
   double kwrap_feature_slice = 2.0;
   bool kwrap_gf2_proof = true;
+
+  /* Pre-scan so --check-proof's two positional files are accepted
+   * wherever the flag appears (main.cpp:1587-1590). */
+  for (int i = 1; i < argc; i++)
+    if (strcmp(argv[i], "--check-proof") == 0) check_proof = true;
 
   for (int i = 1; i < argc; i++) {
     const char* arg = argv[i];
@@ -1455,13 +1582,19 @@ int main(int argc, char** argv) {
       print_config = true;
     } else if (strcmp(arg, "--diagnose") == 0) {
       diagnose = true;
+    } else if (strcmp(arg, "--certified") == 0) {
+      /* main.cpp:1643-1644 */
+      certified = true;
+    } else if (strcmp(arg, "--require-proof") == 0) {
+      /* main.cpp:1645-1647: alias spelling sets certified and records
+       * that the alias spelling was given (reporting only). */
+      certified = true;
+      require_proof = true;
     } else if (strcmp(arg, "--check-proof") == 0) {
-      /* Recorded without acting, so the post-parse dispatch can
-       * reproduce main.cpp's --diagnose refusal message; a
-       * standalone --check-proof keeps the deferred exit-2 there
-       * (the checker dispatch itself is Phase 12). This branch
+      /* main.cpp:1654-1655 (also pre-scanned above); the standalone
+       * dispatch runs after --diagnose handling below. This branch
        * precedes cf_is_deferred_flag in the chain. */
-      check_proof_seen = true;
+      check_proof = true;
     } else if (strcmp(arg, "--stats") == 0) {
       print_stats = true;
     } else if (strcmp(arg, "--stats-json") == 0 || strcmp(arg, "--stats=json") == 0) {
@@ -1699,6 +1832,10 @@ int main(int argc, char** argv) {
       return 2;
     } else if (input_path == NULL) {
       input_path = arg;
+    } else if (check_proof && check_proof_path == NULL) {
+      /* main.cpp:1880-1881: the second positional in --check-proof
+       * mode is the proof file. */
+      check_proof_path = arg;
     } else {
       fprintf(stderr, "only one input file is supported\n");
       return 2;
@@ -1710,22 +1847,26 @@ int main(int argc, char** argv) {
    * requirements, --initial-phases reading, --print-config, proof
    * conflicts/fencing, strategy lanes): the scout ignores all
    * solving flags. --check-proof is the one refused combination
-   * with its own message; standalone --check-proof stays the
-   * deferred exit-2. Deferred families (--competitive*, --cubes*,
-   * --cube-*, --inprocess*, --kissat*, --symmetry, ...) already
-   * exited 2 during parsing above, so combining them with
+   * with its own message. Deferred families (--competitive*,
+   * --cubes*, --cube-*, --inprocess*, --kissat*, --symmetry, ...)
+   * already exited 2 during parsing above, so combining them with
    * --diagnose keeps that documented Phase 5/9-class exit-2 here
    * instead of upstream's scout-and-ignore. */
   if (diagnose) {
-    if (check_proof_seen) {
+    if (check_proof) {
       fprintf(stderr, "--diagnose cannot be combined with --check-proof\n");
       return 2;
     }
     return cf_run_diagnose(input_path, print_stats_json);
   }
-  if (check_proof_seen) {
-    fprintf(stderr, "unsupported in cfull prototype: --check-proof\n");
-    return 2;
+
+  /* --check-proof standalone dispatch (main.cpp:2142-2301): runs
+   * after --diagnose and before --print-config / proof-conflict /
+   * fence wiring (upstream returns from the same point, so a
+   * --print-config or --proof combination is parsed but inert in
+   * this mode). Deferred flags already exited 2 at parse time. */
+  if (check_proof) {
+    return cf_run_check_proof(input_path, check_proof_path);
   }
 
   /* --kissat-wrapper slice budgets (main.cpp:2088-2101): env read
@@ -1787,14 +1928,15 @@ int main(int argc, char** argv) {
 
   if (print_config) {
     /* Transform-fence preview (main.cpp:2341-2350): a proof file
-     * request fences the sequential transform off (--certified and
-     * --cube-lrup are deferred exit-2 in cfull, so they cannot
+     * request or --certified fences the sequential transform off
+     * (--cube-lrup stays deferred exit-2 in cfull, so it cannot
      * contribute here). */
-    bool symmetry_preview = symmetry && proof_path == NULL && lrup_path == NULL;
+    bool symmetry_preview =
+        symmetry && proof_path == NULL && lrup_path == NULL && !certified;
     bool feature_transform_preview =
-        feature_transform && proof_path == NULL && lrup_path == NULL;
+        feature_transform && proof_path == NULL && lrup_path == NULL && !certified;
     bool binary_factor_preview =
-        binary_factor && proof_path == NULL && lrup_path == NULL;
+        binary_factor && proof_path == NULL && lrup_path == NULL && !certified;
     cf_print_config(input_path, &opt, initial_phases_path, time_limit, print_stats,
                     print_stats_json, no_model, progress_override, strategy_arg, argv[0],
                     proof_path, lrup_path, lrup_binary, feature_transform_preview,
@@ -1802,7 +1944,7 @@ int main(int argc, char** argv) {
                     binary_factor_gate, diagnose, symmetry_preview, satsuma_path,
                     kissat_path, symmetry_limit, kissat_wrapper, kwrap_gf2_slice,
                     kwrap_gf2_proof, kwrap_satsuma_slice, kwrap_feature_slice,
-                    dump_transformed_cnf_path);
+                    dump_transformed_cnf_path, certified, require_proof);
     free(initial_phases);
     return 0;
   }
@@ -1903,38 +2045,49 @@ int main(int argc, char** argv) {
     return 2;
   }
 
-  /* Proof-backed fencing (main.cpp:2606-2688): --feature-transform
+  /* Proof-backed fencing (main.cpp:2658-2694): --feature-transform
    * and --binary-factor are unverified sequential transforms, so a
-   * --proof/--lrup/--lrup-binary request fences each off and
-   * proof-solves the original CNF instead of refusing. --xor-gauss
-   * is deliberately NOT fenced (its builders self-certify; the
-   * --proof refusal above is its only proof fence), so with both
-   * --xor-gauss and --feature-transform under --lrup the feature
-   * stage is fenced while the xor stage still runs.
-   * (--cube-lrup and --certified also participate in cdcl; both are
-   * deferred exit-2 in cfull.) --shrink on/off does not interact: it
-   * applies inside whichever solver runs, exactly as in cdcl. */
-  if (feature_transform && (proof_path != NULL || lrup_path != NULL)) {
-    feature_transform = false;
-    fprintf(stderr,
-            "c proof-backed: --feature-transform fenced off (no proof "
-            "against the original clauses); solving with proof-recording CDCL\n");
-  }
-  if (binary_factor && (proof_path != NULL || lrup_path != NULL)) {
-    binary_factor = false;
-    fprintf(stderr,
-            "c proof-backed: --binary-factor fenced off (no proof "
-            "against the original clauses); solving with proof-recording CDCL\n");
-  }
-  /* Sequential --symmetry fence (main.cpp:2689-2693): the satsuma
-   * rewrite adds clauses with no proof against the original, so a
-   * proof request fences the sequential shape off (the competitive
-   * satsuma-lane shape is Phase 11; --competitive stays deferred). */
-  if (symmetry && (proof_path != NULL || lrup_path != NULL)) {
-    symmetry = false;
-    fprintf(stderr,
-            "c proof-backed: --symmetry (sequential) fenced off (no proof "
-            "against the original clauses); solving with proof-recording CDCL\n");
+   * --proof/--lrup/--lrup-binary request OR --certified fences each
+   * off and proof-solves the original CNF instead of refusing (the
+   * stderr prefix is "c certified: " under --certified, else
+   * "c proof-backed: "). --xor-gauss is deliberately NOT fenced
+   * (its builders self-certify; the --proof refusal above is its
+   * only proof fence), so with both --xor-gauss and
+   * --feature-transform under --lrup/--certified the feature stage
+   * is fenced while the xor stage still runs. (--cube-lrup also
+   * participates in cdcl; it stays deferred exit-2 in cfull.)
+   * --shrink on/off does not interact: it applies inside whichever
+   * solver runs, exactly as in cdcl. */
+  {
+    const char* fence_prefix = certified ? "c certified: " : "c proof-backed: ";
+    if (feature_transform &&
+        (proof_path != NULL || lrup_path != NULL || certified)) {
+      feature_transform = false;
+      fprintf(stderr,
+              "%s--feature-transform fenced off (no proof "
+              "against the original clauses); solving with proof-recording CDCL\n",
+              fence_prefix);
+    }
+    if (binary_factor &&
+        (proof_path != NULL || lrup_path != NULL || certified)) {
+      binary_factor = false;
+      fprintf(stderr,
+              "%s--binary-factor fenced off (no proof "
+              "against the original clauses); solving with proof-recording CDCL\n",
+              fence_prefix);
+    }
+    /* Sequential --symmetry fence (main.cpp:2689-2693): the satsuma
+     * rewrite adds clauses with no proof against the original, so a
+     * proof request or --certified fences the sequential shape off
+     * (the competitive satsuma-lane shape is Phase 11;
+     * --competitive stays deferred). */
+    if (symmetry && (proof_path != NULL || lrup_path != NULL || certified)) {
+      symmetry = false;
+      fprintf(stderr,
+              "%s--symmetry (sequential) fenced off (no proof "
+              "against the original clauses); solving with proof-recording CDCL\n",
+              fence_prefix);
+    }
   }
 
   /* Sequential --symmetry (main.cpp:2743-2859): run satsuma fix on
@@ -2056,10 +2209,13 @@ int main(int argc, char** argv) {
   /* Proof recording setup (main.cpp configure_proof, :3157-3172),
    * before any clause is added: LRUP is pre-clause only, DRUP refuses
    * an incomplete log (impossible on this fresh solver), and proof
-   * timing is enabled whenever recording is. --certified/
-   * --require-proof stay deferred exit-2 at parse time, so no
-   * file-less internal recording path exists here. */
-  bool proof_recording_enabled = proof_path != NULL || lrup_path != NULL;
+   * timing is enabled whenever recording is. Under --certified with
+   * no proof file, internal DRUP recording is enabled and never
+   * written out (upstream :3159-3164: set_proof_enabled is on when
+   * no LRUP file was requested and a DRUP file or --certified is
+   * present), so the verdict tier can be proof-backed file-lessly. */
+  bool proof_recording_enabled =
+      proof_path != NULL || lrup_path != NULL || certified;
   const char* proof_output_path = proof_path != NULL ? proof_path : lrup_path;
   if (lrup_path != NULL) {
     CfStatus pst = cf_enable_lrup(solver);
@@ -2071,7 +2227,7 @@ int main(int argc, char** argv) {
       free(initial_phases);
       return 2;
     }
-  } else if (proof_path != NULL) {
+  } else if (proof_path != NULL || certified) {
     if (cf_set_proof_enabled(solver, true) != CF_OK) {
       fprintf(stderr,
               "synsat: cannot enable DRUP after learning or inprocessing "
@@ -2348,7 +2504,12 @@ int main(int argc, char** argv) {
     if (parsed) {
       int kwrap_result = CF_RESULT_UNKNOWN;
       bool kwrap_done = false;
-      const bool proof_backed_required = proof_path != NULL || lrup_path != NULL;
+      /* proof_backed_required (main.cpp:2781): a proof file request
+       * or --certified; unverified slice UNSAT verdicts are then
+       * discarded (never accepted) and the plain fallback below
+       * re-solves with proof recording. */
+      const bool proof_backed_required =
+          proof_path != NULL || lrup_path != NULL || certified;
       CfProgress kwrap_progress;
       bool kwrap_progress_enabled = false;
       const char* kwrap_progress_source = NULL;
@@ -3129,7 +3290,7 @@ int main(int argc, char** argv) {
                  xor_result.inconsistent ? 1 : 0, gauss_seconds);
           fflush(stdout);
           if (xor_result.inconsistent) {
-            if (lrup_path != NULL && xor_result.prim_inconsistent) {
+            if ((lrup_path != NULL || certified) && xor_result.prim_inconsistent) {
               uint64_t proof_started_ns = cf_now_ns();
               bool built_ok = cf_build_xor_gauss_prim_proof(
                   &transform_original, NULL, &xor_prim_result);
@@ -3154,8 +3315,8 @@ int main(int argc, char** argv) {
                   fflush(stdout);
                 }
               }
-            } else if (lrup_path != NULL && !xor_result.prim_inconsistent &&
-                       !lrup_binary) {
+            } else if ((lrup_path != NULL || certified) &&
+                       !xor_result.prim_inconsistent && !lrup_binary) {
               uint64_t proof_started_ns = cf_now_ns();
               bool built_ok = cf_build_xor_gauss_super_proof(
                   &transform_original, NULL, declared_variables,
@@ -3181,18 +3342,19 @@ int main(int argc, char** argv) {
                   fflush(stdout);
                 }
               }
-            } else if (lrup_path == NULL && symmetry_applied) {
+            } else if (lrup_path == NULL && !certified && symmetry_applied) {
               /* Tier-C is bound to the original CNF; with a symmetry
                * rewrite the cnf here is not the original, so the
                * unverified accept stands with no tierc line
                * (main.cpp:3939-3971). */
               xor_refuted = true;
               gauss_handled = true;
-            } else if (lrup_path == NULL) {
-              /* No proof file: Tier-C producer + checker gate
-               * (main.cpp:3928-3972). --certified stays deferred
-               * exit-2, so the certified disjuncts are unreachable
-               * here exactly as in the fenced transforms. */
+            } else if (lrup_path == NULL && !certified) {
+              /* No proof file and no --certified: Tier-C producer +
+               * checker gate (main.cpp:3928-3972). Under --certified
+               * the builder branches above own this case (falling
+               * through to the proof-recording solve on failure),
+               * exactly as upstream. */
               bool tierc_proved = false;
               uint64_t tierc_started_ns = cf_now_ns();
               bool built_ok = cf_build_gf2_tierc_certificate(
@@ -4064,6 +4226,24 @@ int main(int argc, char** argv) {
     trust_tier = (no_model || model_truncated || !model_emitted) ? "unverified" : "proof-backed";
   else trust_tier = (proof_recorded || xor_tierc_bound) ? "proof-backed" : "unverified";
 
+  /* Demote guard (main.cpp:5007-5022, R4a): under --certified/
+   * --require-proof an UNSAT verdict is emitted only with a
+   * proof-backed tier; otherwise demote to UNKNOWN (exit 0, no
+   * proof file written) rather than emitting an unverified UNSAT.
+   * SAT and UNKNOWN verdicts are untouched (SAT --no-model stays
+   * unverified exit 10 by design). */
+  bool require_proof_demoted = false;
+  if (certified && result == CF_RESULT_UNSAT &&
+      strcmp(trust_tier, "proof-backed") != 0) {
+    result = CF_RESULT_UNKNOWN;
+    trust_tier = "unknown";
+    proof_recorded = false;
+    require_proof_demoted = true;
+    fprintf(stderr,
+            "c proof-backed-required: UNSAT without proof-backed tier; "
+            "reporting UNKNOWN\n");
+  }
+
   /* ---- stdout verdict ---- */
   if (strcmp(trust_tier, "unverified") == 0) {
     if (result == CF_RESULT_SAT && no_model) {
@@ -4442,11 +4622,14 @@ int main(int argc, char** argv) {
       fprintf(stderr, ",\"formula_id_original\":\"%s\"", formula_id_original);
       fprintf(stderr, ",\"formula_id_solved\":\"%s\"", formula_id_solved);
       fprintf(stderr, ",\"transform_applied\":%s", transform_applied ? "true" : "false");
-      fprintf(stderr, ",\"certified\":false,\"require_proof\":false");
+      fprintf(stderr, ",\"certified\":%s,\"require_proof\":%s",
+              certified ? "true" : "false", require_proof ? "true" : "false");
       fprintf(stderr, ",\"proof_recorded\":%s,\"proof_emitted\":%s",
               proof_recorded ? "true" : "false", proof_emitted ? "true" : "false");
       fprintf(stderr, ",\"model_emitted\":%s,\"model_truncated\":%s",
               model_emitted ? "true" : "false", model_truncated ? "true" : "false");
+      if (require_proof_demoted)
+        fprintf(stderr, ",\"require_proof_demoted\":true");
       if (input_path != NULL) {
         JNUM("enc_vars", (uint64_t)effective_declared);
         JNUM("enc_clauses", parse_ctx.enc_clauses);
