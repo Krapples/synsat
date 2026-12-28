@@ -899,6 +899,14 @@ if(Python3_Interpreter_FOUND)
     COMMAND "${Python3_EXECUTABLE}" ${CMAKE_CURRENT_SOURCE_DIR}/tools/gen_surfaces.py
             --root ${CMAKE_CURRENT_SOURCE_DIR} --check)
   set_tests_properties(test_gen_surfaces PROPERTIES TIMEOUT 60 LABELS synsat)
+  if(_synsat_cli_solver_target)
+    add_test(NAME test_counter_budgets
+      COMMAND "${Python3_EXECUTABLE}" ${CMAKE_CURRENT_SOURCE_DIR}/tools/counter_budgets.py
+              --exe $<TARGET_FILE:${_synsat_cli_solver_target}>
+              --budgets ${CMAKE_CURRENT_SOURCE_DIR}/tools/counter_budgets.json
+              --repeat 2 --timeout 30)
+    set_tests_properties(test_counter_budgets PROPERTIES TIMEOUT 60 LABELS synsat)
+  endif()
 endif()
 foreach(test
     test_aiger_export
