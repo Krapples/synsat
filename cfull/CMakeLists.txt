@@ -51,6 +51,7 @@ endif()
 add_library(cfull_lib STATIC
   cf_propagate.c
   cf_solver.c
+  cf_inprocess.c
   cf_binary_factor.c
   cf_feature_transform.c
   cf_xor_gauss.c
@@ -301,6 +302,17 @@ if(BUILD_TESTING)
     INTERPROCEDURAL_OPTIMIZATION OFF
   )
   add_test(NAME test_cf_diagnose COMMAND test_cf_diagnose)
+  # Phase 9 inprocessing lanes (intent transliterated from
+  # tests/test_incremental_solver.cpp elimination_guards /
+  # eliminate_per_round_cap / compare_with_enumeration; see the
+  # test file header for the not-ported list).
+  add_executable(test_cf_inprocess tests/test_cf_inprocess.c)
+  target_include_directories(test_cf_inprocess PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../cfcert)
+  target_link_libraries(test_cf_inprocess PRIVATE cfull_lib)
+  set_target_properties(test_cf_inprocess PROPERTIES
+    INTERPROCEDURAL_OPTIMIZATION OFF
+  )
+  add_test(NAME test_cf_inprocess COMMAND test_cf_inprocess)
   # CLI proof gate against the CF checker executables. Root build only:
   # drup_check_cf/lrup_check_cf are defined by cfcert/, added after
   # cfull/ in the root build (generator expressions resolve then);

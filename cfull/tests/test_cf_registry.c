@@ -11,7 +11,7 @@
  * 100-column wrap, the three stage-1 flags absent from --help text).
  * Byte-identity of --help against the C++ solver is verified outside
  * CTest (captured oracle diff; see the Phase 2b report). The extra
- * c_status field pins cf_main.c's accepted/deferred split (57/36). */
+ * c_status field pins cf_main.c's accepted/deferred split (67/26). */
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -161,8 +161,38 @@ static void test_name_inventory(void) {
           "registry names differ from the parser inventory at %zu: %s vs %s",
           i, got[i], kExpectedNames[i]);
   /* cf_main.c accepted/deferred split pinned by the registry status. */
-  CHECK(accepted == 57, "accepted count %d != 57", accepted);
-  CHECK(deferred == 36, "deferred count %d != 36", deferred);
+  CHECK(accepted == 67, "accepted count %d != 67", accepted);
+  CHECK(deferred == 26, "deferred count %d != 26", deferred);
+  CHECK(cf_registry_find("--inprocess") != NULL &&
+            cf_registry_find("--inprocess")->status == CF_OPT_ACCEPTED,
+        "--inprocess accepted (Phase 9)");
+  CHECK(cf_registry_find("--inprocess-interval") != NULL &&
+            cf_registry_find("--inprocess-interval")->status == CF_OPT_ACCEPTED,
+        "--inprocess-interval accepted (Phase 9)");
+  CHECK(cf_registry_find("--inprocess-anytime") != NULL &&
+            cf_registry_find("--inprocess-anytime")->status == CF_OPT_ACCEPTED,
+        "--inprocess-anytime accepted (Phase 9)");
+  CHECK(cf_registry_find("--probe") != NULL &&
+            cf_registry_find("--probe")->status == CF_OPT_ACCEPTED,
+        "--probe accepted (Phase 9)");
+  CHECK(cf_registry_find("--vivify") != NULL &&
+            cf_registry_find("--vivify")->status == CF_OPT_ACCEPTED,
+        "--vivify accepted (Phase 9)");
+  CHECK(cf_registry_find("--subsume") != NULL &&
+            cf_registry_find("--subsume")->status == CF_OPT_ACCEPTED,
+        "--subsume accepted (Phase 9)");
+  CHECK(cf_registry_find("--eliminate") != NULL &&
+            cf_registry_find("--eliminate")->status == CF_OPT_ACCEPTED,
+        "--eliminate accepted (Phase 9)");
+  CHECK(cf_registry_find("--eliminate-per-round") != NULL &&
+            cf_registry_find("--eliminate-per-round")->status == CF_OPT_ACCEPTED,
+        "--eliminate-per-round accepted (Phase 9)");
+  CHECK(cf_registry_find("--substitute") != NULL &&
+            cf_registry_find("--substitute")->status == CF_OPT_ACCEPTED,
+        "--substitute accepted (Phase 9)");
+  CHECK(cf_registry_find("--stall-inprocess") != NULL &&
+            cf_registry_find("--stall-inprocess")->status == CF_OPT_ACCEPTED,
+        "--stall-inprocess accepted (Phase 9)");
   CHECK(cf_registry_find("--diagnose") != NULL &&
             cf_registry_find("--diagnose")->status == CF_OPT_ACCEPTED,
         "--diagnose accepted (Phase 9)");

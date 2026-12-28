@@ -22,6 +22,17 @@ typedef struct {
   uint64_t max_scans;
 } CfBinaryStrengtheningLimits;
 
+/* Inprocessing lanes (cdcl InprocessOptions, synsat.hpp:313-336).
+ * All off by default (library and CLI); eliminate_per_round 0 = uncapped. */
+typedef struct {
+  int probe;
+  int vivify;
+  int subsume;
+  int eliminate;
+  int substitute;
+  uint64_t eliminate_per_round;
+} CfInprocessOptions;
+
 typedef struct {
   CfReducePolicy reduce_policy;
   CfRestartPolicy restart_policy;
@@ -48,6 +59,15 @@ typedef struct {
   uint64_t conflict_limit;
   uint64_t propagation_limit;
   int phase_timing;
+  /* Inprocessing (Phase 9; cdcl synsat.hpp:1021-1038 setters via
+   * main.cpp configure()): lanes all off by default, matching
+   * InprocessOptions{} and the CLI defaults. inprocess_interval 0 =
+   * solver default 4000 (the setter is called only when nonzero,
+   * exactly as main.cpp does); anytime/stall default off. */
+  CfInprocessOptions inprocess;
+  uint64_t inprocess_interval;
+  int inprocess_anytime;
+  int stall_inprocess;
 } CfOptions;
 
 /* Library defaults (Solver member initializers / synsat.hpp). */
@@ -80,6 +100,15 @@ static inline CfOptions cf_options_library_default(void) {
   o.conflict_limit = 0;
   o.propagation_limit = 0;
   o.phase_timing = 0;
+  o.inprocess.probe = 0;
+  o.inprocess.vivify = 0;
+  o.inprocess.subsume = 0;
+  o.inprocess.eliminate = 0;
+  o.inprocess.substitute = 0;
+  o.inprocess.eliminate_per_round = 0;
+  o.inprocess_interval = 0;
+  o.inprocess_anytime = 0;
+  o.stall_inprocess = 0;
   return o;
 }
 

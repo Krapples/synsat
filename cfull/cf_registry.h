@@ -9,11 +9,12 @@
  * mechanically from the C++ registry; the hand-written parser
  * in cf_main.c remains authoritative for parsing, and the
  * extra c_status field records cf_main.c's current
- * accepted/deferred split (57 accepted incl. --strategy for
+ * accepted/deferred split (67 accepted incl. --strategy for
  * the values "cdcl"/"binary-factor"/"feature-transform"/"xor-gauss"
  * only, --proof/--lrup/--lrup-binary since Phase 5 and
  * --binary-factor flags, --feature-transform and --xor-gauss since
- * Phase 9, --diagnose since Phase 9, 36 deferred exit-2).
+ * Phase 9, --diagnose since Phase 9, the ten --inprocess* lane
+ * flags since Phase 9, 26 deferred exit-2).
  * "--stats=json"
  * is an alias spelling of --stats-json, not a separate entry
  * (same convention as the C++ table).
@@ -531,7 +532,7 @@ static const CfOption cf_registry_table[CF_REGISTRY_COUNT] = {
         43,
         "",
         "",
-        -1, CF_OPT_DEFERRED},
+        -1, CF_OPT_ACCEPTED},
     {
         "--seed", CF_ARG_UNSIGNED,
         "N",
@@ -571,7 +572,7 @@ static const CfOption cf_registry_table[CF_REGISTRY_COUNT] = {
         47,
         "",
         "",
-        -1, CF_OPT_DEFERRED},
+        -1, CF_OPT_ACCEPTED},
     {
         "--time-limit", CF_ARG_POSITIVE_SECONDS,
         "S",
@@ -910,7 +911,7 @@ static const CfOption cf_registry_table[CF_REGISTRY_COUNT] = {
         9,
         "",
         "",
-        -1, CF_OPT_DEFERRED},
+        -1, CF_OPT_ACCEPTED},
     {
         "--inprocess-interval", CF_ARG_UNSIGNED,
         "N",
@@ -920,7 +921,7 @@ static const CfOption cf_registry_table[CF_REGISTRY_COUNT] = {
         10,
         "",
         "",
-        -1, CF_OPT_DEFERRED},
+        -1, CF_OPT_ACCEPTED},
     {
         "--probe", CF_ARG_NONE,
         "",
@@ -930,7 +931,7 @@ static const CfOption cf_registry_table[CF_REGISTRY_COUNT] = {
         11,
         "",
         "",
-        -1, CF_OPT_DEFERRED},
+        -1, CF_OPT_ACCEPTED},
     {
         "--vivify", CF_ARG_NONE,
         "",
@@ -940,7 +941,7 @@ static const CfOption cf_registry_table[CF_REGISTRY_COUNT] = {
         12,
         "",
         "",
-        -1, CF_OPT_DEFERRED},
+        -1, CF_OPT_ACCEPTED},
     {
         "--subsume", CF_ARG_NONE,
         "",
@@ -950,7 +951,7 @@ static const CfOption cf_registry_table[CF_REGISTRY_COUNT] = {
         13,
         "",
         "",
-        -1, CF_OPT_DEFERRED},
+        -1, CF_OPT_ACCEPTED},
     {
         "--eliminate-per-round", CF_ARG_UNSIGNED,
         "N",
@@ -960,7 +961,7 @@ static const CfOption cf_registry_table[CF_REGISTRY_COUNT] = {
         15,
         "",
         "",
-        -1, CF_OPT_DEFERRED},
+        -1, CF_OPT_ACCEPTED},
     {
         "--eliminate", CF_ARG_NONE,
         "",
@@ -970,7 +971,7 @@ static const CfOption cf_registry_table[CF_REGISTRY_COUNT] = {
         14,
         "",
         "",
-        -1, CF_OPT_DEFERRED},
+        -1, CF_OPT_ACCEPTED},
     {
         "--substitute", CF_ARG_NONE,
         "",
@@ -980,7 +981,7 @@ static const CfOption cf_registry_table[CF_REGISTRY_COUNT] = {
         16,
         "",
         "",
-        -1, CF_OPT_DEFERRED},
+        -1, CF_OPT_ACCEPTED},
     {
         "--no-substitute", CF_ARG_NONE,
         "",

@@ -6,8 +6,9 @@
  * mode switching + legacy/Kissat rephase (walking), glue/Luby/geometric/dynamic restarts,
  * blocking literals, phase timers. Proof recording (Phase 5: DRUP steps +
  * chunked LRUP log via cfcert cf_lrup_log, poison-guarded enablement,
- * assumption lemmas, proof_record_ns) is present; inprocess/xor/
- * competitive are absent (flags rejected in cf_main).
+ * assumption lemmas, proof_record_ns) is present; inprocessing lanes
+ * (Phase 9, cf_inprocess.c) are present; xor/competitive transforms
+ * live in their own TUs (rejected flags stay rejected in cf_main).
  *
  * CONCURRENCY CONTRACT (cfull-contract item D, 2026-12-27): cfull_lib does
  * NOT support simultaneous independent solves within one process. A single
@@ -449,6 +450,62 @@ typedef struct CfSolver {
   CfI64Vec root_unit_hints;
   CfIntVec root_false_scratch;  /* root-falsified literals of add_clause */
   CfI64Vec gc_compact_refs;     /* GC scratch, parallel compacted lrup_refs */
+
+  /* Inprocessing state (Phase 9; cdcl synsat.hpp:1021-1069 fields +
+   * occ CSR 882-887). All-zero from cf_new except inprocess_interval
+   * (4000, set there); frozen/eliminated grow with ensure_variable.
+   * The lanes live in cf_inprocess.c and drive this state through the
+   * cf_ip_* hooks below plus direct field access (the struct is the
+   * internal solver layout, as in synsat.hpp). */
+  CfInprocessOptions inprocess;
+  bool preprocessed;
+  bool inprocessing_active; /* analyze must not bump while set */
+  bool binary_deleted;      /* a deleted binary clause still watches */
+  uint64_t next_inprocess_at;
+  uint64_t inprocess_interval;
+  bool stall_inprocess;
+  uint64_t next_stall_sample_at;
+  uint64_t stall_sample_conflicts;
+  uint64_t stall_sample_time_ns;
+  double stall_ema_rate;
+  bool stall_ema_valid;
+  uint64_t stall_last_inprocess_conflicts;
+  uint64_t stall_seen_inprocess_round;
+  bool inprocess_anytime;
+  uint64_t inprocess_round;
+  uint64_t eliminate_round;
+  uint64_t search_propagations_mark;
+  size_t probe_cursor;
+  CfU8Vec frozen;
+  CfU8Vec eliminated;
+  CfIntVec extension;        /* witness + clause literals per entry */
+  CfU64Vec extension_starts; /* start index of each entry in extension */
+  CfU32Vec inprocess_mark;
+  uint32_t inprocess_stamp;
+  CfU32Vec vivify_seen;
+  uint32_t vivify_stamp;
+  CfIntVec vivify_stack;
+  CfU32Vec root_locked_seen;
+  uint32_t root_locked_stamp;
+  CfU32Vec subsume_locked_seen;
+  uint32_t subsume_locked_stamp;
+  uint64_t inprocess_clause_version;
+  uint64_t root_simplify_version;
+  size_t root_simplify_trail_size;
+  size_t root_simplify_clause_count;
+  uint64_t root_simplify_conflicts;
+  bool root_simplify_completed;
+  size_t subsume_cursor;
+  CfIntVec elim_fail_bound;
+  CfIntVec elim_fail_occ;
+  /* P2 CSR occurrence cache over literal_index (attach hook appends;
+   * invalidated on segment overflow, >1/4 growth, or GC remap). */
+  CfU32Vec occ_offsets;
+  CfU32Vec occ_counts;
+  CfU32Vec occ_caps;
+  CfIntVec occ_entries;
+  bool occ_cache_valid;
+  uint64_t occ_appended_since_build;
 } CfSolver;
 
 /* lifecycle */
@@ -631,6 +688,41 @@ CfStatus cf_add_lrup_weakening(CfSolver* s, const int32_t* clause, size_t n,
  * CF_KMAX_VARIABLE, NULL input with n > 0). */
 CfStatus cf_import_clause(CfSolver* s, const int32_t* input, size_t n,
                           uint64_t* out_addition);
+
+/* ---- Inprocessing internal hooks (Phase 9; cdcl inprocess.cpp) ----
+ * The lanes in cf_inprocess.c run at decision level 0 through these
+ * recording-aware paths: derived clauses are added then deleted
+ * (add-then-delete discipline), never edited in place, so LRUP logs
+ * stay checker-valid and watch/reason references never dangle.
+ * DRUP recording (proof_enabled) disables inprocessing (the lanes
+ * check cf_inprocessing_enabled); LRUP keeps it. Failures set the
+ * sticky terminal_error and return false/-1: no verdict is produced
+ * from a broken round. */
+int32_t cf_propagate_now(CfSolver* s);
+bool cf_ip_propagate_root(CfSolver* s);
+bool cf_ip_analyze(CfSolver* s, int32_t conflict_clause, CfIntVec* learned,
+                   int32_t* backtrack_level, int32_t* lbd);
+bool cf_ip_record_lrup(CfSolver* s, const int32_t* lemma, size_t n_lemma,
+                       const int32_t* falsified, size_t n_falsified,
+                       int64_t conflict_ref, bool learned, int64_t* out_ref);
+bool cf_ip_record_lrup_conflict(CfSolver* s, int32_t clause_id);
+bool cf_ip_record_lrup_deletion(CfSolver* s, int32_t clause_id);
+bool cf_ip_lrup_ref(CfSolver* s, int32_t clause_id, int64_t* out_ref);
+/* Log a lemma with explicit hints (subsume/eliminate/substitute
+ * resolvents and equivalence binaries); returns the negative 1-based
+ * addition reference, or 0 on failure (terminal_error set). */
+int64_t cf_ip_lrup_add(CfSolver* s, const int32_t* lemma, size_t n_lemma,
+                       const int64_t* hints, size_t n_hints);
+/* add_derived_clause: poison-counts unrecorded derived clauses, then
+ * attaches (learned counted by the attach then un-counted here, as
+ * in cdcl). Returns the clause id or -1 on failure. */
+int32_t cf_ip_add_derived(CfSolver* s, const int32_t* literals, size_t n,
+                          bool learned, int32_t lbd, int64_t proof_ref);
+bool cf_ip_delete_clause(CfSolver* s, int32_t clause_id);
+void cf_ip_prune_deleted_binary(CfSolver* s);
+CfStatus cf_ip_maybe_gc(CfSolver* s);
+void cf_ip_remove_heap_entry(CfSolver* s, int32_t variable);
+bool cf_ip_var_eliminated(const CfSolver* s, int32_t variable /*1-based*/);
 
 /* Test hooks (owned-API propagate oracle scenarios, plan 3.6.1). */
 int32_t cf_propagate_now(CfSolver* s);

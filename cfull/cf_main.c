@@ -938,20 +938,26 @@ static void cf_print_config(const char* input_path, const CfOptions* opt,
   printf("mode_focused_vmtf=%s\n", cf_bool_str(opt->mode_focused_vmtf != 0));
   printf("mode_stable_only=%s\n", cf_bool_str(opt->mode_stable_only != 0));
   printf("rephase_kissat=%s\n", cf_bool_str(opt->rephase_kissat != 0));
-  printf("inprocess=off\n");
-  printf("inprocess_probe=false\n");
-  printf("inprocess_vivify=false\n");
-  printf("inprocess_subsume=false\n");
-  printf("inprocess_eliminate=false\n");
-  printf("inprocess_substitute=false\n");
-  printf("eliminate_per_round=0\n");
-  printf("inprocess_interval=0\n");
-  printf("inprocess_anytime=false\n");
+  {
+    int any_inprocess = opt->inprocess.probe || opt->inprocess.vivify ||
+                        opt->inprocess.subsume || opt->inprocess.eliminate ||
+                        opt->inprocess.substitute;
+    printf("inprocess=%s\n", cf_onoff_str(any_inprocess != 0));
+  }
+  printf("inprocess_probe=%s\n", cf_bool_str(opt->inprocess.probe != 0));
+  printf("inprocess_vivify=%s\n", cf_bool_str(opt->inprocess.vivify != 0));
+  printf("inprocess_subsume=%s\n", cf_bool_str(opt->inprocess.subsume != 0));
+  printf("inprocess_eliminate=%s\n", cf_bool_str(opt->inprocess.eliminate != 0));
+  printf("inprocess_substitute=%s\n", cf_bool_str(opt->inprocess.substitute != 0));
+  printf("eliminate_per_round=%llu\n",
+         (unsigned long long)opt->inprocess.eliminate_per_round);
+  printf("inprocess_interval=%llu\n", (unsigned long long)opt->inprocess_interval);
+  printf("inprocess_anytime=%s\n", cf_bool_str(opt->inprocess_anytime != 0));
   printf("seed=%llu\n", (unsigned long long)opt->seed);
   printf("conflict_limit=%llu\n", (unsigned long long)opt->conflict_limit);
   printf("cold_restart_interval=%llu\n",
          (unsigned long long)opt->cold_restart_interval);
-  printf("stall_inprocess=false\n");
+  printf("stall_inprocess=%s\n", cf_bool_str(opt->stall_inprocess != 0));
   snprintf(double_buf, sizeof(double_buf), "%.15g", time_limit);
   printf("time_limit=%s\n", double_buf);
   printf("symmetry=false\n");
@@ -1256,8 +1262,7 @@ static bool cf_is_deferred_flag(const char* arg) {
    * --cube-foo): preserved verbatim so such spellings keep the exact
    * "unsupported in cfull prototype: <flag>" exit-2 behavior. */
   static const char* const prefixes[] = {
-      "--competitive", "--cube-", "--cubes", "--inprocess", "--kissat",
-      "--binary-factor"};
+      "--competitive", "--cube-", "--cubes", "--kissat", "--binary-factor"};
   for (size_t i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); i++) {
     size_t n = strlen(prefixes[i]);
     if (strncmp(arg, prefixes[i], n) == 0 && arg[n] != '\0') return true;
@@ -1582,10 +1587,47 @@ int main(int argc, char** argv) {
         return 2;
       }
       strategy_arg = v;
-    } else if (strcmp(arg, "--no-probe") == 0 || strcmp(arg, "--no-vivify") == 0 ||
-               strcmp(arg, "--no-subsume") == 0 || strcmp(arg, "--no-eliminate") == 0 ||
-               strcmp(arg, "--no-substitute") == 0) {
-      /* disabling inprocess techniques: already off, accept as no-op */
+    } else if (strcmp(arg, "--inprocess") == 0) {
+      /* main.cpp:1810-1811: probe+vivify+subsume+eliminate (not
+       * substitute, which has its own flag). */
+      opt.inprocess.probe = 1;
+      opt.inprocess.vivify = 1;
+      opt.inprocess.subsume = 1;
+      opt.inprocess.eliminate = 1;
+    } else if (strcmp(arg, "--inprocess-interval") == 0) {
+      int rc;
+      if (i + 1 >= argc) { fprintf(stderr, "unknown option: %s\n", arg); return 2; }
+      rc = cf_need_value(argc, argv, &i, arg, &opt.inprocess_interval);
+      if (rc) return rc;
+    } else if (strcmp(arg, "--inprocess-anytime") == 0) {
+      opt.inprocess_anytime = 1;
+    } else if (strcmp(arg, "--stall-inprocess") == 0) {
+      opt.stall_inprocess = 1;
+    } else if (strcmp(arg, "--probe") == 0) {
+      opt.inprocess.probe = 1;
+    } else if (strcmp(arg, "--vivify") == 0) {
+      opt.inprocess.vivify = 1;
+    } else if (strcmp(arg, "--subsume") == 0) {
+      opt.inprocess.subsume = 1;
+    } else if (strcmp(arg, "--eliminate") == 0) {
+      opt.inprocess.eliminate = 1;
+    } else if (strcmp(arg, "--eliminate-per-round") == 0) {
+      int rc;
+      if (i + 1 >= argc) { fprintf(stderr, "unknown option: %s\n", arg); return 2; }
+      rc = cf_need_value(argc, argv, &i, arg, &opt.inprocess.eliminate_per_round);
+      if (rc) return rc;
+    } else if (strcmp(arg, "--substitute") == 0) {
+      opt.inprocess.substitute = 1;
+    } else if (strcmp(arg, "--no-probe") == 0) {
+      opt.inprocess.probe = 0;
+    } else if (strcmp(arg, "--no-vivify") == 0) {
+      opt.inprocess.vivify = 0;
+    } else if (strcmp(arg, "--no-subsume") == 0) {
+      opt.inprocess.subsume = 0;
+    } else if (strcmp(arg, "--no-eliminate") == 0) {
+      opt.inprocess.eliminate = 0;
+    } else if (strcmp(arg, "--no-substitute") == 0) {
+      opt.inprocess.substitute = 0;
     } else if (cf_is_deferred_flag(arg)) {
       fprintf(stderr, "unsupported in cfull prototype: %s\n", arg);
       return 2;
@@ -2916,6 +2958,30 @@ int main(int argc, char** argv) {
               lp_guide_status, lp_guide_reason, lp_guide_seconds,
               lp_guide_vars, lp_guide_template_rows, lp_guide_fractional,
               lp_guide_phases_applied);
+    if (s->inprocess_rounds) {
+      /* main.cpp:5409-5427 (only when inprocessing ran, so default
+       * --stats output stays byte-identical). */
+      fprintf(stderr,
+              "c inprocess rounds %" PRIu64 " propagations %" PRIu64
+              " root_simplified %" PRIu64 " probes %" PRIu64 " failed %" PRIu64
+              " vivify_checks %" PRIu64 " vivified %" PRIu64
+              " vivified_literals %" PRIu64 " subsumed %" PRIu64
+              " strengthened %" PRIu64 " eliminated %" PRIu64
+              " resolvents %" PRIu64 " gates %" PRIu64 " substituted %" PRIu64 "\n",
+              s->inprocess_rounds, s->inprocess_propagations,
+              s->root_simplified_clauses, s->probes, s->failed_literals,
+              s->vivify_checks, s->vivified_clauses, s->vivified_literals,
+              s->inprocess_subsumed, s->strengthened_clauses,
+              s->eliminated_variables, s->resolvents, s->gates,
+              s->substituted_variables);
+      fprintf(stderr,
+              "c inprocess2 subsume_steps %" PRIu64 " eliminate_steps %" PRIu64
+              " gate_steps %" PRIu64 " root_calls %" PRIu64 " root_scans %" PRIu64
+              " root_literals %" PRIu64 "\n",
+              s->subsume_steps, s->eliminate_steps, s->gate_detection_steps,
+              s->root_simplify_calls, s->root_simplify_scans,
+              s->root_simplify_literals);
+    }
     fprintf(stderr, "c modes switches %" PRIu64 " stable_conflicts %" PRIu64
                     " rephases %" PRIu64 " restarts %" PRIu64 "\n",
             s->mode_switches, s->stable_conflicts, s->rephases, s->restarts);

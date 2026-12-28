@@ -13,6 +13,7 @@
 #pragma clang diagnostic ignored "-Wfloat-equal"
 #endif
 #include "cf_solver.h"
+#include "cf_inprocess.h" /* Phase 9 lanes: round driver, model extension, stall */
 #include "cf_lrup_log.h" /* chunked CfLrupLog (cfcert); see cfull/CMakeLists.txt */
 
 #include <inttypes.h>
@@ -604,6 +605,8 @@ static void cf_ensure_rollback(CfSolver* s, int32_t old_count) {
   s->vmtf_prev.len = (size_t)old_count;
   s->vmtf_next.len = (size_t)old_count;
   s->vmtf_stamp.len = (size_t)old_count;
+  s->frozen.len = (size_t)old_count;
+  s->eliminated.len = (size_t)old_count;
   s->watch_lists_len = 2 * (size_t)old_count;
   s->info_len = (size_t)old_count;
   /* Tail segments added by a failed grow had zero capacity, so the
@@ -690,6 +693,9 @@ static bool cf_ensure_variable_bool(CfSolver* s, int32_t variable, bool active) 
     else for (size_t i = (size_t)old_count; i < v; i++) s->vmtf_next.data[i] = -1;
   }
   ok = ok && cf_u64vec_resize(&s->vmtf_stamp, v);
+  /* Inprocessing freeze/eliminated flags (synsat.cpp:252-253). */
+  ok = ok && cf_u8vec_resize(&s->frozen, v);
+  ok = ok && cf_u8vec_resize(&s->eliminated, v);
   /* Stage A pre-size: a variable is on the trail at most once and on
    * the heap at most once, and decision depth <= variable_count, so
    * sizing trail/trail_limits/heap_storage to the new count here makes
@@ -1249,6 +1255,26 @@ static int32_t cf_attach_clause(CfSolver* s, const int32_t* literals, size_t n,
       }
     }
   }
+  /* P2 CSR occurrence append hook (synsat.cpp:663-679): gated on a
+   * built inprocess cache; segment overflow or >1/4 growth since the
+   * build invalidates (never read while invalid). Placed after the
+   * transactional publish above so a rolled-back attach appends
+   * nothing. */
+  if (s->occ_cache_valid) {
+    for (size_t pos = 0; pos < n; pos++) {
+      int32_t occ_index = cf_literal_index_of(literals[pos]);
+      if (occ_index < 0 || (size_t)occ_index >= s->occ_counts.len ||
+          s->occ_counts.data[occ_index] >= s->occ_caps.data[occ_index]) {
+        s->occ_cache_valid = false;
+        break;
+      }
+      s->occ_entries.data[s->occ_offsets.data[occ_index] + s->occ_counts.data[occ_index]++] = id;
+      if (++s->occ_appended_since_build > s->occ_entries.len / 4) {
+        s->occ_cache_valid = false;
+        break;
+      }
+    }
+  }
   s->active_clause_count++;
   if (learned) {
     s->stats.learned++;
@@ -1651,6 +1677,13 @@ int cf_add_clause(CfSolver* s, const int32_t* input, size_t n) {
     int32_t av = cf_abs_lit(lit);
     if (av > largest) largest = av;
   }
+  /* Eliminated variables must not recur (synsat.cpp:874-875,
+   * check_not_eliminated throws logic_error): refused before any
+   * growth, with the invalid-literal return code. */
+  if (s->extension_starts.len > 0) {
+    for (size_t i = 0; i < n; i++)
+      if (cf_ip_var_eliminated(s, cf_abs_lit(input[i]))) return -1;
+  }
   if (s->consistent && !cf_ensure_variable_bool(s, largest, true)) return -2;
   s->input_clause_count++;
   if (!s->consistent) return 0;
@@ -1769,6 +1802,11 @@ CfStatus cf_import_clause(CfSolver* s, const int32_t* input, size_t n,
     if (av > largest) largest = av;
   }
   if (!s->consistent) return CF_OK;
+  /* synsat.cpp:1744-1745: eliminated variables must not recur. */
+  if (s->extension_starts.len > 0) {
+    for (size_t i = 0; i < n; i++)
+      if (cf_ip_var_eliminated(s, cf_abs_lit(input[i]))) return CF_INVALID;
+  }
   if (!cf_ensure_variable_bool(s, largest, true)) return CF_OOM;
   CfIntVec* literals = &s->add_clause_scratch;
   int norm = cf_normalize_input(input, n, literals);
@@ -2691,7 +2729,7 @@ static bool cf_analyze(CfSolver* s, int32_t conflict_clause, CfIntVec* learned,
   CfIntVec* touched = &s->analyze_touched;
   touched->len = 0;
   int current_level = cf_decision_level(s);
-  bool bump = !s->vmtf;
+  bool bump = !s->vmtf && !s->inprocessing_active; /* synsat.cpp:2532 */
   bool mark_used = s->reduce_policy == CF_RED_CADICAL || s->reduce_policy == CF_RED_KISSAT;
   for (;;) {
     if (mark_used) cf_bump_reason_clause(s, clause_id);
@@ -2736,7 +2774,10 @@ static bool cf_analyze(CfSolver* s, int32_t conflict_clause, CfIntVec* learned,
   if (s->clause_shrinking && !cf_shrink_learned_clause(s, learned)) return false;
   if (s->clause_minimization && !cf_strengthen_learned_clause_binary(s, learned)) return false;
   if (!cf_recompute_learned_quality(s, learned, backtrack_level, lbd)) return false;
-  if ((s->vmtf || s->reason_bumping) && !cf_bump_analyzed(s, learned)) return false;
+  /* synsat.cpp:2588: no reason bumping inside inprocessing either. */
+  if ((s->vmtf || s->reason_bumping) && !s->inprocessing_active &&
+      !cf_bump_analyzed(s, learned))
+    return false;
   return true;
 }
 
@@ -3072,7 +3113,13 @@ static CfStatus cf_garbage_collect(CfSolver* s) {
     memset(remap, 0xFF, old_count * sizeof(int32_t));
     for (size_t i = 0; i < old_count; i++)
       if (!s->clauses[i].deleted) live_lit_count += CF_CLAUSE_HEADER + s->clauses[i].size;
-    if (!CfIntVec_reserve(&compact_literals, live_lit_count)) st = CF_OOM;
+    /* Reserve skipped at zero live literals: CfIntVec_reserve reports
+     * failure for need 0 on a NULL buffer (cf_grow_bytes returns the
+     * NULL data), and inprocessing can delete every clause before
+     * finish_inprocessing's GC (plain CDCL never reaches zero live
+     * clauses). The C++ vector reserve(0) is a no-op. */
+    if (live_lit_count > 0 && !CfIntVec_reserve(&compact_literals, live_lit_count))
+      st = CF_OOM;
   }
   if (st == CF_OK) {
     /* assign new ids in id order */
@@ -3229,6 +3276,7 @@ static CfStatus cf_garbage_collect(CfSolver* s) {
      * Aborting GC midway instead would leave watch lists pointing at
      * pre-remap ids, which is strictly worse. */
     if (s->clause_subsumption && !cf_subocc_rebuild(s)) occ_rebuild_failed = true;
+    s->occ_cache_valid = false; /* clause ids remapped (synsat.cpp:3383) */
 
     /* compact watcher lists in place (old arena needed for old ids) */
     for (size_t list_index = 0; list_index < s->watch_lists_len; list_index++) {
@@ -3646,6 +3694,7 @@ static int cf_solve_internal(CfSolver* s, const int32_t* assumptions, size_t n_a
   s->assumption_by_level.len = 1;
   s->assumption_by_level.data[0] = 0;
   uint64_t start_conflicts = s->stats.conflicts;
+  cf_ip_arm_stall(s); /* synsat.cpp:3781-3794 (no-op while stall off) */
   /* Pending root units learned under assumptions at a backtrack level
    * above 0 (synsat.cpp:3804-3818): consequences of the clauses alone,
    * re-enqueued at the root; a false one refutes the clause set itself
@@ -3678,6 +3727,30 @@ static int cf_solve_internal(CfSolver* s, const int32_t* assumptions, size_t n_a
     s->consistent = false;
     s->last_result = CF_RESULT_UNSAT;
     return CF_RESULT_UNSAT;
+  }
+  /* Preprocessing / due inprocess round at solve start
+   * (synsat.cpp:3829-3842): the first round of a solve runs as
+   * preprocessing whenever inprocessing is enabled and not yet run;
+   * later solves run a due round here too. Assumption variables are
+   * frozen so they keep their meaning. */
+  if (cf_inprocessing_enabled(s) &&
+      (!s->preprocessed || s->stats.conflicts >= s->next_inprocess_at)) {
+    for (size_t ai = 0; ai < n_assumptions; ai++) {
+      int32_t literal = assumptions[ai];
+      if (literal != 0 && cf_abs_lit(literal) <= s->variable_count) {
+        int32_t av = cf_abs_lit(literal);
+        if ((size_t)av <= s->frozen.len) s->frozen.data[av - 1] = 1;
+      }
+    }
+    bool preprocessing = !s->preprocessed;
+    s->preprocessed = true;
+    if (!cf_run_inprocess(s, preprocessing)) {
+      if (s->terminal_error || s->callback_oom) return CF_PROP_OOM;
+      s->last_result = CF_RESULT_UNSAT;
+      return CF_RESULT_UNSAT;
+    }
+    if (cf_solver_is_interrupted(s)) return CF_RESULT_UNKNOWN;
+    if (s->terminal_error) return CF_PROP_OOM;
   }
   int assumption_level = cf_decision_level(s);
   /* Push assumptions as decisions (synsat.cpp:3844-3887). Already-true
@@ -3916,11 +3989,27 @@ static int cf_solve_internal(CfSolver* s, const int32_t* assumptions, size_t n_a
                 ? UINT64_MAX
                 : s->stats.conflicts + s->cold_restart_interval;
       }
+      /* Inprocessing at restarts (synsat.cpp:4067-4088): needs
+       * decision level 0, so runs only without assumptions here;
+       * incremental solves run it at their start instead. --inprocess-
+       * anytime also runs a due round without waiting for a restart. */
+      if ((restarted || s->inprocess_anytime) && assumption_level == 0 &&
+          s->stats.conflicts >= s->next_inprocess_at && cf_inprocessing_enabled(s)) {
+        cf_cancel_until(s, 0);
+        if (!cf_run_inprocess(s, false)) {
+          if (s->terminal_error || s->callback_oom) return CF_PROP_OOM;
+          s->last_result = CF_RESULT_UNSAT;
+          return CF_RESULT_UNSAT;
+        }
+        if (s->terminal_error) return CF_PROP_OOM;
+      }
       if ((s->conflict_limit && s->stats.conflicts - start_conflicts >= s->conflict_limit) ||
           (s->propagation_limit && s->stats.propagations - start_propagations >= s->propagation_limit)) {
         cf_cancel_until(s, 0);
         return CF_RESULT_UNKNOWN;
       }
+      if (s->stall_inprocess && s->stats.conflicts >= s->next_stall_sample_at)
+        cf_ip_sample_stall(s);
       /* Progress observer (synsat.cpp:4108-4127): invoked on this
        * (solver) thread every CF_PROGRESS_INTERVAL conflicts with a
        * by-value snapshot. Disabled (NULL observer, the default) this
@@ -3960,6 +4049,7 @@ static int cf_solve_internal(CfSolver* s, const int32_t* assumptions, size_t n_a
       if (!cf_intvec_resize(&s->model, (size_t)s->variable_count)) return CF_PROP_OOM;
       for (int32_t v = 0; v < s->variable_count; v++)
         s->model.data[v] = cf_variable_value(s, v) > 0 ? v + 1 : -(v + 1);
+      if (s->extension_starts.len > 0) cf_extend_model(s);
       cf_cancel_until(s, 0);
       s->last_result = CF_RESULT_SAT;
       return CF_RESULT_SAT;
@@ -4054,6 +4144,10 @@ int cf_solve_with_assumptions(CfSolver* s, const int32_t* assumptions, size_t n)
     int32_t literal = assumptions[i];
     if (literal == 0) continue;
     if (cf_abs64(literal) > CF_KMAX_VARIABLE) return CF_SOLVE_INVALID;
+    /* synsat.cpp:3666: once anything was eliminated, assumptions must
+     * not name eliminated variables. */
+    if (s->extension_starts.len > 0 && cf_ip_var_eliminated(s, cf_abs_lit(literal)))
+      return CF_SOLVE_INVALID;
   }
   return cf_solve_common(s, assumptions, n);
 }
@@ -4408,6 +4502,135 @@ int cf_normalize_pub(const int32_t* input, size_t n, CfIntVec* out) {
 int32_t cf_pick_branch_pub(CfSolver* s) { return cf_pick_branch_variable(s); }
 void cf_bump_variable_pub(CfSolver* s, int32_t variable) { cf_bump_variable(s, variable); }
 
+/* ---------- inprocessing hooks (Phase 9; inprocess.cpp) ---------- */
+bool cf_ip_var_eliminated(const CfSolver* s, int32_t variable) {
+  return s != NULL && variable >= 1 && variable <= s->variable_count &&
+         (size_t)variable <= s->eliminated.len && s->eliminated.data[variable - 1] != 0;
+}
+
+bool cf_ip_propagate_root(CfSolver* s) {
+  int32_t conflict = cf_propagate_now(s);
+  if (conflict == CF_ABORTED) return true;
+  if (conflict == CF_PROP_OOM) {
+    s->callback_oom = true;
+    s->terminal_error = true;
+    return false;
+  }
+  if (conflict >= 0) {
+    if (s->lrup_enabled && !cf_record_lrup_conflict(s, conflict, NULL, 0)) return false;
+    s->consistent = false;
+    return false;
+  }
+  return !s->terminal_error;
+}
+
+bool cf_ip_analyze(CfSolver* s, int32_t conflict_clause, CfIntVec* learned,
+                   int32_t* backtrack_level, int32_t* lbd) {
+  if (!cf_analyze(s, conflict_clause, learned, backtrack_level, lbd)) {
+    s->callback_oom = true;
+    s->terminal_error = true;
+    return false;
+  }
+  return true;
+}
+
+bool cf_ip_record_lrup(CfSolver* s, const int32_t* lemma, size_t n_lemma,
+                       const int32_t* falsified, size_t n_falsified,
+                       int64_t conflict_ref, bool learned, int64_t* out_ref) {
+  return cf_record_lrup(s, lemma, n_lemma, falsified, n_falsified, conflict_ref,
+                        learned, out_ref);
+}
+
+bool cf_ip_record_lrup_conflict(CfSolver* s, int32_t clause_id) {
+  return cf_record_lrup_conflict(s, clause_id, NULL, 0);
+}
+
+bool cf_ip_record_lrup_deletion(CfSolver* s, int32_t clause_id) {
+  return cf_record_lrup_deletion(s, clause_id);
+}
+
+bool cf_ip_lrup_ref(CfSolver* s, int32_t clause_id, int64_t* out_ref) {
+  return cf_lrup_ref_at(s, clause_id, out_ref);
+}
+
+int64_t cf_ip_lrup_add(CfSolver* s, const int32_t* lemma, size_t n_lemma,
+                       const int64_t* hints, size_t n_hints) {
+  CfTimer timing = cf_timer_begin(&s->stats.proof_record_ns, s->proof_timing);
+  bool ok = cf_lrup_log_add(cf_log_of(s), lemma, n_lemma, hints, n_hints);
+  cf_timer_end(&timing);
+  if (!ok) {
+    cf_proof_fail(s);
+    return 0;
+  }
+  return -++s->lrup_additions;
+}
+
+int32_t cf_ip_add_derived(CfSolver* s, const int32_t* literals, size_t n,
+                          bool learned, int32_t lbd, int64_t proof_ref) {
+  /* Poison accounting (inprocess.cpp:78): in cdcl every derived
+   * clause counts once here. cfull's attach already counts learned
+   * attaches, so only the irredundant case is counted here; the
+   * total per derived clause is the same. */
+  if (!s->proof_enabled && !s->lrup_enabled && !learned) s->unlogged_derived++;
+  if (n == 0) {
+    s->callback_oom = true;
+    s->terminal_error = true;
+    return -1;
+  }
+  int32_t id = cf_attach_clause(s, literals, n, learned, lbd, true, proof_ref);
+  if (id < 0) return -1;
+  s->inprocess_clause_version++;
+  if (learned) {
+    /* attach_clause counted it as newly learned by search; undo
+     * (inprocess.cpp:81-85). LRUP additions are unaffected. */
+    if (s->stats.learned > 0) s->stats.learned--;
+    if (s->learned_since_reduce > 0) s->learned_since_reduce--;
+  }
+  return id;
+}
+
+bool cf_ip_delete_clause(CfSolver* s, int32_t clause_id) {
+  if (clause_id < 0 || (size_t)clause_id >= s->clauses_len) {
+    s->callback_oom = true;
+    s->terminal_error = true;
+    return false;
+  }
+  CfClause* clause = &s->clauses[clause_id];
+  if (clause->deleted) return true;
+  if (s->lrup_enabled && !cf_record_lrup_deletion(s, clause_id)) return false;
+  clause = &s->clauses[clause_id]; /* recording may grow scratch, not clauses */
+  if (clause->size == 2) s->binary_deleted = true;
+  cf_mark_clause_deleted(s, clause_id);
+  s->inprocess_clause_version++;
+  s->dead_clause_count++;
+  s->dead_literal_count += clause->size;
+  s->active_clause_count--;
+  return true;
+}
+
+void cf_ip_prune_deleted_binary(CfSolver* s) {
+  if (!s->binary_deleted) return;
+  s->binary_deleted = false;
+  for (size_t i = 0; i < s->watch_lists_len; i++) {
+    CfWatchSegment* seg = &s->watch_lists[i].binary;
+    size_t write = 0;
+    for (uint32_t read = 0; read < seg->size; read++) {
+      CfBinaryImplication imp = s->binary_pool[seg->begin + read];
+      if (imp.reason >= 0 && (size_t)imp.reason < s->clauses_len &&
+          s->clauses[imp.reason].deleted)
+        continue;
+      s->binary_pool[seg->begin + write++] = imp;
+    }
+    seg->size = (uint32_t)write;
+  }
+}
+
+CfStatus cf_ip_maybe_gc(CfSolver* s) { return cf_maybe_garbage_collect(s); }
+
+void cf_ip_remove_heap_entry(CfSolver* s, int32_t variable) {
+  cf_remove_heap_entry(s, variable);
+}
+
 /* ---------- configure / lifecycle ---------- */
 static CfStatus cf_set_reduce_policy(CfSolver* s, CfReducePolicy policy) {
   cf_flush_all_clause_uses(s);
@@ -4524,6 +4747,11 @@ CfStatus cf_configure(CfSolver* s, const CfOptions* o) {
   s->blocking_literals = o->blocking_literals != 0;
   s->clause_shrinking = o->clause_shrinking != 0;
   s->binary_strengthening = o->binary_strengthening;
+  /* main.cpp:3126-3127: inprocessing lanes, then the interval only
+   * when nonzero (0 keeps the solver default 4000). Anytime/stall
+   * follow at their main.cpp:3142/3146 points below. */
+  cf_set_inprocessing(s, &o->inprocess);
+  if (o->inprocess_interval) cf_set_inprocess_interval(s, o->inprocess_interval);
   s->rephase_kissat = o->rephase_kissat != 0;
   if (o->mode_switching) {
     s->mode_focused_vmtf = o->mode_focused_vmtf != 0;
@@ -4533,6 +4761,7 @@ CfStatus cf_configure(CfSolver* s, const CfOptions* o) {
       s->mode_conflicts = o->first_mode_phase_conflicts > 1 ? o->first_mode_phase_conflicts : 1;
   }
   if (o->vmtf) cf_set_decision_heuristic(s, true);
+  if (o->inprocess_anytime) cf_set_inprocess_anytime(s, true);
   /* main.cpp:3143-3144: seed then cold-restart interval, only if nonzero */
   if (o->seed) cf_set_seed(s, o->seed);
   if (o->cold_restart_interval)
@@ -4541,6 +4770,7 @@ CfStatus cf_configure(CfSolver* s, const CfOptions* o) {
     s->conflict_limit = o->conflict_limit;
     s->propagation_limit = o->propagation_limit;
   }
+  if (o->stall_inprocess) cf_set_stall_inprocess(s, true);
   s->phase_timing = o->phase_timing != 0;
   if (s->phase_timing) s->stats.phase_timing_enabled = 1;
   /* Final guard: no setter group above may leave a sticky terminal error
@@ -4599,6 +4829,7 @@ CfSolver* cf_new(void) {
   s->vmtf_last = -1;
   s->vmtf_search = -1;
   s->vivify_ignore_ref = UINT32_MAX;
+  s->inprocess_interval = 4000; /* synsat.hpp:1026 */
   s->literal_marks.len = 0;
   return s;
 }
@@ -4694,6 +4925,21 @@ void cf_free(CfSolver* s) {
   CfI64Vec_free(&s->root_unit_hints);
   CfIntVec_free(&s->root_false_scratch);
   CfI64Vec_free(&s->gc_compact_refs);
+  CfU8Vec_free(&s->frozen);
+  CfU8Vec_free(&s->eliminated);
+  CfIntVec_free(&s->extension);
+  CfU64Vec_free(&s->extension_starts);
+  CfU32Vec_free(&s->inprocess_mark);
+  CfU32Vec_free(&s->vivify_seen);
+  CfIntVec_free(&s->vivify_stack);
+  CfU32Vec_free(&s->root_locked_seen);
+  CfU32Vec_free(&s->subsume_locked_seen);
+  CfIntVec_free(&s->elim_fail_bound);
+  CfIntVec_free(&s->elim_fail_occ);
+  CfU32Vec_free(&s->occ_offsets);
+  CfU32Vec_free(&s->occ_counts);
+  CfU32Vec_free(&s->occ_caps);
+  CfIntVec_free(&s->occ_entries);
   free(s);
 }
 
