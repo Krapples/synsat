@@ -1,25 +1,39 @@
 /* cs_synthesis.h - single-thread single-output synthesis search (SYN-2A,
- * plan Phase 7 non-proof subset): C port of the baseline parts of
- * synthesis/synthesis.cpp + synthesis/synthesis.hpp (SsvAigEncoding encoder
- * core, CEGAR loop, solve_budget dispatch, minimum_aig budget loop).
+ * plan Phase 7 non-proof subset; SYN-3 adds the Phase 7 proof-mode
+ * remainder + Phase 12 proof wiring for the single-thread path): C port
+ * of the baseline parts of synthesis/synthesis.cpp +
+ * synthesis/synthesis.hpp (SsvAigEncoding encoder core, CEGAR loop,
+ * solve_budget dispatch, minimum_aig budget loop).
  *
- * Solver-API subset consumed from cfull (Phase 2a, current API only):
- * cf_new/cf_free, cf_configure (CfOptions), cf_set_synthesis_branching,
- * cf_set_variable_scope, cf_set_variable_active, cf_ensure_variable,
- * cf_add_clause, cf_solve_with_assumptions (empty assumptions in this
- * slice), cf_set_limits, cf_model, cf_clear_interrupt-free path, plus the
- * public CfSolver fields variable_count / input_clause_count / stats /
- * initial_order (cf_configure has no initial-order setter; the field is
- * set before any variable is created, mirroring the C++ setter order).
+ * Solver-API subset consumed from cfull (Phase 2a + Phase 5 proof
+ * recording): cf_new/cf_free, cf_configure (CfOptions),
+ * cf_set_synthesis_branching, cf_set_variable_scope,
+ * cf_set_variable_active, cf_ensure_variable, cf_add_clause,
+ * cf_solve_with_assumptions (empty assumptions in this slice),
+ * cf_set_limits, cf_model, cf_clear_interrupt-free path,
+ * cf_enable_lrup / cf_set_proof_enabled / cf_set_proof_timing (Phase 5,
+ * before any clause), cf_write_drup / cf_write_lrup /
+ * cf_write_lrup_binary (non-retained formatting), and
+ * cf_take_lrup_refutation (retained-steps streaming; the log is the
+ * chunked CfLrupLog, handed to the caller in the budget result), plus
+ * the public CfSolver fields variable_count / input_clause_count /
+ * stats / initial_order (cf_configure has no initial-order setter; the
+ * field is set before any variable is created, mirroring the C++
+ * setter order). Proof checking is NOT done here: like the C++ CLI, the
+ * caller checks the emitted proof artifacts (cfcert checkers) and owns
+ * the proof_checked JSON fields.
  *
  * Explicitly NOT in this slice (each refused with a clean error at the CLI
  * or library entry, never silently ignored or faked):
- *   - proof recording (--proof-prefix/--lrup-star/--check-proofs/
- *     --proof-timing, cube certificates): Phases 5/12;
+ *   - cube proof packages (--cube-lrup with a positive cube count,
+ *     --check-joined-drup): Phase 11 (--cube-lrup without cubes and
+ *     --check-joined-drup are refused with the C++ messages);
  *   - parallel search (--cubes > 0, --portfolio > 1, topology fences,
  *     --auto Levin): Phase 11; --cubes auto (-1) runs the single-thread
  *     path, which is verdict-equivalent (the cube split only partitions
- *     the same encoding);
+ *     the same encoding; with an LRUP prefix the C++ auto-cube split
+ *     would emit a cube-LRUP package instead of a single-solver
+ *     CNF+LRUP pair - the SYN-2 divergence, documented);
  *   - multi-output (--multi-output and friends): Phase 8;
  *   - encoder zoo flags beyond the baseline (reader caps/residual
  *     frontier, recursive elimination, single-reader, essential-input,
@@ -56,6 +70,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h> /* FILE* for the retained-LRUP writers */
 
 /* AigStatus (synthesis.hpp). */
 enum {
@@ -141,6 +156,17 @@ typedef struct {
   int search_profile;
   int portfolio_workers;
   int cube_workers;
+  /* Proof modes (AigOptions produce_proof/lrup_proof/lrup_binary_proof/
+   * lrup_retain_steps/proof_timing). lrup_retain_steps returns an UNSAT
+   * budget's LRUP refutation as retained steps (result->lrup_steps)
+   * instead of formatting lrup/lrup_binary in memory, so the caller can
+   * stream it to a file per budget (the CLI sets it for the single
+   * solver, mirroring synthesis_cli.cpp). */
+  int produce_proof;
+  int lrup_proof;
+  int lrup_binary_proof;
+  int lrup_retain_steps;
+  int proof_timing;
   /* Phase 8 zoo switches, present so library callers get a clean refusal
    * instead of silent acceptance. The CLI refuses these flags earlier. */
   int factored_mux;
@@ -190,7 +216,33 @@ typedef struct {
   int symmetric_input_order_applied;
   int signed_symmetry_order_applied;
   int symmetry_options_proved_compatible;
+  /* Proof artifacts (only populated in proof modes; cnf above is then
+   * also populated, as in AigBudgetResult). drup is the formatted DRUP
+   * text (empty unless the budget is UNSAT). lrup/lrup_binary are the
+   * formatted non-retained LRUP texts. lrup_steps is an owned
+   * CfLrupLog* (cfcert/cf_lrup_log.h, kept opaque here) when
+   * lrup_retain_steps took the refutation; proof additions are numbered
+   * after cnf_count input clauses. proof_format_seconds is the encoder
+   * formatting time, set only when proof_timing && produce_proof &&
+   * status == UNSAT (0 otherwise), mirroring synthesis.cpp. */
+  char *drup;
+  size_t drup_len;
+  char *lrup;
+  size_t lrup_len;
+  char *lrup_binary;
+  size_t lrup_binary_len;
+  void *lrup_steps;
+  double proof_format_seconds;
 } CsBudgetResult;
+
+/* Stream a retained LRUP refutation (result->lrup_steps) to out in the
+ * standalone text (absolute-ID) or binary (absolute-ID, the
+ * write_lrup_binary_steps framing) form, mirroring the C++ CLI writers.
+ * Returns 0 on success, -1 with a message in err[0..err_cap). */
+int cs_budget_lrup_write_text(const CsBudgetResult *result, FILE *out,
+                              char *err, size_t err_cap);
+int cs_budget_lrup_write_binary(const CsBudgetResult *result, FILE *out,
+                                char *err, size_t err_cap);
 
 void cs_budget_result_clear(CsBudgetResult *result);
 
@@ -258,11 +310,14 @@ int cs_minimum_aig(int n, const uint8_t *truth, const uint8_t *care,
                    void *callback_ctx, CsMinimumResult *out, char *err,
                    size_t err_cap);
 
-/* Trust tiers for this slice (proof recording is always off, so SAT is
- * proof-backed by simulation check and UNSAT is search-conditional;
- * the minimum tier additionally honors --trust-archived-bounds). */
-int cs_search_budget_trust_tier(int status);
-int cs_search_minimum_trust_tier(int status, int trust_archived_bounds);
+/* Trust tiers (synth_budget_trust_tier / synth_minimum_trust_tier):
+ * SAT is proof-backed by simulation check; UNSAT is proof-backed only
+ * when proof recording is on (produce_proof); the minimum tier is
+ * bound-conditional only for --trust-archived-bounds without proof
+ * recording (in proof mode only the certified floor skips budgets). */
+int cs_search_budget_trust_tier(int status, int produce_proof);
+int cs_search_minimum_trust_tier(int status, int produce_proof,
+                                 int trust_archived_bounds);
 
 /* Simulation check (satisfies_aig). Returns 1 when the circuit matches
  * truth on every cared row, 0 on mismatch, -1 on malformed gates/tables.

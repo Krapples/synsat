@@ -25,20 +25,40 @@ endif()
 # Solver-free core: AIGER export, complexity bounds (+ math-certificate
 # generator), constructive search, converted data tables, and the math
 # store (cs_math_store.c, Phase 4 remainder). The store needs the cf_math
-# checker and cf_tempfile: cf_tempfile.c is compiled in directly
-# (mirroring cfcert's direct compilation of cfull sources); for the
-# checker, the root build links cfcert_lib (added before csynth/), and
-# a standalone csynth build compiles ../cfcert/cf_math.c directly.
+# checker and cf_tempfile: both are compiled in directly (mirroring
+# cfcert's direct compilation of cfull sources; cf_math.c is
+# self-contained). SYN-3 removed the old root-mode link to cfcert_lib:
+# co-linking cfull_lib + cfcert_lib objects is unsupported (duplicate
+# cfp_* / cf_lrup_clause_id definitions - see the SYN-3 note below), and
+# MSVC's multi-pass archive scan pulls cfcert_lib members even when
+# synth_c_lib already defines the symbols, so the checker TUs this
+# library needs are compiled in directly in both modes instead.
 #
-# Single-thread synthesis search (cs_synthesis.c, Phase 7 non-proof
-# subset) needs the cfull solver. The root build links cfull_lib
-# (PUBLIC: cs_synthesis.h exposes CfStats from cf_stats.h and callers
-# link the solver transitively). A standalone csynth build has no
-# cfull_lib target, so - following cfcert's direct-source pattern for
-# ../cfull TUs - it compiles the solver TUs the encoder needs
-# (cf_solver.c, cf_propagate.c, cf_mt64.c; cf_tempfile.c is already
-# direct above) into synth_c_lib instead. The root build never compiles
-# them directly here, so there is exactly one copy of each solver TU.
+# Single-thread synthesis search (cs_synthesis.c, Phase 7; SYN-3 adds
+# the single-solver proof wiring) needs the cfull solver. The root
+# build links cfull_lib (PUBLIC: cs_synthesis.h exposes CfStats from
+# cf_stats.h and callers link the solver transitively). A standalone
+# csynth build has no cfull_lib target, so - following cfcert's
+# direct-source pattern for ../cfull TUs - it compiles the solver TUs
+# the encoder needs (cf_solver.c, cf_propagate.c, cf_mt64.c;
+# cf_tempfile.c is already direct above) into synth_c_lib instead. The
+# root build never compiles them directly here, so there is exactly
+# one copy of each solver TU.
+#
+# SYN-3 proof checking (--check-proofs) uses the cfcert DRUP/LRUP
+# checkers in-process. Combining cfull_lib + cfcert_lib objects in one
+# binary is unsupported in general (cf_cnf.c and cf_solver.c both
+# define the cfp_* allocator globals), so - like cfcert's and cfull's
+# direct-source precedent - this build compiles the checker TUs it
+# needs (cf_lrup.c, cf_drup.c, cf_lrup_binary.c) directly into
+# synth_c_lib in BOTH modes and never pulls cf_cnf.o (the CLI builds
+# its CfCnf in memory): cf_lrup.c's cf_lrup_clause_id definition is
+# renamed for that TU only, because cf_solver.c already provides the
+# one definition cf_lrup_log.c / cf_lrup_binary.c reference (the Phase 5
+# linkage note). synth_c_lib therefore does not link cfcert_lib at all
+# (in the root build either - see the note at the top of this file).
+# cs_main.c includes the checker headers, so ../cfcert is a PUBLIC
+# include of synth_c_lib.
 set(_synth_c_sources
   cs_synth.c
   cs_aiger.c
@@ -48,10 +68,13 @@ set(_synth_c_sources
   cs_math_store.c
   cs_synthesis.c
   ../cfull/cf_tempfile.c
+  ../cfcert/cf_lrup.c
+  ../cfcert/cf_drup.c
+  ../cfcert/cf_lrup_binary.c
+  ../cfcert/cf_math.c
 )
-if(NOT TARGET cfcert_lib)
-  list(APPEND _synth_c_sources ../cfcert/cf_math.c)
-endif()
+set_source_files_properties(../cfcert/cf_lrup.c PROPERTIES
+  COMPILE_DEFINITIONS "cf_lrup_clause_id=csynth_cf_lrup_clause_id")
 if(NOT TARGET cfull_lib)
   # cf_solver.c's LRUP writer hooks reference the cfcert chunked log;
   # compile that TU directly too (same direct-source pattern).
@@ -68,11 +91,14 @@ target_include_directories(synth_c_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 # ../cfull is PUBLIC because cs_synthesis.h includes cf_stats.h.
 target_include_directories(synth_c_lib PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/../cfull)
-target_include_directories(synth_c_lib PRIVATE
+# PUBLIC (not PRIVATE): cs_main.c and the tests include the cfcert
+# checker headers for --check-proofs; standalone builds have no
+# cfcert_lib target to supply them.
+target_include_directories(synth_c_lib PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/../cfcert)
-if(TARGET cfcert_lib)
-  target_link_libraries(synth_c_lib PUBLIC cfcert_lib)
-endif()
+# No cfcert_lib link (SYN-3 note above): the cfcert TUs synth_c_lib
+# needs (cf_math, cf_lrup, cf_drup, cf_lrup_binary, plus cf_lrup_log /
+# cf_util in standalone mode) are compiled directly into this library.
 if(TARGET cfull_lib)
   target_link_libraries(synth_c_lib PUBLIC cfull_lib)
 endif()
@@ -176,4 +202,24 @@ if(BUILD_TESTING)
             -DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/..
             -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/cs_bundle_k9.cmake)
   set_tests_properties(test_synthesis_bundle_k9 PROPERTIES TIMEOUT 600)
+
+  # Bundle k8 proof gate (plan 3.12, SYN-3): UNSAT at k=8 with LRUP
+  # checked in-CLI and by the standalone CF checker, CNF SHA-256 pin,
+  # corrupt-proof control, DRUP variant. Root build only (the CF
+  # checker executables are cfcert targets, added before csynth/).
+  if(TARGET lrup_check_cf)
+    set(_cs_bundle_k8_drup_check "")
+    if(TARGET drup_check_cf)
+      set(_cs_bundle_k8_drup_check -DDRUP_CHECK=$<TARGET_FILE:drup_check_cf>)
+    endif()
+    add_test(NAME test_synthesis_bundle_k8
+      COMMAND ${CMAKE_COMMAND}
+              -DEXE=$<TARGET_FILE:synsat_synth_c>
+              -DLRUP_CHECK=$<TARGET_FILE:lrup_check_cf>
+              ${_cs_bundle_k8_drup_check}
+              -DBUILD_TYPE=${CMAKE_BUILD_TYPE}
+              -DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/..
+              -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/cs_bundle_k8.cmake)
+    set_tests_properties(test_synthesis_bundle_k8 PROPERTIES TIMEOUT 600)
+  endif()
 endif()

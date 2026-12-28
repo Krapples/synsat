@@ -1,13 +1,12 @@
 # cs_synthesis_cli.cmake - synsat_synth_c Phase 7 search CLI checks.
 #
-# Ports the non-proof sections of tests/synthesis_cli.cmake to the C
-# executable (strict numerics, --aiger-out rules, trust-tier/symmetry JSON,
-# conflict-budget UNKNOWN) and pins this slice's refusals. Not ported
-# (Phase 5/12 proof sections of the C++ test): proof-mode trust tiers,
-# --proof-prefix/--check-proofs output checking, and the archived-floor
-# proof-mode bypass - here those flags must refuse with exit 2 instead.
-# The prune-outside-scope symmetry sections of the C++ test are likewise
-# refusal checks here (--prune-output-canalization is Phase 8 zoo).
+# Ports the sections of tests/synthesis_cli.cmake to the C executable
+# (strict numerics, --aiger-out rules, trust-tier/symmetry JSON,
+# conflict-budget UNKNOWN, and - since SYN-3 - the proof-mode sections:
+# proof-mode trust tiers, --proof-prefix/--check-proofs output checking,
+# and the archived-floor proof-mode bypass). The prune-outside-scope
+# symmetry sections of the C++ test are likewise refusal checks here
+# (--prune-output-canalization is Phase 8 zoo).
 if(NOT DEFINED EXE OR NOT DEFINED SOURCE_DIR)
   message(FATAL_ERROR "cs_synthesis_cli: EXE and SOURCE_DIR required")
 endif()
@@ -211,6 +210,151 @@ expect_ok("cegar xor2" cegar_out --n 2 --tt 6 --start 1 --max 3 --cubes 0 --seed
 line_with("${cegar_out}" "\"final\":\"SAT\",\"steps\":3" cegar_final)
 message(STATUS "cegar xor2: ok")
 
+# --- proof modes (SYN-3; C++ test proof sections) ---
+# DRUP prefix + in-CLI check (XOR2: UNSAT at k=1,2, SAT at k=3): budget
+# refutations and the final verdict are proof-backed.
+expect_ok("proof-mode tier" proof_out
+  --n 2 --tt 6 --start 1 --max 4 --no-cegar --cubes 0 --seed 0
+  --proof-prefix "${work}/xor2proof" --check-proofs)
+line_with("${proof_out}" "\"k\":1,\"status\":\"UNSAT\"" proof_budget)
+if(NOT proof_budget MATCHES "\"trust_tier\":\"proof-backed\""
+   OR NOT proof_budget MATCHES "\"proof_checked\":true"
+   OR NOT proof_budget MATCHES "\"proof_check_seconds\":"
+   OR NOT proof_budget MATCHES "\"proof_output_seconds\":"
+   OR NOT EXISTS "${work}/xor2proof.k1.drup"
+   OR NOT EXISTS "${work}/xor2proof.k1.cnf"
+   OR NOT EXISTS "${work}/xor2proof.k2.drup")
+  message(FATAL_ERROR "proof-mode UNSAT budget not proof-backed/checked\n${proof_budget}")
+endif()
+line_with("${proof_out}" "\"final\":\"SAT\"" proof_final)
+if(NOT proof_final MATCHES "\"trust_tier\":\"proof-backed\"")
+  message(FATAL_ERROR "proof-mode final not proof-backed\n${proof_final}")
+endif()
+message(STATUS "proof-mode DRUP tier/files: ok")
+
+# LRUP text and binary prefixes: same verdicts, .lrat/.lratb artifacts.
+expect_ok("lrup text" lrup_out
+  --n 2 --tt 6 --start 1 --max 4 --no-cegar --cubes 0 --seed 0
+  --lrup-prefix "${work}/xor2lrup" --check-proofs)
+line_with("${lrup_out}" "\"k\":1,\"status\":\"UNSAT\"" lrup_budget)
+if(NOT lrup_budget MATCHES "\"proof_lrat\":\""
+   OR NOT EXISTS "${work}/xor2lrup.k1.lrat"
+   OR NOT EXISTS "${work}/xor2lrup.k2.lrat")
+  message(FATAL_ERROR "LRUP budget line/files wrong\n${lrup_budget}")
+endif()
+expect_ok("lrup binary" lratb_out
+  --n 2 --tt 6 --start 1 --max 4 --no-cegar --cubes 0 --seed 0
+  --lrup-binary-prefix "${work}/xor2lratb" --check-proofs)
+line_with("${lratb_out}" "\"k\":1,\"status\":\"UNSAT\"" lratb_budget)
+if(NOT lratb_budget MATCHES "\"proof_lrat_binary\":\""
+   OR NOT EXISTS "${work}/xor2lratb.k1.lratb"
+   OR NOT EXISTS "${work}/xor2lratb.k2.lratb")
+  message(FATAL_ERROR "binary LRUP budget line/files wrong\n${lratb_budget}")
+endif()
+message(STATUS "proof-mode LRUP text/binary files: ok")
+
+# --check-proofs alone: DRUP checked in memory, no proof paths emitted.
+expect_ok("check-proofs only" checkonly_out
+  --n 2 --tt 6 --start 1 --max 4 --no-cegar --cubes 0 --seed 0 --check-proofs)
+line_with("${checkonly_out}" "\"k\":1,\"status\":\"UNSAT\"" checkonly_budget)
+if(NOT checkonly_budget MATCHES "\"proof_checked\":true"
+   OR checkonly_budget MATCHES "\"proof_cnf\""
+   OR checkonly_budget MATCHES "\"proof_output_seconds\"")
+  message(FATAL_ERROR "check-only budget fields wrong\n${checkonly_budget}")
+endif()
+message(STATUS "check-proofs only: ok")
+
+# --proof-timing alone: timing fields present, tier stays
+# search-conditional (no proof recording), format time 0.
+expect_ok("proof-timing only" pt_out
+  --n 2 --tt 6 --start 1 --max 1 --no-cegar --cubes 0 --seed 0 --proof-timing)
+line_with("${pt_out}" "\"k\":1,\"status\":\"UNSAT\"" pt_budget)
+if(NOT pt_budget MATCHES "\"solver_search_sum_seconds\":"
+   OR NOT pt_budget MATCHES "\"proof_record_sum_seconds\":"
+   OR NOT pt_budget MATCHES "\"proof_format_seconds\":0"
+   OR NOT pt_budget MATCHES "\"trust_tier\":\"search-conditional\"")
+  message(FATAL_ERROR "proof-timing-only budget fields wrong\n${pt_budget}")
+endif()
+# With a proof prefix the timing block sits between proof_output_seconds
+# and the proof paths (synthesis_cli.cpp field order).
+line_with("${lrup_out}" "\"k\":1,\"status\":\"UNSAT\"" lrup_budget2)
+expect_ok("proof-timing with prefix" pt2_out
+  --n 2 --tt 6 --start 1 --max 1 --no-cegar --cubes 0 --seed 0
+  --lrup-prefix "${work}/xor2pt" --check-proofs --proof-timing)
+line_with("${pt2_out}" "\"k\":1,\"status\":\"UNSAT\"" pt2_budget)
+string(FIND "${pt2_budget}" "\"proof_output_seconds\"" _po_at)
+string(FIND "${pt2_budget}" "\"solver_search_sum_seconds\"" _ss_at)
+string(FIND "${pt2_budget}" "\"proof_cnf\"" _pc_at)
+if(NOT _po_at LESS _ss_at OR NOT _ss_at LESS _pc_at)
+  message(FATAL_ERROR "proof-timing field order wrong\n${pt2_budget}")
+endif()
+message(STATUS "proof-timing fields/order: ok")
+
+# Proof mode bypasses the archived floor (only the certified floor skips
+# budgets), so archived bounds must not downgrade the tier there.
+expect_ok("proof mode bypasses archived floor" proof_arch_out
+  --n 2 --tt 6 --start 1 --max 4 --no-cegar --cubes 0 --seed 0
+  --proof-prefix "${work}/xor2proof_arch" --trust-archived-bounds)
+line_with("${proof_arch_out}" "\"final\":\"SAT\"" proof_arch_final)
+if(NOT proof_arch_final MATCHES "\"trust_tier\":\"proof-backed\"")
+  message(FATAL_ERROR "proof-mode archived run not proof-backed\n${proof_arch_final}")
+endif()
+line_with("${proof_arch_out}" "\"mathematical_lower_bound\"" proof_arch_floor)
+if(NOT proof_arch_floor MATCHES "\"first_budget\":1")
+  message(FATAL_ERROR "proof-mode archived first_budget must ignore archived floor\n${proof_arch_floor}")
+endif()
+message(STATUS "proof-mode archived bypass: ok")
+
+# UNKNOWN budget with a proof prefix: no proof files, no proof fields.
+execute_process(COMMAND "${EXE}" --n 3 --tt 96 --start 4 --max 6
+                        --no-cegar --cubes 0 --seed 0 --conflict-budget 1
+                        --lrup-prefix "${work}/unkproof" --check-proofs
+                        --proof-timing
+                RESULT_VARIABLE _rc OUTPUT_VARIABLE _out ERROR_VARIABLE _err)
+if(NOT _rc EQUAL 1 OR NOT _out MATCHES "\"final\":\"UNKNOWN\""
+   OR NOT _out MATCHES "\"proof_format_seconds\":0"
+   OR _out MATCHES "\"proof_checked\""
+   OR EXISTS "${work}/unkproof.k4.cnf")
+  message(FATAL_ERROR "UNKNOWN proof-mode fields/files wrong (exit ${_rc})\n${_out}${_err}")
+endif()
+message(STATUS "proof-mode UNKNOWN: ok")
+
+# Proof-mode validation errors (exit 2, C++ messages).
+expect_fail2("choose DRUP or LRUP"
+  "synsat_synth_c: choose DRUP or LRUP output\n"
+  --n 2 --tt 6 --start 1 --max 1 --no-cegar --cubes 0
+  --proof-prefix "${work}/a" --lrup-prefix "${work}/b")
+expect_fail2("choose ASCII or binary LRUP"
+  "synsat_synth_c: choose ASCII or binary LRUP output\n"
+  --n 2 --tt 6 --start 1 --max 1 --no-cegar --cubes 0
+  --lrup-prefix "${work}/b" --lrup-binary-prefix "${work}/c")
+expect_fail2("cube-lrup needs cubes"
+  "synsat_synth_c: --cube-lrup requires --cubes with a positive worker count\n"
+  --n 2 --tt 6 --start 1 --max 1 --no-cegar --cubes 0 --cube-lrup)
+expect_fail2("check-joined-drup needs cube splitting"
+  "synsat_synth_c: --check-joined-drup requires fixed DRUP cube splitting\n"
+  --n 2 --tt 6 --start 1 --max 1 --no-cegar --cubes 0 --check-joined-drup)
+expect_fail2("construct-only with proof prefix"
+  "synsat_synth_c: construct-only cannot generate fence or UNSAT proofs\n"
+  --n 2 --tt 8 --construct-only --max 2 --proof-prefix "${work}/z")
+# (CMake cannot pass an empty argv element through execute_process, so
+# the exact "--lrup-prefix needs an output path" message for an empty
+# value is pinned by direct invocation in the SYN-3 report instead.)
+expect_fail("empty lrup-prefix"
+  --n 2 --tt 6 --start 1 --max 1 --no-cegar --cubes 0 --lrup-prefix "")
+expect_fail("unwritable proof path"
+  --n 2 --tt 6 --start 1 --max 1 --no-cegar --cubes 0
+  --proof-prefix "${work}/no_such_dir/p" --check-proofs)
+expect_fail2("proof scope symvar monotone"
+  "synsat_synth_c: proofs with --symvar/--symgroup need the symvar proof scope: native operator order, no monotone basis and no opt-in pruning rule outside that proof\n"
+  --n 2 --tt 8 --start 1 --max 1 --no-cegar --cubes 0 --symvar --monotone
+  --proof-prefix "${work}/m")
+expect_fail2("first-gate bounds with proof"
+  "synsat_synth_c: first-gate bounds require a live-gate free-complement search with at most six inputs; portable proof export for its selector exclusions is still unavailable\n"
+  --n 2 --tt 8 --start 1 --max 1 --no-cegar --cubes 0 --first-gate-bounds
+  --proof-prefix "${work}/f")
+message(STATUS "proof-mode validation: ok")
+
 # --- monotone smoke ---
 expect_ok("monotone and2" mono_out --n 2 --tt 8 --start 1 --max 1 --no-cegar --cubes 0 --seed 0 --monotone)
 line_with("${mono_out}" "\"final\":\"SAT\"" mono_final)
@@ -254,12 +398,6 @@ expect_fail2("auto refused"
 expect_fail2("multi-output refused"
   "synsat_synth_c: --multi-output is not implemented in this build (multi-output search is Phase 8)\n"
   --multi-output --n 2 --target 6 --max 3)
-expect_fail2("proof prefix refused"
-  "synsat_synth_c: --proof-prefix is not implemented in this build (proof recording is Phase 5/12)\n"
-  --n 2 --tt 8 --start 1 --max 1 --proof-prefix "${work}/p")
-expect_fail2("check-proofs refused"
-  "synsat_synth_c: --check-proofs is not implemented in this build (proof recording is Phase 5/12)\n"
-  --n 2 --tt 8 --start 1 --max 1 --check-proofs)
 expect_fail2("math certificate refused"
   "synsat_synth_c: --math-certificate is not implemented in this build (math-certificate wiring is Phase 12)\n"
   --n 2 --tt 8 --start 1 --max 1 --math-certificate "${work}/m.math")

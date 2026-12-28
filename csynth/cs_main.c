@@ -1,6 +1,6 @@
 /* cs_main.c - synsat_synth_c transition executable: the C port of the
- * synsat_synth CLI (SYN-1 solver-free subset + SYN-2A Phase 7 non-proof
- * single-thread search subset).
+ * synsat_synth CLI (SYN-1 solver-free subset + SYN-2A Phase 7
+ * single-thread search + SYN-3 single-solver proof wiring).
  *
  * Implemented: --bound-only, --construct-only, --aiger-out, --witness-cache,
  * --trust-archived-bounds, plus the input-spec flags (--n, --tt, --care,
@@ -14,12 +14,19 @@
  * --initial-polarity/--reduce-star/--restart/--blocking-literals/--shrink/
  * --no-clause-minimization/--clause-subsumption/
  * --binary-implication-simplification/--synthesis-branching/
- * --search-profile standard/--portfolio 1/--cubes 0). JSON field shapes
- * for the implemented modes match the C++ synsat_synth lines.
+ * --search-profile standard/--portfolio 1/--cubes 0), and (SYN-3) the
+ * single-solver proof modes --proof-prefix/--lrup-prefix/
+ * --lrup-binary-prefix (per-budget PREFIX.k<budget>.cnf + .drup/.lrat/
+ * .lratb artifacts, retained LRUP steps streamed per budget),
+ * --check-proofs (in-process cfcert DRUP-forward / LRUP text+binary
+ * verification; failure exits 2 before the budget line, as in C++),
+ * and --proof-timing. JSON field shapes for the implemented modes
+ * match the C++ synsat_synth lines.
  *
  * Refused with a clean usage error (exit 2), never silently
- * accepted-and-ignored: proof flags (--proof-prefix/--lrup-star/--cube-lrup/
- * --check-proofs/--check-joined-drup/--proof-timing, Phases 5/12),
+ * accepted-and-ignored: --cube-lrup with cubes (Phase 11 package;
+ * --cube-lrup without a positive cube count and --check-joined-drup
+ * keep the exact C++ refusal messages),
  * parallel flags (--cubes > 0 and cube subflags, --portfolio > 1 and
  * --portfolio-diversify-restarts, --fence-topology/--filter-fences/
  * --fence-workers, --auto/--auto-conflicts, Phases 11/12), multi-output
@@ -45,6 +52,18 @@
 #include "cs_synthesis.h"
 
 #include "cf_solver.h"
+/* cfcert checkers for --check-proofs (SYN-3). cf_cnf.h is used for the
+ * CfCnf struct only (built in memory below; cf_cnf.o is never linked -
+ * see CMakeLists.txt linkage note). */
+#include "cf_cnf.h"
+/* cf_solver.h (above, via cs_synthesis.h consumers) and cf_drup.h both
+ * typedef a CfDrupStep with different layouts (the solver's owned
+ * step vs the checker's view). Rename the checker's typedef for this
+ * TU only; cf_check_drup's linkage is by function name. */
+#define CfDrupStep CfDrupStepCert
+#include "cf_drup.h"
+#undef CfDrupStep
+#include "cf_lrup.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -94,6 +113,9 @@ static void print_usage(FILE *out) {
       "[--no-clause-minimization] [--clause-subsumption] "
       "[--binary-implication-simplification] [--synthesis-branching] "
       "[--search-profile standard] [--portfolio 1] [--cubes 0] "
+      "[--proof-prefix PATH|--lrup-prefix PATH|--lrup-binary-prefix PATH] "
+      "[--check-proofs] [--proof-timing] [--cube-lrup] "
+      "[--check-joined-drup] "
       "[--aiger-out FILE] [--witness-cache PATH] [--trust-archived-bounds] "
       "[--fanout-elimination-bound] [--complexity-bounds] [--constructive] "
       "[--constructive-attempts N] [--constructive-extra-gates 0..3] "
@@ -103,9 +125,9 @@ static void print_usage(FILE *out) {
       "--start must be a proved lower bound for nontrivial functions. The "
       "search is minimum-only.\n"
       "This build implements the solver-free subset plus single-thread "
-      "non-proof search;\n"
-      "proof, parallel, multi-output and encoder-zoo flags are rejected "
-      "with exit 2.\n");
+      "search with single-solver proofs;\n"
+      "cube packages, parallel, multi-output and encoder-zoo flags are "
+      "rejected with exit 2.\n");
 }
 
 static int fail2(const char *msg) {
@@ -274,7 +296,154 @@ typedef struct {
   int predicted_stop;
   int io_error;
   char errbuf[1024];
+  /* SYN-3 proof wiring: effective proof prefix (NULL = write nothing)
+   * and the --check-proofs switch (the produce/LRUP mode bits live in
+   * opts, mirroring synthesis_cli.cpp's options). */
+  const char *proof_prefix;
+  int check_proofs;
 } SearchCtx;
+
+/* Per-budget proof emission state (the synthesis_cli.cpp on_budget
+ * locals cnf_path/proof_path/proof_output_seconds/check_seconds/
+ * proof_actually_checked). Paths are heap-owned by the callback. */
+typedef struct {
+  char *cnf_path;
+  char *proof_path;
+  double proof_output_seconds;
+  double check_seconds; /* -1 = no checker ran */
+  int actually_checked;
+} ProofEmit;
+
+/* Build a CfCnf in memory from a stored budget CNF (the checker input
+ * database; cf_cnf.o is deliberately not linked - see CMakeLists.txt).
+ * Returns 0 on success (arrays owned by cnf), -1 on OOM. */
+static int budget_to_cf_cnf(const CsBudgetResult *budget, CfCnf *cnf) {
+  size_t i;
+  uint64_t total = 0, off = 0;
+  memset(cnf, 0, sizeof(*cnf));
+  cnf->nclauses = budget->cnf_count;
+  cnf->declared_vars = budget->variables;
+  if (budget->cnf_count > 0 && !budget->cnf) return -1;
+  for (i = 0; i < budget->cnf_count; ++i) total += budget->cnf[i].count;
+  cnf->offsets =
+      (uint64_t *)malloc(sizeof(uint64_t) * (budget->cnf_count + 1));
+  cnf->lits = (int32_t *)malloc(sizeof(int32_t) * (total ? total : 1));
+  if (!cnf->offsets || !cnf->lits) {
+    free(cnf->offsets);
+    free(cnf->lits);
+    memset(cnf, 0, sizeof(*cnf));
+    return -1;
+  }
+  cnf->nlits = (size_t)total;
+  for (i = 0; i < budget->cnf_count; ++i) {
+    cnf->offsets[i] = off;
+    if (budget->cnf[i].count > 0)
+      memcpy(cnf->lits + (size_t)off, budget->cnf[i].lits,
+             budget->cnf[i].count * sizeof(int32_t));
+    off += budget->cnf[i].count;
+  }
+  cnf->offsets[budget->cnf_count] = off;
+  return 0;
+}
+
+static void cf_cnf_manual_free(CfCnf *cnf) {
+  free(cnf->lits);
+  free(cnf->offsets);
+  memset(cnf, 0, sizeof(*cnf));
+}
+
+/* Write a memory proof buffer to a tmpfile and rewind it for a checker
+ * (the C++ StringReadBuffer equivalent). NULL on failure. */
+static FILE *proof_tmpfile(const char *data, size_t len) {
+  FILE *tmp = tmpfile();
+  if (!tmp) return NULL;
+  if (len > 0 && fwrite(data, 1, len, tmp) != len) {
+    fclose(tmp);
+    return NULL;
+  }
+  rewind(tmp);
+  return tmp;
+}
+
+/* --check-proofs verification for one UNSAT budget, mirroring
+ * synthesis_cli.cpp: a streamed (retained-steps) LRUP refutation is
+ * checked from the file just written; a formatted proof is checked
+ * from its buffer. On failure returns -1 with the C++ runtime_error
+ * text in err (exit 2 at the CLI, before the budget line). */
+static int check_budget_proof(const SearchCtx *ctx,
+                              const CsBudgetResult *budget,
+                              const char *proof_path, char *err,
+                              size_t err_cap) {
+  CfCnf cnf;
+  int rc = -1;
+  if (budget_to_cf_cnf(budget, &cnf) != 0) {
+    snprintf(err, err_cap, "out of memory");
+    return -1;
+  }
+  if (ctx->opts->lrup_proof) {
+    CfLrupResult check;
+    FILE *file = NULL;
+    int close_file = 0;
+    cf_lrup_result_init(&check);
+    if (budget->lrup_steps) {
+      if (!proof_path || !*proof_path) {
+        snprintf(err, err_cap, "streamed LRUP refutation has no proof file");
+        goto done;
+      }
+      file = cs_fopen(proof_path, "rb");
+      if (!file) {
+        snprintf(err, err_cap, "cannot reopen proof output: %s", proof_path);
+        goto done;
+      }
+      close_file = 1;
+    } else {
+      const char *data =
+          ctx->opts->lrup_binary_proof ? budget->lrup_binary : budget->lrup;
+      const size_t len = ctx->opts->lrup_binary_proof
+                             ? budget->lrup_binary_len
+                             : budget->lrup_len;
+      file = proof_tmpfile(data ? data : "", len);
+      if (!file) {
+        snprintf(err, err_cap, "out of memory");
+        goto done;
+      }
+      close_file = 1;
+    }
+    check = ctx->opts->lrup_binary_proof
+                ? cf_check_lrup_binary(&cnf, file, NULL, 0)
+                : cf_check_lrup(&cnf, file, NULL, 0, CF_NO_DEADLINE);
+    if (close_file) fclose(file);
+    if (!check.ok || !check.refuted) {
+      snprintf(err, err_cap,
+               "LRUP certificate for budget %d failed the check (line %zu): "
+               "%s",
+               budget->budget, check.failed_line, check.message);
+      goto done;
+    }
+  } else {
+    CfDrupResult check;
+    FILE *file = proof_tmpfile(budget->drup ? budget->drup : "",
+                               budget->drup_len);
+    if (!file) {
+      snprintf(err, err_cap, "out of memory");
+      goto done;
+    }
+    cf_drup_result_init(&check);
+    check = cf_check_drup(&cnf, file, CF_NO_DEADLINE);
+    fclose(file);
+    if (!check.ok || !check.refuted) {
+      snprintf(err, err_cap,
+               "DRUP certificate for budget %d failed the check (lemma "
+               "%zu): %s",
+               budget->budget, check.failed_lemma, check.message);
+      goto done;
+    }
+  }
+  rc = 0;
+done:
+  cf_cnf_manual_free(&cnf);
+  return rc;
+}
 
 static int write_cnf_prefix_file(const char *path, int variables,
                                  const CsStoredClause *clauses, size_t count,
@@ -348,7 +517,7 @@ static int write_trace_files(const CsBudgetResult *budget, const char *prefix,
 
 static void print_search_budget_line(const SearchCtx *ctx,
                                      const CsBudgetResult *budget,
-                                     double seconds) {
+                                     double seconds, const ProofEmit *emit) {
   const CfStats *s = &budget->stats;
   CsSymmetryScope scope;
   size_t i;
@@ -427,12 +596,38 @@ static void print_search_budget_line(const SearchCtx *ctx,
     fprintf(stdout, "\"");
     free(stem);
   }
+  /* Proof fields in synthesis_cli.cpp order: proof_checked(+seconds),
+   * proof_output_seconds, first-gate bounds, proof-timing block, then
+   * proof_cnf/proof_* paths (cube/worker blocks absent on this path). */
+  if (emit && emit->actually_checked)
+    fprintf(stdout, ",\"proof_checked\":true,\"proof_check_seconds\":%.8g",
+            emit->check_seconds);
+  if (emit && emit->proof_output_seconds > 0.0)
+    fprintf(stdout, ",\"proof_output_seconds\":%.8g",
+            emit->proof_output_seconds);
   if (ctx->opts->first_gate_bounds)
     fprintf(stdout,
             ",\"first_gate_choices_excluded\":%d,"
             "\"first_gate_bounds_seconds\":%.8g",
             budget->first_gate_choices_excluded,
             budget->first_gate_bounds_seconds);
+  if (ctx->opts->proof_timing)
+    fprintf(stdout,
+            ",\"solver_search_sum_seconds\":%.8g,"
+            "\"proof_record_sum_seconds\":%.8g,"
+            "\"proof_format_seconds\":%.8g",
+            (double)s->search_ns * 1e-9, (double)s->proof_record_ns * 1e-9,
+            budget->proof_format_seconds);
+  if (emit && emit->cnf_path && emit->proof_path) {
+    fprintf(stdout, ",\"proof_cnf\":\"");
+    json_escape(stdout, emit->cnf_path);
+    fprintf(stdout, "\",\"%s\":\"",
+            ctx->opts->lrup_binary_proof
+                ? "proof_lrat_binary"
+                : (ctx->opts->lrup_proof ? "proof_lrat" : "proof_drup"));
+    json_escape(stdout, emit->proof_path);
+    fprintf(stdout, "\"");
+  }
   scope.symmetric_input_order_applied =
       budget->symmetric_input_order_applied;
   scope.signed_symmetry_order_applied =
@@ -440,7 +635,9 @@ static void print_search_budget_line(const SearchCtx *ctx,
   scope.options_proved_compatible =
       budget->symmetry_options_proved_compatible;
   scope.topology_fence = 0;
-  append_trust_scope_json(cs_search_budget_trust_tier(budget->status), &scope);
+  append_trust_scope_json(
+      cs_search_budget_trust_tier(budget->status, ctx->opts->produce_proof),
+      &scope);
   fprintf(stdout, "}\n");
   fflush(stdout);
 }
@@ -448,15 +645,122 @@ static void print_search_budget_line(const SearchCtx *ctx,
 static int search_budget_callback(const CsBudgetResult *budget, double seconds,
                                   void *ctx_value) {
   SearchCtx *ctx = (SearchCtx *)ctx_value;
+  ProofEmit emit;
   ctx->searched_any = 1;
+  memset(&emit, 0, sizeof(emit));
+  emit.check_seconds = -1.0;
+  /* Proof emission + checking (synthesis_cli.cpp on_budget, before the
+   * budget line prints): per-budget PREFIX.k<K>.cnf + proof file for
+   * UNSAT budgets under a proof prefix, then --check-proofs verifies
+   * the emitted proof in-process. Any failure is fatal (exit 2) with
+   * no budget line, exactly as the C++ throws. */
+  if (ctx->proof_prefix && budget->status == CS_AIG_UNSAT) {
+    const uint64_t output_begin = cf_now_ns();
+    char *stem = fmt_alloc("%s.k%d", ctx->proof_prefix, budget->budget);
+    FILE *proof_file;
+    int write_rc = 0;
+    char write_err[512];
+    write_err[0] = '\0';
+    if (!stem) {
+      snprintf(ctx->errbuf, sizeof(ctx->errbuf), "out of memory");
+      ctx->io_error = 1;
+      return 1;
+    }
+    emit.cnf_path = fmt_alloc("%s.cnf", stem);
+    emit.proof_path =
+        fmt_alloc("%s.%s", stem,
+                  ctx->opts->lrup_binary_proof
+                      ? "lratb"
+                      : (ctx->opts->lrup_proof ? "lrat" : "drup"));
+    free(stem);
+    if (!emit.cnf_path || !emit.proof_path) {
+      snprintf(ctx->errbuf, sizeof(ctx->errbuf), "out of memory");
+      ctx->io_error = 1;
+      free(emit.cnf_path);
+      free(emit.proof_path);
+      return 1;
+    }
+    if (write_cnf_prefix_file(emit.cnf_path, budget->variables, budget->cnf,
+                              budget->cnf_count, ctx->errbuf,
+                              sizeof(ctx->errbuf)) != 0) {
+      ctx->io_error = 1;
+      free(emit.cnf_path);
+      free(emit.proof_path);
+      return 1;
+    }
+    proof_file = cs_fopen(emit.proof_path, "wb");
+    if (!proof_file) {
+      snprintf(ctx->errbuf, sizeof(ctx->errbuf),
+               "cannot open proof output: %s", emit.proof_path);
+      ctx->io_error = 1;
+      free(emit.cnf_path);
+      free(emit.proof_path);
+      return 1;
+    }
+    if (ctx->opts->lrup_proof) {
+      if (budget->lrup_steps) {
+        write_rc = ctx->opts->lrup_binary_proof
+                       ? cs_budget_lrup_write_binary(budget, proof_file,
+                                                     write_err,
+                                                     sizeof(write_err))
+                       : cs_budget_lrup_write_text(budget, proof_file,
+                                                   write_err,
+                                                   sizeof(write_err));
+      } else if (ctx->opts->lrup_binary_proof) {
+        if (budget->lrup_binary_len > 0 &&
+            fwrite(budget->lrup_binary, 1, budget->lrup_binary_len,
+                   proof_file) != budget->lrup_binary_len)
+          write_rc = -1;
+      } else if (budget->lrup_len > 0 &&
+                 fwrite(budget->lrup, 1, budget->lrup_len, proof_file) !=
+                     budget->lrup_len) {
+        write_rc = -1;
+      }
+    } else if (budget->drup_len > 0 &&
+               fwrite(budget->drup, 1, budget->drup_len, proof_file) !=
+                   budget->drup_len) {
+      write_rc = -1;
+    }
+    if (fclose(proof_file) != 0 && write_rc == 0) write_rc = -1;
+    if (write_rc != 0) {
+      if (write_err[0])
+        snprintf(ctx->errbuf, sizeof(ctx->errbuf), "%s", write_err);
+      else
+        snprintf(ctx->errbuf, sizeof(ctx->errbuf),
+                 "cannot finish proof output: %s", emit.proof_path);
+      ctx->io_error = 1;
+      free(emit.cnf_path);
+      free(emit.proof_path);
+      return 1;
+    }
+    emit.proof_output_seconds =
+        (double)(cf_now_ns() - output_begin) / 1000000000.0;
+  }
+  if (ctx->check_proofs && budget->status == CS_AIG_UNSAT) {
+    const uint64_t check_begin = cf_now_ns();
+    if (check_budget_proof(ctx, budget, emit.proof_path, ctx->errbuf,
+                           sizeof(ctx->errbuf)) != 0) {
+      ctx->io_error = 1;
+      free(emit.cnf_path);
+      free(emit.proof_path);
+      return 1;
+    }
+    emit.check_seconds =
+        (double)(cf_now_ns() - check_begin) / 1000000000.0;
+    emit.actually_checked = 1;
+  }
   if (ctx->trace_prefix) {
     if (write_trace_files(budget, ctx->trace_prefix, ctx->errbuf,
                           sizeof(ctx->errbuf)) != 0) {
       ctx->io_error = 1;
+      free(emit.cnf_path);
+      free(emit.proof_path);
       return 1;
     }
   }
-  print_search_budget_line(ctx, budget, seconds);
+  print_search_budget_line(ctx, budget, seconds, &emit);
+  free(emit.cnf_path);
+  free(emit.proof_path);
   if (ctx->time_limit > 0.0 && budget->status == CS_AIG_UNSAT) {
     double growth = 1.0;
     double predicted;
@@ -582,6 +886,18 @@ int main(int argc, char **argv) {
   int opt_portfolio = 1;
   int opt_cube_workers = -1;
   double opt_time_limit = 0.0;
+  /* SYN-3 proof-mode locals (synthesis_cli.cpp parser variables). */
+  const char *opt_proof_prefix = NULL;
+  const char *opt_lrup_prefix = NULL;
+  const char *opt_lrup_binary_prefix = NULL;
+  int opt_produce_proof = 0;
+  int opt_lrup_proof = 0;
+  int opt_lrup_binary_proof = 0;
+  int opt_cube_lrup = 0;
+  int opt_check_proofs = 0;
+  int opt_check_joined_drup = 0;
+  int opt_proof_timing = 0;
+  const char *effective_proof_prefix = NULL;
 
   cs_options_init(&options);
 
@@ -970,21 +1286,40 @@ int main(int argc, char **argv) {
                      "implemented in this build (parallel search is "
                      "Phase 11)");
       opt_cube_workers = v;
-    } else if (strcmp(arg, "--proof-prefix") == 0 || strcmp(arg, "--lrup-prefix") == 0 ||
-               strcmp(arg, "--lrup-binary-prefix") == 0) {
+    } else if (strcmp(arg, "--proof-prefix") == 0) {
       TAKE_VALUE(arg);
-      if (strcmp(arg, "--lrup-prefix") == 0 && !*value)
-        return fail2("--lrup-prefix needs an output path");
-      if (strcmp(arg, "--lrup-binary-prefix") == 0 && !*value)
-        return fail2("--lrup-binary-prefix needs an output path");
-      return refuse_not_implemented(arg,
-                                    "proof recording is Phase 5/12");
+      opt_proof_prefix = value;
+      opt_produce_proof = 1;
+    } else if (strcmp(arg, "--lrup-prefix") == 0) {
+      TAKE_VALUE(arg);
+      opt_lrup_prefix = value;
+      if (!*value) return fail2("--lrup-prefix needs an output path");
+      opt_produce_proof = 1;
+      opt_lrup_proof = 1;
+    } else if (strcmp(arg, "--lrup-binary-prefix") == 0) {
+      TAKE_VALUE(arg);
+      opt_lrup_binary_prefix = value;
+      if (!*value) return fail2("--lrup-binary-prefix needs an output path");
+      opt_produce_proof = 1;
+      opt_lrup_proof = 1;
+      opt_lrup_binary_proof = 1;
     } else if (strcmp(arg, "--cube-lrup") == 0) {
-      return refuse_not_implemented(arg, "proof recording is Phase 5/12");
-    } else if (strcmp(arg, "--check-proofs") == 0 ||
-               strcmp(arg, "--check-joined-drup") == 0 ||
-               strcmp(arg, "--proof-timing") == 0) {
-      return refuse_not_implemented(arg, "proof recording is Phase 5/12");
+      /* Sets produce+LRUP+check like synthesis_cli.cpp; the positive
+       * cube count it needs is Phase 11, so the post-parse check below
+       * refuses every reachable combination with the C++ message. */
+      opt_cube_lrup = 1;
+      opt_produce_proof = 1;
+      opt_lrup_proof = 1;
+      opt_check_proofs = 1;
+    } else if (strcmp(arg, "--check-proofs") == 0) {
+      opt_check_proofs = 1;
+      opt_produce_proof = 1;
+    } else if (strcmp(arg, "--check-joined-drup") == 0) {
+      opt_check_joined_drup = 1;
+      opt_check_proofs = 1;
+      opt_produce_proof = 1;
+    } else if (strcmp(arg, "--proof-timing") == 0) {
+      opt_proof_timing = 1;
     } else if (strcmp(arg, "--math-certificate") == 0) {
       TAKE_VALUE(arg);
       if (!*value)
@@ -1244,6 +1579,29 @@ int main(int argc, char **argv) {
     fprintf(stderr, "WARNING: archived four-input bounds are conditional on "
                     "historical solver verdicts, not checked proofs.\n");
 
+  /* Proof-mode cross-validation (synthesis_cli.cpp): DRUP vs LRUP,
+   * ASCII vs binary LRUP, cube-LRUP needs a positive cube count
+   * (Phase 11), joined-DRUP needs fixed DRUP cube splitting. The
+   * --auto and --fence-topology arms are unreachable here (refused at
+   * parse) and --portfolio > 1 likewise, so they need no branch. */
+  if (opt_lrup_proof) {
+    if (opt_lrup_prefix && opt_lrup_binary_prefix)
+      return fail2("choose ASCII or binary LRUP output");
+    if (opt_proof_prefix && *opt_proof_prefix)
+      return fail2("choose DRUP or LRUP output");
+    if (opt_cube_lrup && opt_cube_workers <= 0)
+      return fail2("--cube-lrup requires --cubes with a positive worker "
+                   "count");
+    effective_proof_prefix =
+        opt_lrup_binary_prefix && *opt_lrup_binary_prefix
+            ? opt_lrup_binary_prefix
+            : (opt_lrup_prefix && *opt_lrup_prefix ? opt_lrup_prefix : NULL);
+  } else if (opt_proof_prefix && *opt_proof_prefix) {
+    effective_proof_prefix = opt_proof_prefix;
+  }
+  if (opt_check_joined_drup && (opt_lrup_proof || opt_cube_workers <= 0))
+    return fail2("--check-joined-drup requires fixed DRUP cube splitting");
+
   if (bound_only) {
     const int lower = cs_circuit_lower_bound(
         n, truth, care, (size_t)row_count, options.trust_archived_bounds,
@@ -1311,7 +1669,16 @@ int main(int argc, char **argv) {
     sopts.search_profile = opt_search_profile;
     sopts.portfolio_workers = opt_portfolio;
     sopts.cube_workers = opt_cube_workers;
+    sopts.produce_proof = opt_produce_proof;
+    sopts.lrup_proof = opt_lrup_proof;
+    sopts.lrup_binary_proof = opt_lrup_binary_proof;
+    /* Stream single-solver refutations to the proof file from the
+     * solver's retained steps (portfolio_workers <= 1 here). */
+    sopts.lrup_retain_steps = opt_lrup_proof && opt_portfolio <= 1;
+    sopts.proof_timing = opt_proof_timing;
     memset(&ctx, 0, sizeof(ctx));
+    ctx.proof_prefix = effective_proof_prefix;
+    ctx.check_proofs = opt_check_proofs;
     ctx.trace_prefix = trace_cnf_prefix;
     ctx.opts = &sopts;
     ctx.time_limit = opt_time_limit;
@@ -1345,7 +1712,11 @@ int main(int argc, char **argv) {
       return 1;
     }
     if (sopts.base.complexity_bounds || sopts.base.trust_archived_bounds) {
-      const int floor_budget = result.mathematical_lower_bound;
+      /* Proof mode reports the certified floor as first_budget (the
+       * heuristic/archived floor must not skip proof budgets). */
+      const int floor_budget = sopts.produce_proof
+                                   ? result.certified_math_lower_bound
+                                   : result.mathematical_lower_bound;
       int first_budget = 1;
       CsSymmetryScope scope;
       if (start_budget > first_budget) first_budget = start_budget;
@@ -1386,8 +1757,9 @@ int main(int argc, char **argv) {
       final_scope.symmetric_input_order_applied = 0;
       final_scope.signed_symmetry_order_applied = 0;
     }
-    final_tier = cs_search_minimum_trust_tier(
-        result.status, sopts.base.trust_archived_bounds);
+    final_tier = cs_search_minimum_trust_tier(result.status,
+                                              sopts.produce_proof,
+                                              sopts.base.trust_archived_bounds);
     if (result.status == CS_AIG_SAT) {
       if (aiger_out) {
         char *text = NULL;
@@ -1499,6 +1871,11 @@ int main(int argc, char **argv) {
 
   /* --construct-only */
   {
+    if (effective_proof_prefix) {
+      free(truth);
+      free(care);
+      return fail2("construct-only cannot generate fence or UNSAT proofs");
+    }
     const int lower = cs_circuit_lower_bound(
         n, truth, care, (size_t)row_count, options.trust_archived_bounds, 0);
     CsConstructiveResult w;

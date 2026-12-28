@@ -3,10 +3,22 @@
  * zero-gate shortcuts, CEGAR row/refinement policies, cardinality modes,
  * monotone basis, first-gate bounds, trace-CNF retention, symmetry scope
  * fields, conflict-budget UNKNOWN, and the native-cardinality refusal.
+ * SYN-3 adds the proof-mode sections: DRUP/LRUP (retained and formatted)
+ * artifacts checked with the cfcert checkers, trust tiers, the
+ * archived-floor proof bypass, and proof-option refusals.
  * Verdicts and witness semantics are pinned; solver trajectories are not. */
 #include "cs_synthesis.h"
 
+/* cfcert checker APIs for the SYN-3 proof sections. The CfCnf input
+ * database is built in memory from the stored budget CNF (cf_cnf.o is
+ * not linked into this test - see csynth/CMakeLists.txt). */
+#include "cf_cnf.h"
+#include "cf_drup.h"
+#include "cf_lrup.h"
+#include "cf_lrup_log.h"
+
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static int failures = 0;
@@ -60,6 +72,137 @@ static int abort_callback(const CsBudgetResult *budget, double seconds,
   (void)seconds;
   *count += 1;
   return 1;
+}
+
+/* --- SYN-3 proof helpers ------------------------------------------- */
+
+/* Build a CfCnf (checker input) from a stored budget CNF. */
+static int budget_to_cf_cnf(const CsBudgetResult *budget, CfCnf *cnf) {
+  size_t i;
+  uint64_t total = 0, off = 0;
+  memset(cnf, 0, sizeof(*cnf));
+  cnf->nclauses = budget->cnf_count;
+  cnf->declared_vars = budget->variables;
+  for (i = 0; i < budget->cnf_count; ++i) total += budget->cnf[i].count;
+  cnf->offsets =
+      (uint64_t *)malloc(sizeof(uint64_t) * (budget->cnf_count + 1));
+  cnf->lits = (int32_t *)malloc(sizeof(int32_t) * (total ? total : 1));
+  if (!cnf->offsets || !cnf->lits) {
+    free(cnf->offsets);
+    free(cnf->lits);
+    memset(cnf, 0, sizeof(*cnf));
+    return -1;
+  }
+  cnf->nlits = (size_t)total;
+  for (i = 0; i < budget->cnf_count; ++i) {
+    cnf->offsets[i] = off;
+    if (budget->cnf[i].count > 0)
+      memcpy(cnf->lits + (size_t)off, budget->cnf[i].lits,
+             budget->cnf[i].count * sizeof(int32_t));
+    off += budget->cnf[i].count;
+  }
+  cnf->offsets[budget->cnf_count] = off;
+  return 0;
+}
+
+static void cf_cnf_manual_free(CfCnf *cnf) {
+  free(cnf->lits);
+  free(cnf->offsets);
+  memset(cnf, 0, sizeof(*cnf));
+}
+
+/* Scratch-file proof stream (wb+ then rewind; removed by the caller).
+ * Avoids tmpfile(), which MSVC deprecates under /WX. */
+static FILE *test_fopen_rw(const char *path) {
+#if defined(_WIN32)
+  FILE *f = NULL;
+  if (fopen_s(&f, path, "wb+") != 0) return NULL;
+  return f;
+#else
+  return fopen(path, "wb+");
+#endif
+}
+
+static FILE *scratch_proof(const char *path, const char *data, size_t len) {
+  FILE *f = test_fopen_rw(path);
+  if (!f) return NULL;
+  if (len > 0 && fwrite(data, 1, len, f) != len) {
+    fclose(f);
+    return NULL;
+  }
+  rewind(f);
+  return f;
+}
+
+static int check_drup_buffer(const CsBudgetResult *budget) {
+  CfCnf cnf;
+  CfDrupResult r;
+  FILE *f;
+  int ok;
+  if (budget_to_cf_cnf(budget, &cnf) != 0) return 0;
+  f = scratch_proof("cs_test_drup.scratch",
+                    budget->drup ? budget->drup : "", budget->drup_len);
+  if (!f) {
+    cf_cnf_manual_free(&cnf);
+    return 0;
+  }
+  r = cf_check_drup(&cnf, f, CF_NO_DEADLINE);
+  fclose(f);
+  remove("cs_test_drup.scratch");
+  ok = r.ok && r.refuted;
+  cf_cnf_manual_free(&cnf);
+  return ok;
+}
+
+static int check_lrup_buffer(const CsBudgetResult *budget, int binary) {
+  CfCnf cnf;
+  CfLrupResult r;
+  FILE *f;
+  int ok;
+  if (budget_to_cf_cnf(budget, &cnf) != 0) return 0;
+  f = scratch_proof("cs_test_lrup.scratch",
+                    binary ? budget->lrup_binary : budget->lrup,
+                    binary ? budget->lrup_binary_len : budget->lrup_len);
+  if (!f) {
+    cf_cnf_manual_free(&cnf);
+    return 0;
+  }
+  r = binary ? cf_check_lrup_binary(&cnf, f, NULL, 0)
+             : cf_check_lrup(&cnf, f, NULL, 0, CF_NO_DEADLINE);
+  fclose(f);
+  remove("cs_test_lrup.scratch");
+  ok = r.ok && r.refuted;
+  cf_cnf_manual_free(&cnf);
+  return ok;
+}
+
+typedef struct {
+  CfLrupLogIter iter;
+} LrupSourceCtx;
+
+static bool lrup_source_next(void *ctx, CfLrupStep *out) {
+  LrupSourceCtx *c = (LrupSourceCtx *)ctx;
+  return cf_lrup_log_iter_next(&c->iter, out);
+}
+
+/* Check a retained LRUP refutation in memory (steps-source checker). */
+static int check_lrup_retained(const CsBudgetResult *budget) {
+  CfCnf cnf;
+  LrupSourceCtx ctx;
+  CfLrupStepSource source;
+  CfLrupResult r;
+  int ok;
+  if (!budget->lrup_steps) return 0;
+  if (budget_to_cf_cnf(budget, &cnf) != 0) return 0;
+  cf_lrup_log_iter_init(&ctx.iter, (const CfLrupLog *)budget->lrup_steps);
+  source.ctx = &ctx;
+  source.next = lrup_source_next;
+  r = cf_check_lrup_steps_source(&cnf, source, NULL, 0, NULL, 0,
+                                 CF_NO_DEADLINE);
+  cf_lrup_log_iter_free(&ctx.iter);
+  ok = r.ok && r.refuted;
+  cf_cnf_manual_free(&cnf);
+  return ok;
 }
 
 int main(void) {
@@ -332,6 +475,174 @@ int main(void) {
     }
     CHECK(detected, "witness tamper detected");
   }
+  cs_minimum_result_clear(&result);
+
+  /* --- SYN-3 proof modes: DRUP/LRUP artifacts checked by cfcert --- */
+  make_tables(2, 0x6, 0, truth, care); /* XOR2: UNSAT at k=1,2 */
+
+  /* DRUP formatted proof at an UNSAT budget checks forward. */
+  base_options(&opts);
+  opts.produce_proof = 1;
+  rc = cs_solve_aig_minimum_budget(2, truth, care, 4, 1, &opts, NULL, 0,
+                                   &budget, err, sizeof(err));
+  CHECK(rc == 0 && budget.status == CS_AIG_UNSAT, "DRUP budget UNSAT");
+  if (rc == 0) {
+    CHECK(budget.cnf_count == (size_t)budget.clauses && budget.clauses > 0,
+          "DRUP budget CNF retained");
+    CHECK(budget.drup != NULL && budget.drup_len > 0, "DRUP text present");
+    CHECK(check_drup_buffer(&budget), "DRUP proof checks (forward)");
+    CHECK(!budget.lrup_steps, "DRUP mode retains no LRUP steps");
+    CHECK(budget.proof_format_seconds == 0.0,
+          "format seconds zero without proof-timing");
+    CHECK(cs_search_budget_trust_tier(budget.status, 1) ==
+              CS_TRUST_PROOF_BACKED,
+          "UNSAT proof budget tier proof-backed");
+  }
+  cs_budget_result_clear(&budget);
+
+  /* DRUP on a SAT budget: no proof text. */
+  base_options(&opts);
+  opts.produce_proof = 1;
+  rc = cs_solve_aig_minimum_budget(2, truth, care, 4, 3, &opts, NULL, 0,
+                                   &budget, err, sizeof(err));
+  CHECK(rc == 0 && budget.status == CS_AIG_SAT, "DRUP SAT budget");
+  if (rc == 0) CHECK(budget.drup_len == 0, "SAT budget has empty DRUP");
+  cs_budget_result_clear(&budget);
+
+  /* LRUP retained steps: in-memory steps-source check + binary stream
+   * checked by the binary checker. */
+  base_options(&opts);
+  opts.produce_proof = 1;
+  opts.lrup_proof = 1;
+  opts.lrup_retain_steps = 1;
+  rc = cs_solve_aig_minimum_budget(2, truth, care, 4, 2, &opts, NULL, 0,
+                                   &budget, err, sizeof(err));
+  CHECK(rc == 0 && budget.status == CS_AIG_UNSAT, "LRUP retained UNSAT");
+  if (rc == 0) {
+    FILE *f;
+    CfCnf cnf;
+    CfLrupResult lr;
+    CHECK(budget.lrup_steps != NULL, "retained LRUP steps present");
+    CHECK(check_lrup_retained(&budget), "retained LRUP steps check");
+    f = test_fopen_rw("cs_test_lratb.scratch");
+    CHECK(f != NULL, "binary scratch opens");
+    if (f) {
+      char werr[256];
+      werr[0] = '\0';
+      CHECK(cs_budget_lrup_write_binary(&budget, f, werr, sizeof(werr)) == 0,
+            "retained LRUP binary write");
+      rewind(f);
+      CHECK(budget_to_cf_cnf(&budget, &cnf) == 0, "binary check CNF build");
+      lr = cf_check_lrup_binary(&cnf, f, NULL, 0);
+      CHECK(lr.ok && lr.refuted, "retained LRUP binary checks");
+      cf_cnf_manual_free(&cnf);
+      fclose(f);
+      remove("cs_test_lratb.scratch");
+    }
+    f = test_fopen_rw("cs_test_lrat.scratch");
+    CHECK(f != NULL, "text scratch opens");
+    if (f) {
+      char werr[256];
+      werr[0] = '\0';
+      CHECK(cs_budget_lrup_write_text(&budget, f, werr, sizeof(werr)) == 0,
+            "retained LRUP text write");
+      rewind(f);
+      CHECK(budget_to_cf_cnf(&budget, &cnf) == 0, "text check CNF build");
+      lr = cf_check_lrup(&cnf, f, NULL, 0, CF_NO_DEADLINE);
+      CHECK(lr.ok && lr.refuted, "retained LRUP text checks");
+      cf_cnf_manual_free(&cnf);
+      fclose(f);
+      remove("cs_test_lrat.scratch");
+    }
+  }
+  cs_budget_result_clear(&budget);
+
+  /* LRUP formatted (non-retained) text and binary buffers check. */
+  base_options(&opts);
+  opts.produce_proof = 1;
+  opts.lrup_proof = 1;
+  rc = cs_solve_aig_minimum_budget(2, truth, care, 4, 1, &opts, NULL, 0,
+                                   &budget, err, sizeof(err));
+  CHECK(rc == 0 && budget.status == CS_AIG_UNSAT && budget.lrup_len > 0 &&
+            !budget.lrup_steps,
+        "LRUP text formatted");
+  if (rc == 0) CHECK(check_lrup_buffer(&budget, 0), "LRUP text checks");
+  cs_budget_result_clear(&budget);
+
+  base_options(&opts);
+  opts.produce_proof = 1;
+  opts.lrup_proof = 1;
+  opts.lrup_binary_proof = 1;
+  rc = cs_solve_aig_minimum_budget(2, truth, care, 4, 1, &opts, NULL, 0,
+                                   &budget, err, sizeof(err));
+  CHECK(rc == 0 && budget.status == CS_AIG_UNSAT &&
+            budget.lrup_binary_len > 0 && !budget.lrup_steps,
+        "LRUP binary formatted");
+  if (rc == 0) CHECK(check_lrup_buffer(&budget, 1), "LRUP binary checks");
+  cs_budget_result_clear(&budget);
+
+  /* Trust tiers with proof recording (synth_*_trust_tier mirrors). */
+  CHECK(cs_search_budget_trust_tier(CS_AIG_UNSAT, 0) ==
+            CS_TRUST_SEARCH_CONDITIONAL,
+        "UNSAT budget tier search-conditional without proof");
+  CHECK(cs_search_budget_trust_tier(CS_AIG_SAT, 0) == CS_TRUST_PROOF_BACKED,
+        "SAT budget tier proof-backed");
+  CHECK(cs_search_minimum_trust_tier(CS_AIG_UNSAT, 1, 1) ==
+            CS_TRUST_PROOF_BACKED,
+        "minimum proof tier ignores archived downgrade");
+  CHECK(cs_search_minimum_trust_tier(CS_AIG_UNSAT, 0, 1) ==
+            CS_TRUST_BOUND_CONDITIONAL,
+        "minimum archived tier bound-conditional without proof");
+
+  /* Proof mode bypasses the archived/heuristic floor: XOR2 budgets
+   * 1..3 are all searched even though the mathematical floor is 3. */
+  base_options(&opts);
+  opts.base.trust_archived_bounds = 1;
+  opts.produce_proof = 1;
+  callback_count = 0;
+  rc = cs_minimum_aig(2, truth, care, 4, 1, 3, &opts, counting_callback,
+                      &callback_count, &result, err, sizeof(err));
+  CHECK(rc == 0 && result.status == CS_AIG_SAT && result.steps == 3,
+        "proof archived bypass SAT");
+  CHECK(callback_count == 3, "proof mode searches every budget from start");
+  cs_minimum_result_clear(&result);
+
+  /* Proof-option refusals (never silently accepted/or faked). */
+  base_options(&opts);
+  opts.produce_proof = 1;
+  opts.lrup_binary_proof = 1; /* binary without LRUP logging */
+  rc = cs_minimum_aig(2, truth, care, 4, 1, 1, &opts, NULL, NULL, &result,
+                      err, sizeof(err));
+  CHECK(rc == -1 && strstr(err, "binary LRUP") != NULL,
+        "binary without LRUP refused");
+  cs_minimum_result_clear(&result);
+
+  base_options(&opts);
+  opts.lrup_proof = 1; /* LRUP without proof generation */
+  rc = cs_minimum_aig(2, truth, care, 4, 1, 1, &opts, NULL, NULL, &result,
+                      err, sizeof(err));
+  CHECK(rc == -1 && strstr(err, "LRUP requires proof") != NULL,
+        "LRUP without produce refused");
+  cs_minimum_result_clear(&result);
+
+  base_options(&opts);
+  opts.produce_proof = 1;
+  opts.first_gate_bounds = 1;
+  rc = cs_minimum_aig(2, truth, care, 4, 1, 1, &opts, NULL, NULL, &result,
+                      err, sizeof(err));
+  CHECK(rc == -1 && strstr(err, "first-gate bounds") != NULL,
+        "first-gate bounds with proof refused");
+  cs_minimum_result_clear(&result);
+
+  make_tables(2, 0x8, 0, truth, care);
+  base_options(&opts);
+  opts.produce_proof = 1;
+  opts.base.monotone = 1;
+  opts.base.symmetric_input_order = 1; /* forced outside proved scope */
+  rc = cs_minimum_aig(2, truth, care, 4, 1, 1, &opts, NULL, NULL, &result,
+                      err, sizeof(err));
+  CHECK(rc == -1 && strstr(err, "symvar proof scope") != NULL,
+        "proof scope symvar+monotone refused");
   cs_minimum_result_clear(&result);
 
   if (failures) {

@@ -11,8 +11,11 @@
  *   - --cubes auto (-1) runs the single-thread path (Phase 11 threads);
  *   - SD0/GE JSON blocks are omitted (counters are zero; enabling the
  *     census/SOB env knobs is refused, Phase 12 D6);
- *   - topology fences, portfolios, cubes, proofs and the encoder zoo are
- *     refused at the CLI/library boundary (Phases 5/8/11/12).
+ *   - topology fences, portfolios, cubes and the encoder zoo are
+ *     refused at the CLI/library boundary (Phases 8/11). Single-solver
+ *     proof modes (DRUP/LRUP text/binary, retained LRUP steps,
+ *     --proof-timing) are implemented (SYN-3); cube proof packages are
+ *     Phase 11.
  * Encoding identity (variable creation order, clause order/content) is
  * otherwise transliterated from SsvAigEncoding so the --no-cegar golden
  * configuration matches the C++ tool clause for clause. */
@@ -25,6 +28,10 @@
 #include "cf_solver.h"
 #include "cf_mt64.h"
 #include "cf_options.h"
+/* Retained LRUP log + step writers (SYN-3 retained-steps streaming). */
+#include "cf_lrup.h"
+#include "cf_lrup_binary.h"
+#include "cf_lrup_log.h"
 
 #include <errno.h>
 #include <limits.h>
@@ -179,6 +186,11 @@ void cs_search_options_init(CsSearchOptions *options) {
   options->search_profile = CS_SEARCH_PROFILE_STANDARD;
   options->portfolio_workers = 1;
   options->cube_workers = -1;
+  options->produce_proof = 0;
+  options->lrup_proof = 0;
+  options->lrup_binary_proof = 0;
+  options->lrup_retain_steps = 0;
+  options->proof_timing = 0;
   options->factored_mux = 0;
   options->prefix_colex = 0;
   options->clause_insertion_order = CS_CLAUSE_ORDER_ORIGINAL;
@@ -192,18 +204,22 @@ const char *cs_aig_status_name(int status) {
   }
 }
 
-/* synth_budget_trust_tier with proof_recorded always false (no proof
- * recording in this slice): SAT is simulation-checked -> proof-backed. */
-int cs_search_budget_trust_tier(int status) {
+/* synth_budget_trust_tier: SAT is simulation-checked -> proof-backed;
+ * UNSAT is proof-backed only when proof recording is on. */
+int cs_search_budget_trust_tier(int status, int produce_proof) {
   if (status == CS_AIG_UNKNOWN) return CS_TRUST_UNKNOWN;
   if (status == CS_AIG_SAT) return CS_TRUST_PROOF_BACKED;
-  return CS_TRUST_SEARCH_CONDITIONAL;
+  return produce_proof ? CS_TRUST_PROOF_BACKED : CS_TRUST_SEARCH_CONDITIONAL;
 }
 
-/* synth_minimum_trust_tier with proof_recorded always false. */
-int cs_search_minimum_trust_tier(int status, int trust_archived_bounds) {
+/* synth_minimum_trust_tier: proof mode skips budgets only on the
+ * certified floor, so an archived floor cannot downgrade it. */
+int cs_search_minimum_trust_tier(int status, int produce_proof,
+                                 int trust_archived_bounds) {
   if (status == CS_AIG_UNKNOWN) return CS_TRUST_UNKNOWN;
-  if (trust_archived_bounds) return CS_TRUST_BOUND_CONDITIONAL;
+  if (trust_archived_bounds && !produce_proof)
+    return CS_TRUST_BOUND_CONDITIONAL;
+  if (produce_proof) return CS_TRUST_PROOF_BACKED;
   return CS_TRUST_SEARCH_CONDITIONAL;
 }
 
@@ -227,6 +243,108 @@ void cs_budget_result_clear(CsBudgetResult *result) {
   result->cegar_clause_offsets = NULL;
   free(result->cegar_round_variables);
   result->cegar_round_variables = NULL;
+  free(result->drup);
+  result->drup = NULL;
+  result->drup_len = 0;
+  free(result->lrup);
+  result->lrup = NULL;
+  result->lrup_len = 0;
+  free(result->lrup_binary);
+  result->lrup_binary = NULL;
+  result->lrup_binary_len = 0;
+  if (result->lrup_steps) {
+    cf_lrup_log_free((CfLrupLog *)result->lrup_steps);
+    free(result->lrup_steps);
+    result->lrup_steps = NULL;
+  }
+}
+
+/* Stream a retained refutation (write_lrup_steps/write_lrup_binary_steps
+ * forms). The text form consumes the chunked log directly; the binary
+ * form materializes the step array for cf_write_lrup_binary_steps
+ * (per-budget only, freed before returning - the retained log itself is
+ * the streamed carrier, exactly as the C++ CLI streams it). */
+int cs_budget_lrup_write_text(const CsBudgetResult *result, FILE *out,
+                              char *err, size_t err_cap) {
+  if (!result || !out || !result->lrup_steps)
+    return set_err(err, err_cap, "no retained LRUP steps in budget result");
+  if (!cf_lrup_log_write_text(out, (uint64_t)result->cnf_count,
+                              (const CfLrupLog *)result->lrup_steps, err,
+                              err_cap))
+    return -1;
+  return 0;
+}
+
+int cs_budget_lrup_write_binary(const CsBudgetResult *result, FILE *out,
+                                char *err, size_t err_cap) {
+  const CfLrupLog *log;
+  CfLrupLogIter iter;
+  CfLrupStep *steps = NULL;
+  size_t len = 0, cap = 0;
+  int ok = 0;
+  int materialized = 1;
+  if (!result || !out || !result->lrup_steps)
+    return set_err(err, err_cap, "no retained LRUP steps in budget result");
+  log = (const CfLrupLog *)result->lrup_steps;
+  cf_lrup_log_iter_init(&iter, log);
+  for (;;) {
+    CfLrupStep step;
+    CfLrupStep copy;
+    if (!cf_lrup_log_iter_next(&iter, &step)) break;
+    if (len == cap) {
+      size_t next_cap = cap ? cap * 2 : 1024;
+      CfLrupStep *next =
+          (CfLrupStep *)realloc(steps, next_cap * sizeof(CfLrupStep));
+      if (!next) { materialized = 0; break; }
+      steps = next;
+      cap = next_cap;
+    }
+    memset(&copy, 0, sizeof(copy));
+    if (step.deletion == 0) {
+      if (step.n_literals > 0) {
+        copy.literals = (const int32_t *)malloc(step.n_literals *
+                                                sizeof(int32_t));
+        if (!copy.literals) { materialized = 0; break; }
+        memcpy((void *)copy.literals, step.literals,
+               step.n_literals * sizeof(int32_t));
+      }
+      if (step.n_hints > 0) {
+        copy.hints =
+            (const int64_t *)malloc(step.n_hints * sizeof(int64_t));
+        if (!copy.hints) {
+          free((void *)copy.literals);
+          materialized = 0;
+          break;
+        }
+        memcpy((void *)copy.hints, step.hints,
+               step.n_hints * sizeof(int64_t));
+      }
+      copy.n_literals = step.n_literals;
+      copy.n_hints = step.n_hints;
+    } else {
+      copy.deletion = step.deletion;
+    }
+    steps[len++] = copy;
+  }
+  ok = materialized && !iter.error &&
+       cf_write_lrup_binary_steps(out, (uint64_t)result->cnf_count, steps, len,
+                                  err, err_cap);
+  {
+    size_t i;
+    for (i = 0; i < len; ++i) {
+      free((void *)steps[i].literals);
+      free((void *)steps[i].hints);
+    }
+  }
+  free(steps);
+  {
+    const int iter_error = iter.error;
+    cf_lrup_log_iter_free(&iter);
+    if (!ok && err && err_cap > 0 && err[0] == '\0')
+      set_err(err, err_cap, iter_error ? "failed reading LRUP log"
+                                       : "out of memory");
+  }
+  return ok ? 0 : -1;
 }
 
 void cs_minimum_result_clear(CsMinimumResult *result) {
@@ -371,12 +489,45 @@ static int require_monotone_scope(const CsSearchOptions *options, char *err,
   return 0;
 }
 
+/* Proof option relations (SsvAigEncoding constructor +
+ * solve_budget_internal throws). */
+static int validate_proof_options(const CsSearchOptions *options, char *err,
+                                  size_t err_cap) {
+  if (options->lrup_binary_proof && !options->lrup_proof)
+    return set_err(err, err_cap,
+                   "binary LRUP output requires LRUP proof logging");
+  if (options->lrup_proof && !options->produce_proof)
+    return set_err(err, err_cap, "LRUP requires proof generation");
+  if (options->lrup_binary_proof && options->portfolio_workers > 1)
+    return set_err(err, err_cap,
+                   "binary LRUP output requires a single solver worker");
+  return 0;
+}
+
+/* require_certified_symmetry_scope: forced symvar/symgroup orders in
+ * proof mode need the proved scope. Checked before the monotone scope
+ * rules, mirroring the C++ minimum_aig entry order. */
+static int require_certified_symmetry_scope(const CsSearchOptions *options,
+                                            char *err, size_t err_cap) {
+  const CsOptions *b = &options->base;
+  if (!options->produce_proof) return 0;
+  if ((b->symmetric_input_order == 1 || b->signed_symmetry_order == 1) &&
+      !cs_symmetry_options_proved_compatible(b))
+    return set_err(err, err_cap,
+                   "proofs with --symvar/--symgroup need the symvar proof "
+                   "scope: native operator order, no monotone basis and no "
+                   "opt-in pruning rule outside that proof");
+  return 0;
+}
+
 /* Zoo / parallel / profile refusals. cube_workers must already be
  * normalized (-1 auto -> 0) by the caller. The first_gate_bounds
  * precondition mirrors the C++ encoder throw. */
 static int validate_search_options(const CsSearchOptions *options, int n,
                                    char *err, size_t err_cap) {
   const CsOptions *b = &options->base;
+  int proof_rc = validate_proof_options(options, err, err_cap);
+  if (proof_rc != 0) return proof_rc;
   if (options->exactly_one == CS_EXACTLY_ONE_NATIVE)
     return set_err(err, err_cap,
                    "--cardinality native is not implemented in this build: "
@@ -462,7 +613,8 @@ static int validate_search_options(const CsSearchOptions *options, int n,
   if (options->restart_policy < 0 || options->restart_policy > 2)
     return set_err(err, err_cap, "unknown restart policy");
   if (options->first_gate_bounds &&
-      (n > 6 || !options->all_steps_used || b->monotone))
+      (n > 6 || !options->all_steps_used || options->produce_proof ||
+       b->monotone))
     return set_err(err, err_cap,
                    "first-gate bounds require a live-gate free-complement "
                    "search with at most six inputs; portable proof export "
@@ -479,6 +631,8 @@ static int validate_spec_and_options(int n, const uint8_t *truth,
                                      const CsSearchOptions *options,
                                      char *err, size_t err_cap) {
   int rc = validate_tables(n, truth, care, rows, err, err_cap);
+  if (rc != 0) return rc;
+  rc = require_certified_symmetry_scope(options, err, err_cap);
   if (rc != 0) return rc;
   if (options->base.monotone) {
     rc = require_monotone_extension(n, truth, care, rows, err, err_cap);
@@ -1927,6 +2081,21 @@ static int enc_configure_solver(Enc *e) {
   if (cf_configure(e->solver, &o) != CF_OK)
     return enc_fail(e, -2, "out of memory");
   cf_set_synthesis_branching(e->solver, opts->synthesis_branching != 0);
+  /* Proof recording (SYN-3): LRUP must be enabled before any clause,
+   * DRUP likewise needs a complete (here: fresh) log; proof timing
+   * gates the proof_record_ns scopes. Mirrors the C++ constructor
+   * order (configure setters, then enable_lrup/set_proof_enabled,
+   * then set_proof_timing). */
+  if (opts->lrup_proof) {
+    if (cf_enable_lrup(e->solver) != CF_OK)
+      return enc_fail(e, -1,
+                      "enable LRUP before adding clauses, without DRUP");
+  } else if (cf_set_proof_enabled(e->solver, opts->produce_proof) != CF_OK) {
+    return enc_fail(e, -1,
+                    "cannot enable DRUP after learning or inprocessing "
+                    "without a complete proof log");
+  }
+  cf_set_proof_timing(e->solver, opts->proof_timing != 0);
   /* cf_configure has no initial-order setter; the field is set before
    * any variable exists, mirroring Solver::set_initial_variable_order
    * call order in the C++ encoder constructor. */
@@ -1949,7 +2118,7 @@ static int enc_init(Enc *e, int n, int budget, const uint8_t *truth,
   e->truth_table_ops = opts->truth_table_operators > 0 ||
                        (opts->truth_table_operators < 0 &&
                         !opts->base.monotone);
-  e->keep_clauses = opts->trace_cegar_cnf != 0;
+  e->keep_clauses = (opts->trace_cegar_cnf || opts->produce_proof) != 0;
   cf_mt64_seed(&e->rng, opts->seed);
   rc = check_census_sob_env(e->errmsg, sizeof(e->errmsg));
   if (rc != 0) return rc;
@@ -1999,6 +2168,54 @@ static int copy_int_array(const int *src, size_t count, int **out) {
   if (!copy) return -2;
   if (count) memcpy(copy, src, count * sizeof(int));
   *out = copy;
+  return 0;
+}
+
+/* Format a proof with the solver writers into a memory buffer (the
+ * C++ non-retained path formats into a std::string; a tmpfile is the
+ * portable FILE* equivalent). kind: 0 DRUP text, 1 LRUP text,
+ * 2 LRUP binary. */
+static int enc_capture_proof(Enc *e, int kind, char **out, size_t *out_len) {
+  FILE *tmp = tmpfile();
+  char perr[256];
+  long size;
+  char *buf;
+  int ok;
+  perr[0] = '\0';
+  if (!tmp) return enc_fail(e, -2, "out of memory");
+  if (kind == 0)
+    ok = cf_write_drup(tmp, e->solver);
+  else if (kind == 1)
+    ok = cf_write_lrup(tmp, e->solver, perr, sizeof(perr));
+  else
+    ok = cf_write_lrup_binary(tmp, e->solver, perr, sizeof(perr));
+  if (!ok) {
+    fclose(tmp);
+    return enc_fail(e, -1, perr[0]
+                               ? perr
+                               : (kind == 0 ? "cannot finish encoding proof"
+                                            : "cannot finish encoding LRUP "
+                                              "proof"));
+  }
+  if (fseek(tmp, 0, SEEK_END) != 0 || (size = ftell(tmp)) < 0 ||
+      fseek(tmp, 0, SEEK_SET) != 0) {
+    fclose(tmp);
+    return enc_fail(e, -2, "out of memory");
+  }
+  buf = (char *)malloc((size_t)size + 1);
+  if (!buf) {
+    fclose(tmp);
+    return enc_fail(e, -2, "out of memory");
+  }
+  if (size > 0 && fread(buf, 1, (size_t)size, tmp) != (size_t)size) {
+    free(buf);
+    fclose(tmp);
+    return enc_fail(e, -2, "out of memory");
+  }
+  fclose(tmp);
+  buf[size] = '\0';
+  *out = buf;
+  *out_len = (size_t)size;
   return 0;
 }
 
@@ -2254,6 +2471,47 @@ done:
     e->cnf_count = 0;
     e->cnf_cap = 0;
   }
+  /* Proof artifacts (SYN-3): mirror synthesis.cpp run() - retained
+   * LRUP refutation when requested, else formatted LRUP/DRUP text;
+   * proof_format_seconds only under proof_timing + produce + UNSAT. */
+  if (e->opts->produce_proof || e->opts->trace_cegar_cnf) {
+    const uint64_t format_begin = e->opts->proof_timing ? cf_now_ns() : 0;
+    if (e->opts->lrup_proof && e->opts->lrup_retain_steps &&
+        result->status == CS_AIG_UNSAT) {
+      CfLrupLog *log;
+      char perr[256];
+      if (e->solver->input_clause_count != (uint64_t)result->cnf_count)
+        return enc_fail(e, -1,
+                        "LRUP input clauses differ from the exported CNF");
+      log = (CfLrupLog *)malloc(sizeof(CfLrupLog));
+      if (!log) return enc_fail(e, -2, "out of memory");
+      cf_lrup_log_init(log);
+      perr[0] = '\0';
+      if (!cf_take_lrup_refutation(e->solver, log, perr, sizeof(perr))) {
+        cf_lrup_log_free(log);
+        free(log);
+        return enc_fail(e, -1, perr[0] ? perr
+                                       : "no complete LRUP refutation is "
+                                         "available");
+      }
+      result->lrup_steps = log;
+    } else if (e->opts->lrup_proof && result->status == CS_AIG_UNSAT) {
+      if (e->opts->lrup_binary_proof) {
+        rc = enc_capture_proof(e, 2, &result->lrup_binary,
+                               &result->lrup_binary_len);
+      } else {
+        rc = enc_capture_proof(e, 1, &result->lrup, &result->lrup_len);
+      }
+      if (rc != 0) return rc;
+    } else if (e->opts->produce_proof && !e->opts->lrup_proof) {
+      rc = enc_capture_proof(e, 0, &result->drup, &result->drup_len);
+      if (rc != 0) return rc;
+    }
+    if (e->opts->proof_timing && e->opts->produce_proof &&
+        result->status == CS_AIG_UNSAT)
+      result->proof_format_seconds =
+          (double)(cf_now_ns() - format_begin) / 1000000000.0;
+  }
   return 0;
 }
 
@@ -2396,9 +2654,15 @@ int cs_minimum_aig(int n, const uint8_t *truth, const uint8_t *care,
     rc = set_err_oom(err, err_cap);
     goto fail;
   }
-  floor_budget = out->mathematical_lower_bound > out->certified_math_lower_bound
-                     ? out->mathematical_lower_bound
-                     : out->certified_math_lower_bound;
+  /* Only the checked mathematical floor can replace individual proof
+   * refutations: in proof mode heuristic/archived floors are reported
+   * but must not skip budgets (synthesis.cpp minimum_aig). */
+  floor_budget = local.produce_proof
+                     ? out->certified_math_lower_bound
+                     : (out->mathematical_lower_bound >
+                                out->certified_math_lower_bound
+                            ? out->mathematical_lower_bound
+                            : out->certified_math_lower_bound);
   first = 1;
   if (start > first) first = start;
   if (floor_budget > first) first = floor_budget;
