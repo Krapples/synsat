@@ -406,15 +406,28 @@ if(SYNSAT_WITH_XZ)
 endif()
 
 # Opt-in shared C API library for ctypes/Python consumers
-# (bindings/python/). Same synsat_c_api.cpp source as the copy inside
-# synsat_core, compiled with SYNSAT_BUILD_DLL (which synsat_c_api.h ranks
-# above the SYNSAT_STATIC that synsat_core propagates PUBLIC) so exactly
-# the 28 C API symbols are exported on Windows; the linker's archive
-# search then pulls the needed synsat_core objects without duplicating
-# synsat_c_api.o. Default OFF: the default build is unchanged.
-option(SYNSAT_BUILD_SHARED_C_API "Build synsat_c_api_shared, the shared-library build of bindings/synsat_c_api.cpp (for bindings/python/)" OFF)
+# (bindings/python/). Phase 10a: the C implementation
+# bindings/synsat_c_api.c over cfull_lib (the C++ synsat_c_api.cpp
+# copy inside synsat_core remains only for non-shared consumers until
+# the Phase 13 deletion), compiled with SYNSAT_BUILD_DLL (which
+# synsat_c_api.h ranks above SYNSAT_STATIC) so exactly the 30 C API
+# symbols are exported on Windows. cfull_lib is created later by
+# add_subdirectory(cfull) below; the forward target reference
+# resolves at generate time (same pattern as the cfcert_lib forward
+# reference for synsat_synth_c). Default OFF: the default build is
+# unchanged.
+option(SYNSAT_BUILD_SHARED_C_API "Build synsat_c_api_shared, the shared-library build of bindings/synsat_c_api.c over cfull_lib (for bindings/python/)" OFF)
 if(SYNSAT_BUILD_SHARED_C_API)
-  add_library(synsat_c_api_shared SHARED bindings/synsat_c_api.cpp)
+  if(NOT SYNSAT_CFULL)
+    message(FATAL_ERROR
+      "SYNSAT_BUILD_SHARED_C_API requires SYNSAT_CFULL=ON: synsat_c_api_shared "
+      "(bindings/synsat_c_api.c) links cfull_lib.")
+  endif()
+  # cfull_lib is created by add_subdirectory(cfull) further below;
+  # PIC must be decided before that target exists so its objects can
+  # link into this shared library on Linux.
+  set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+  add_library(synsat_c_api_shared SHARED bindings/synsat_c_api.c)
   add_library(synsat::synsat_c_api_shared ALIAS synsat_c_api_shared)
   target_include_directories(synsat_c_api_shared PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/cdcl>
@@ -424,9 +437,9 @@ if(SYNSAT_BUILD_SHARED_C_API)
     $<BUILD_INTERFACE:${SYNSAT_GENERATED_INCLUDE_DIR}>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/synsat>)
-  target_link_libraries(synsat_c_api_shared PRIVATE synsat_core)
+  target_link_libraries(synsat_c_api_shared PRIVATE cfull_lib)
   target_compile_definitions(synsat_c_api_shared PRIVATE SYNSAT_BUILD_DLL)
-  target_compile_features(synsat_c_api_shared PRIVATE cxx_std_20)
+  target_compile_features(synsat_c_api_shared PRIVATE c_std_17)
   set_target_properties(synsat_c_api_shared PROPERTIES
     VERSION ${PROJECT_VERSION}
     SOVERSION ${PROJECT_VERSION_MAJOR})
