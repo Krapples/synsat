@@ -20,8 +20,12 @@
  * .lratb artifacts, retained LRUP steps streamed per budget),
  * --check-proofs (in-process cfcert DRUP-forward / LRUP text+binary
  * verification; failure exits 2 before the budget line, as in C++),
- * and --proof-timing. JSON field shapes for the implemented modes
- * match the C++ synsat_synth lines.
+ * and --proof-timing, and (Phase 8) the --multi-output mode selected
+ * only as argv[1] (pair-consuming sub-parser: --n/--max/--target
+ * HEX[/CARE]/--conflict-limit/--component-support-bound true/
+ * --quadratic-profile-bound true/--basis free-complement|counted-not;
+ * any status exits 0, tier search-conditional/unknown - no proofs).
+ * JSON field shapes for the implemented modes match the C++ lines.
  *
  * Refused with a clean usage error (exit 2), never silently
  * accepted-and-ignored: --cube-lrup with cubes (Phase 11 package;
@@ -29,9 +33,7 @@
  * keep the exact C++ refusal messages),
  * parallel flags (--cubes > 0 and cube subflags, --portfolio > 1 and
  * --portfolio-diversify-restarts, --fence-topology/--filter-fences/
- * --fence-workers, --auto/--auto-conflicts, Phases 11/12), multi-output
- * (--multi-output/--target/--conflict-limit/--basis/
- * --component-support-bound/--quadratic-profile-bound, Phase 8), encoder
+ * --fence-workers, --auto/--auto-conflicts, Phases 11/12), encoder
  * zoo flags (--prune-output-canalization/--cofactor-reader-caps/
  * --residual-frontier/--recursive-gate-elimination/--elimination-max-slack/
  * --single-reader-constraints/--reader-subsets/--essential-input-coverage/
@@ -48,6 +50,7 @@
 #include "cs_aiger.h"
 #include "cs_bounds.h"
 #include "cs_constructive.h"
+#include "cs_multi.h"
 #include "cs_synth.h"
 #include "cs_synthesis.h"
 
@@ -126,7 +129,9 @@ static void print_usage(FILE *out) {
       "search is minimum-only.\n"
       "This build implements the solver-free subset plus single-thread "
       "search with single-solver proofs;\n"
-      "cube packages, parallel, multi-output and encoder-zoo flags are "
+      "multi-output mode: synsat_synth_c --multi-output --n N "
+      "[--target HEX[/CARE] ...] --max K;\n"
+      "cube packages, parallel and encoder-zoo flags are "
       "rejected with exit 2.\n");
 }
 
@@ -831,7 +836,274 @@ static char *read_token(FILE *in) {
   return buf;
 }
 
+/* ---- Phase 8 --multi-output sub-parser (run_multi_output) ---- */
+
+/* Multi-mode integer parsing mirrors the C++ stoi/stoull messages
+ * (parse_int / parse_hex_u64 in synthesis_cli.cpp): no conversion and
+ * out-of-range are the std exceptions' own what() strings, trailing
+ * garbage is the parser's "invalid ..." message. The std what()
+ * strings differ by standard library (MSVC: "invalid stoi argument" /
+ * "stoi argument out of range"; libstdc++: just "stoi" for both -
+ * verified against both oracle builds), so they are selected per
+ * platform. Returns 0 on success or 2 with the stderr line already
+ * printed (fail2). */
+static int parse_multi_int(const char *text, int *out) {
+  char *end = NULL;
+  long long value;
+  char buf[1024];
+  errno = 0;
+  value = strtoll(text, &end, 10);
+  if (end == text) {
+#if defined(_WIN32)
+    return fail2("invalid stoi argument");
+#else
+    return fail2("stoi");
+#endif
+  }
+  if (errno == ERANGE || value < (long long)INT_MIN ||
+      value > (long long)INT_MAX) {
+#if defined(_WIN32)
+    return fail2("stoi argument out of range");
+#else
+    return fail2("stoi");
+#endif
+  }
+  if (end == NULL || *end != '\0') {
+    snprintf(buf, sizeof(buf), "invalid integer: %s", text);
+    return fail2(buf);
+  }
+  *out = (int)value;
+  return 0;
+}
+
+static int parse_multi_hex(const char *text, uint64_t *out) {
+  char *end = NULL;
+  unsigned long long value;
+  char buf[1024];
+  errno = 0;
+  value = strtoull(text, &end, 16);
+  if (end == text) {
+#if defined(_WIN32)
+    return fail2("invalid stoull argument");
+#else
+    return fail2("stoull");
+#endif
+  }
+  if (errno == ERANGE) {
+#if defined(_WIN32)
+    return fail2("stoull argument out of range");
+#else
+    return fail2("stoull");
+#endif
+  }
+  if (end == NULL || *end != '\0') {
+    snprintf(buf, sizeof(buf), "invalid hex integer: %s", text);
+    return fail2(buf);
+  }
+  *out = (uint64_t)value;
+  return 0;
+}
+
+static char *dup_range(const char *start, size_t len) {
+  char *copy = (char *)malloc(len + 1);
+  if (!copy) return NULL;
+  memcpy(copy, start, len);
+  copy[len] = '\0';
+  return copy;
+}
+
+/* Pair-consuming sub-parser, transliterated from run_multi_output in
+ * synthesis_cli.cpp: every token after --multi-output consumes the
+ * next argv element as its value (so --help there is an option name,
+ * never help text), and anything outside the multi flag set -
+ * including proof flags - is "unsupported multi-output option: ...".
+ * Any completed status (SAT / UNSAT_WITHIN_RANGE / UNKNOWN) exits 0;
+ * the trust tier is search-conditional/unknown and no symmetry
+ * fields are emitted, exactly as the C++ line. */
+static int run_multi_output(int argc, char **argv) {
+  int inputs = -1;
+  int budget = -1;
+  uint64_t conflict_limit = 0;
+  int component_support_bound = 0;
+  int quadratic_profile_bound = 0;
+  int basis = CS_MULTI_FREE_COMPLEMENT;
+  const char **target_strings = NULL;
+  size_t target_len = 0, target_cap = 0;
+  CsMultiTarget *targets = NULL;
+  CsMultiResult result;
+  char errbuf[1024];
+  int i;
+  uint64_t full;
+  size_t t;
+  int rc;
+
+  for (i = 2; i < argc; ++i) {
+    const char *arg = argv[i];
+    const char *value;
+    char buf[1024];
+    if (++i == argc) {
+      snprintf(buf, sizeof(buf), "missing value for %s", arg);
+      free(target_strings);
+      return fail2(buf);
+    }
+    value = argv[i];
+    if (strcmp(arg, "--n") == 0) {
+      int parsed;
+      rc = parse_multi_int(value, &parsed);
+      if (rc != 0) {
+        free(target_strings);
+        return rc;
+      }
+      inputs = parsed;
+    } else if (strcmp(arg, "--max") == 0) {
+      int parsed;
+      rc = parse_multi_int(value, &parsed);
+      if (rc != 0) {
+        free(target_strings);
+        return rc;
+      }
+      budget = parsed;
+    } else if (strcmp(arg, "--target") == 0) {
+      if (target_len == target_cap) {
+        size_t cap = target_cap ? target_cap * 2 : 8;
+        const char **next =
+            (const char **)realloc(target_strings, cap * sizeof(char *));
+        if (!next) {
+          free(target_strings);
+          return fail2("out of memory");
+        }
+        target_strings = next;
+        target_cap = cap;
+      }
+      target_strings[target_len++] = value;
+    } else if (strcmp(arg, "--conflict-limit") == 0 && value[0] != '\0' &&
+               value[0] != '-') {
+      uint64_t parsed;
+      if (!parse_u64_strict(value, &parsed)) {
+        snprintf(buf, sizeof(buf), "invalid nonnegative integer: %s", value);
+        free(target_strings);
+        return fail2(buf);
+      }
+      conflict_limit = parsed;
+    } else if (strcmp(arg, "--component-support-bound") == 0 &&
+               strcmp(value, "true") == 0) {
+      component_support_bound = 1;
+    } else if (strcmp(arg, "--quadratic-profile-bound") == 0 &&
+               strcmp(value, "true") == 0) {
+      quadratic_profile_bound = 1;
+    } else if (strcmp(arg, "--basis") == 0 &&
+               strcmp(value, "free-complement") == 0) {
+      basis = CS_MULTI_FREE_COMPLEMENT;
+    } else if (strcmp(arg, "--basis") == 0 &&
+               strcmp(value, "counted-not") == 0) {
+      basis = CS_MULTI_COUNTED_NOT;
+    } else {
+      snprintf(buf, sizeof(buf), "unsupported multi-output option: %s %s",
+               arg, value);
+      free(target_strings);
+      return fail2(buf);
+    }
+  }
+  if (inputs < 0 || inputs > 6) {
+    free(target_strings);
+    return fail2("--n must be between 0 and 6");
+  }
+  full = inputs == 6 ? UINT64_MAX : (((uint64_t)1 << (1 << inputs)) - 1);
+  targets = (CsMultiTarget *)malloc(
+      sizeof(CsMultiTarget) * (target_len ? target_len : 1));
+  if (!targets) {
+    free(target_strings);
+    return fail2("out of memory");
+  }
+  for (t = 0; t < target_len; ++t) {
+    const char *text = target_strings[t];
+    const char *slash = strchr(text, '/');
+    char *truth_text =
+        dup_range(text, slash ? (size_t)(slash - text) : strlen(text));
+    char *care_text = slash ? dup_range(slash + 1, strlen(slash + 1)) : NULL;
+    uint64_t truth_value = 0, care_value = full;
+    if (!truth_text || (slash && !care_text)) {
+      free(truth_text);
+      free(care_text);
+      free(targets);
+      free(target_strings);
+      return fail2("out of memory");
+    }
+    rc = parse_multi_hex(truth_text, &truth_value);
+    if (rc == 0 && slash) rc = parse_multi_hex(care_text, &care_value);
+    free(truth_text);
+    free(care_text);
+    if (rc != 0) {
+      free(targets);
+      free(target_strings);
+      return rc;
+    }
+    targets[t].truth = truth_value;
+    targets[t].care = care_value;
+  }
+  free(target_strings);
+  errbuf[0] = '\0';
+  rc = cs_synthesize_multi(inputs, targets, target_len, basis, budget,
+                           conflict_limit, component_support_bound,
+                           quadratic_profile_bound, &result, errbuf,
+                           sizeof(errbuf));
+  if (rc != 0) {
+    cs_multi_result_clear(&result);
+    free(targets);
+    return fail2(errbuf[0] ? errbuf : "out of memory");
+  }
+  /* status mapping + tier mirror C++: synth_minimum_trust_tier of the
+   * mapped AigStatus with produce_proof=false, trust_archived=false.
+   * CS_MULTI_* values match CS_AIG_* so the result passes through. */
+  {
+    const char *status_name =
+        result.status == CS_MULTI_SAT
+            ? "SAT"
+            : (result.status == CS_MULTI_UNSAT ? "UNSAT_WITHIN_RANGE"
+                                               : "UNKNOWN");
+    const int tier =
+        cs_search_minimum_trust_tier(result.status, 0, 0);
+    printf("{\"final\":\"%s\",\"n\":%d,\"basis\":\"%s\","
+           "\"lower_bound\":%d,\"initial_lower_bound\":%d,"
+           "\"sat_calls\":%d,\"conflicts\":%llu,"
+           "\"component_support_bound\":%s,"
+           "\"quadratic_profile_bound\":%s,\"trust_tier\":\"%s\"",
+           status_name, inputs,
+           basis == CS_MULTI_COUNTED_NOT ? "counted-not"
+                                         : "free-complement",
+           result.lower_bound, result.initial_lower_bound, result.sat_calls,
+           (unsigned long long)result.conflicts,
+           component_support_bound ? "true" : "false",
+           quadratic_profile_bound ? "true" : "false",
+           cs_synth_trust_tier_name(tier));
+    if (result.status == CS_MULTI_SAT) {
+      size_t gi;
+      printf(",\"steps\":%zu,\"gates\":[", result.witness.gate_count);
+      for (gi = 0; gi < result.witness.gate_count; ++gi)
+        printf("%s[%d,%d]", gi ? "," : "", result.witness.gates[gi].left,
+               result.witness.gates[gi].right);
+      printf("],\"outputs\":[");
+      for (t = 0; t < target_len; ++t)
+        printf("%s%d", t ? "," : "", result.witness.outputs[t]);
+      printf("],\"targets\":[");
+      for (t = 0; t < target_len; ++t)
+        printf("%s[\"%llx\",\"%llx\"]", t ? "," : "",
+               (unsigned long long)targets[t].truth,
+               (unsigned long long)targets[t].care);
+      printf("]");
+    }
+    printf("}\n");
+  }
+  cs_multi_result_clear(&result);
+  free(targets);
+  return 0;
+}
+
 int main(int argc, char **argv) {
+  /* Multi-output is selected only when argv[1] is exactly
+   * --multi-output (synthesis_cli.cpp main), nothing else. */
+  if (argc > 1 && strcmp(argv[1], "--multi-output") == 0)
+    return run_multi_output(argc, argv);
   int n = -1;
   int max_budget = -1;
   int have_tt = 0;
@@ -1334,15 +1606,6 @@ int main(int argc, char **argv) {
     } else if (strcmp(arg, "--certified-enum4") == 0) {
       return refuse_not_implemented(arg,
                                     "math-certificate wiring is Phase 12");
-    } else if (strcmp(arg, "--multi-output") == 0) {
-      return refuse_not_implemented(arg, "multi-output search is Phase 8");
-    } else if (strcmp(arg, "--target") == 0 ||
-               strcmp(arg, "--conflict-limit") == 0 ||
-               strcmp(arg, "--component-support-bound") == 0 ||
-               strcmp(arg, "--quadratic-profile-bound") == 0 ||
-               strcmp(arg, "--basis") == 0) {
-      TAKE_VALUE(arg);
-      return refuse_not_implemented(arg, "multi-output search is Phase 8");
     } else if (strcmp(arg, "--prune-output-canalization") == 0 ||
                strcmp(arg, "--cofactor-reader-caps") == 0 ||
                strcmp(arg, "--residual-frontier") == 0 ||

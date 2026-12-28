@@ -67,6 +67,7 @@ set(_synth_c_sources
   cs_data.c
   cs_math_store.c
   cs_synthesis.c
+  cs_multi.c
   ../cfull/cf_tempfile.c
   ../cfcert/cf_lrup.c
   ../cfcert/cf_drup.c
@@ -183,6 +184,23 @@ if(BUILD_TESTING)
   set_target_properties(test_cs_synthesis PROPERTIES INTERPROCEDURAL_OPTIMIZATION OFF)
   add_test(NAME test_cs_synthesis COMMAND test_cs_synthesis)
   set_tests_properties(test_cs_synthesis PROPERTIES TIMEOUT 300)
+
+  # Phase 8 multi-output: exhaustive <=3-gate attainable-set oracle
+  # (both bases), support/clique/component/quadratic bound pins,
+  # verify_multi tamper rejection, conflict-limit UNKNOWN.
+  add_executable(test_cs_multi tests/test_cs_multi.c)
+  target_link_libraries(test_cs_multi PRIVATE synth_c_lib)
+  set_target_properties(test_cs_multi PROPERTIES INTERPROCEDURAL_OPTIMIZATION OFF)
+  add_test(NAME test_cs_multi COMMAND test_cs_multi)
+  set_tests_properties(test_cs_multi PROPERTIES TIMEOUT 600)
+
+  # CLI multi-output sub-parser: JSON shapes/order, exit-0 contract
+  # for all three statuses, stoull/stoi refusal messages.
+  add_test(NAME test_cs_multi_cli
+    COMMAND ${CMAKE_COMMAND}
+            -DEXE=$<TARGET_FILE:synsat_synth_c>
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/cs_multi_cli.cmake)
+  set_tests_properties(test_cs_multi_cli PROPERTIES TIMEOUT 300)
 
   # CLI search sections ported from tests/synthesis_cli.cmake (non-proof
   # subset; proof/zoo/parallel sections are refusal checks here).

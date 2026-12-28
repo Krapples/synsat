@@ -102,11 +102,18 @@ check_case(version 0
   --version)
 
 # 11. Refused flags fail cleanly (exit 2), never faked. (--start search is
-# implemented in Phase 7 and covered by cs_synthesis_cli.cmake.)
-check_case(unsupported_multi 2 ""
-  [=[synsat_synth_c: --multi-output is not implemented in this build (multi-output search is Phase 8)
+# implemented in Phase 7 and covered by cs_synthesis_cli.cmake;
+# --multi-output is implemented in Phase 8 as argv[1] mode, exact line
+# pinned below, and is an unknown option in the main parser.)
+check_case(multi_xor2 0
+  [=[{"final":"SAT","n":2,"basis":"free-complement","lower_bound":3,"initial_lower_bound":1,"sat_calls":2,"conflicts":9,"component_support_bound":false,"quadratic_profile_bound":false,"trust_tier":"search-conditional","steps":3,"gates":[[-2,3],[-3,2],[-5,-4]],"outputs":[-6],"targets":[["6","f"]]}
 ]=]
+  ""
   --multi-output --n 2 --target 6 --max 3)
+check_case(late_multi_unknown 2 ""
+  [=[synsat_synth_c: unknown option: --multi-output
+]=]
+  --n 2 --multi-output --target 6 --max 3)
 check_case(unsupported_unknown 2 ""
   [=[synsat_synth_c: unknown option: --frobnicate
 ]=]

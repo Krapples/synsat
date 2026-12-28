@@ -395,9 +395,9 @@ expect_fail2("portfolio refused"
 expect_fail2("auto refused"
   "synsat_synth_c: --auto is not implemented in this build (Levin auto mode is Phase 11/12)\n"
   --n 2 --tt 8 --start 1 --max 1 --auto)
-expect_fail2("multi-output refused"
-  "synsat_synth_c: --multi-output is not implemented in this build (multi-output search is Phase 8)\n"
-  --multi-output --n 2 --target 6 --max 3)
+expect_fail2("multi-output late refused"
+  "synsat_synth_c: unknown option: --multi-output\n"
+  --n 2 --multi-output --target 6 --max 3)
 expect_fail2("math certificate refused"
   "synsat_synth_c: --math-certificate is not implemented in this build (math-certificate wiring is Phase 12)\n"
   --n 2 --tt 8 --start 1 --max 1 --math-certificate "${work}/m.math")
