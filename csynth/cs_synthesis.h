@@ -35,14 +35,15 @@
  *     would emit a cube-LRUP package instead of a single-solver
  *     CNF+LRUP pair - the SYN-2 divergence, documented);
  *   - multi-output (--multi-output and friends): Phase 8;
- *   - encoder zoo flags beyond the baseline and batch 1 (canalization
- *     pruning, full/signed-reconvergence noreapply, prefix-colex,
- *     factored-mux, non-original clause order, dynamic simulation
- *     variables, CEGAR replay, reuse-cegar-rows, light/adaptive
- *     profiles): Phase 8. Batch 1 (reader caps/residual frontier,
+ *   - encoder zoo flags beyond the baseline and batches 1/2a
+ *     (non-original clause order, dynamic simulation variables,
+ *     CEGAR replay, reuse-cegar-rows, light/adaptive profiles):
+ *     Phase 8. Batch 1 (reader caps/residual frontier,
  *     recursive elimination, single-reader, essential-input,
  *     signed-paths, plus --elimination-max-slack/--reader-subsets)
- *     is implemented in the encoder below;
+ *     and batch 2a (canalization pruning, full/signed-reconvergence
+ *     noreapply - minimum-search only, prefix-colex, factored-mux)
+ *     are implemented in the encoder below;
  *   - --cardinality native: cfull has no native at-most-one constraint
  *     yet, so this is refused rather than silently falling back to
  *     pairwise (which would change encoding identity and JSON fields);
@@ -169,8 +170,9 @@ typedef struct {
   int lrup_binary_proof;
   int lrup_retain_steps;
   int proof_timing;
-  /* Phase 8 zoo switches, present so library callers get a clean refusal
-   * instead of silent acceptance. The CLI refuses these flags earlier. */
+  /* Phase 8 batch-2a zoo switches (factored_mux, prefix_colex),
+   * consumed by the encoder; clause_insertion_order still refuses
+   * non-original orders in validate_search_options. */
   int factored_mux;
   int prefix_colex;
   int clause_insertion_order;

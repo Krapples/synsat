@@ -81,6 +81,7 @@ if(NOT TARGET cfull_lib)
   # compile that TU directly too (same direct-source pattern).
   list(APPEND _synth_c_sources
     ../cfull/cf_solver.c
+    ../cfull/cf_inprocess.c
     ../cfull/cf_propagate.c
     ../cfull/cf_mt64.c
     ../cfcert/cf_lrup_log.c

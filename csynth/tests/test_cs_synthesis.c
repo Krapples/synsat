@@ -93,6 +93,20 @@ static void set_zoo_flag(CsSearchOptions *opts, int idx) {
   }
 }
 
+/* Phase 8 batch-2a zoo switches by index: 0 prune-output-canalization,
+ * 1 first-gate-bounds, 2 full-noreapply, 3 signed-reconvergence-
+ * noreapply, 4 prefix-colex, 5 factored-mux. */
+static void set_zoo2_flag(CsSearchOptions *opts, int idx) {
+  switch (idx) {
+    case 0: opts->base.prune_output_canalization = 1; break;
+    case 1: opts->first_gate_bounds = 1; break;
+    case 2: opts->base.full_no_reapplication = 1; break;
+    case 3: opts->base.signed_reconvergence_no_reapplication = 1; break;
+    case 4: opts->prefix_colex = 1; break;
+    default: opts->factored_mux = 1; break;
+  }
+}
+
 /* --- SYN-3 proof helpers ------------------------------------------- */
 
 /* Build a CfCnf (checker input) from a stored budget CNF. */
@@ -770,9 +784,9 @@ int main(void) {
 
     /* Signed-reconvergence scope pin (test_solver_options.cpp
      * lines 287-295): forced symgroup in proof mode is refused when
-     * signed-reconvergence no-reapplication is on (still a refused
-     * flag here; the certified-scope gate fires first, as in C++),
-     * and clearing it restores the proved-compatible predicate. */
+     * signed-reconvergence no-reapplication is on (the certified-
+     * scope gate fires first, as in C++), and clearing it restores
+     * the proved-compatible predicate. */
     make_tables(2, 0x8, 0, truth, care);
     base_options(&opts);
     opts.produce_proof = 1;
@@ -870,6 +884,328 @@ int main(void) {
     CHECK(rc == 0 && budget.status == CS_AIG_SAT && budget.variables == 36 &&
               budget.clauses == 220,
           "signed-paths no-binate AND3 pin");
+    cs_budget_result_clear(&budget);
+  }
+
+  /* --- Phase 8 batch-2a encoder zoo ----------------------------------
+   * Ports: test_solver_options.cpp signed-reconvergence minimum pin
+   * (lines 498-517: minimum preserved, fixed-budget rejected); the
+   * single-budget rejections for full/signed
+   * (synthesis.cpp:3659-3666). test_synthesis_options.cpp scope pins
+   * (lines 456-459, 472-475 outside: full, canalization, signed;
+   * lines 493-506 inside: factored-mux, prefix-colex, first-gate
+   * bounds). Per-flag verdict/witness pins and exact trace-CNF
+   * variable/clause counts were derived from the C++ oracle battery
+   * (zoo2_oracle.py, 69 --no-cegar cases byte-identical traces). */
+  {
+    static const char *const zoo2_names[6] = {
+        "prune-output-canalization", "first-gate-bounds", "full-noreapply",
+        "signed-reconvergence-noreapply", "prefix-colex", "factored-mux"};
+    /* XOR3 k=6 oracle variable/clause counts per flag. The three
+     * outside-scope flags (canalization, full, signed) also switch
+     * the auto symmetry orders off, hence fewer variables. */
+    static const int zoo2_vars[6] = {220, 315, 220, 220, 315, 399};
+    static const int zoo2_clauses[6] = {3497, 4078, 3499, 23975, 3750, 3790};
+    /* Inside the symvar proof scope (test_synthesis_options pins):
+     * first-gate bounds, prefix-colex, factored-mux. */
+    static const int zoo2_inside[6] = {0, 1, 0, 0, 1, 1};
+    int zi;
+    for (zi = 0; zi < 6; ++zi) {
+      char msg[160];
+      /* Minimum verdict + simulated witness (XOR3 optimum is 6).
+       * Full/signed are minimum-search-only options, so this also
+       * pins that cs_minimum_aig accepts them. */
+      make_tables(3, 0x96, 0, truth, care);
+      base_options(&opts);
+      set_zoo2_flag(&opts, zi);
+      snprintf(msg, sizeof(msg), "zoo2 %s XOR3 minimum", zoo2_names[zi]);
+      rc = cs_minimum_aig(3, truth, care, 8, 1, 6, &opts, NULL, NULL,
+                          &result, err, sizeof(err));
+      CHECK(rc == 0 && result.status == CS_AIG_SAT && result.steps == 6, msg);
+      if (rc == 0) CHECK(satisfies_result(3, truth, care, &result), msg);
+      cs_minimum_result_clear(&result);
+      /* Exact encoding identity at the SAT budget (trace retention). */
+      base_options(&opts);
+      set_zoo2_flag(&opts, zi);
+      opts.trace_cegar_cnf = 1;
+      snprintf(msg, sizeof(msg), "zoo2 %s XOR3 k6 encoding pin", zoo2_names[zi]);
+      rc = cs_solve_aig_minimum_budget(3, truth, care, 8, 6, &opts, NULL, 0,
+                                       &budget, err, sizeof(err));
+      if (zi == 2 || zi == 3) {
+        snprintf(msg, sizeof(msg), "zoo2 %s single-budget refused",
+                 zoo2_names[zi]);
+        CHECK(rc == -1 &&
+                  strstr(err, "valid only in increasing minimum_aig search") !=
+                      NULL,
+              msg);
+        cs_budget_result_clear(&budget);
+      } else {
+        CHECK(rc == 0 && budget.status == CS_AIG_SAT, msg);
+        if (rc == 0) {
+          CHECK(budget.variables == zoo2_vars[zi], msg);
+          CHECK(budget.clauses == zoo2_clauses[zi], msg);
+          CHECK(budget.cnf_count == (size_t)budget.clauses, msg);
+          CHECK(budget.symmetry_options_proved_compatible == zoo2_inside[zi],
+                msg);
+          CHECK(budget.symmetric_input_order_applied == zoo2_inside[zi] &&
+                    budget.signed_symmetry_order_applied == zoo2_inside[zi],
+                msg);
+          CHECK(cs_satisfies_aig(3, truth, care, 8, budget.gates,
+                                 budget.gate_count, budget.output_node,
+                                 budget.output_inverted, 0, 0) == 1,
+                msg);
+        }
+        cs_budget_result_clear(&budget);
+      }
+      /* Trace pin through cs_minimum_aig's budget path for the
+       * minimum-only flags (full/signed): the k=6 budget summary is
+       * in the minimum result budgets array. */
+      if (zi == 2 || zi == 3) {
+        base_options(&opts);
+        set_zoo2_flag(&opts, zi);
+        snprintf(msg, sizeof(msg), "zoo2 %s k6 summary pin", zoo2_names[zi]);
+        rc = cs_minimum_aig(3, truth, care, 8, 6, 6, &opts, NULL, NULL,
+                            &result, err, sizeof(err));
+        CHECK(rc == 0 && result.status == CS_AIG_SAT, msg);
+        if (rc == 0 && result.budget_count == 1) {
+          CHECK(result.budgets[0].variables == zoo2_vars[zi], msg);
+          CHECK(result.budgets[0].clauses == zoo2_clauses[zi], msg);
+        }
+        cs_minimum_result_clear(&result);
+      }
+      /* Scope predicate (test_synthesis_options outside/inside pins). */
+      base_options(&opts);
+      set_zoo2_flag(&opts, zi);
+      snprintf(msg, sizeof(msg), "zoo2 %s scope predicate", zoo2_names[zi]);
+      CHECK(cs_symmetry_options_proved_compatible(&opts.base) ==
+                zoo2_inside[zi],
+            msg);
+    }
+
+    /* Full/signed single-budget refusals carry the exact C++
+     * messages (synthesis.cpp:3659-3666); signed also preserves the
+     * increasing minimum and the truth-table-operator variant
+     * (test_solver_options.cpp:498-517). */
+    make_tables(3, 0x96, 0, truth, care);
+    base_options(&opts);
+    opts.base.full_no_reapplication = 1;
+    rc = cs_solve_aig_minimum_budget(3, truth, care, 8, 5, &opts, NULL, 0,
+                                     &budget, err, sizeof(err));
+    CHECK(rc == -1 &&
+              strcmp(err, "full no-reapplication is valid only in increasing "
+                          "minimum_aig search") == 0,
+          "zoo2 full single-budget message");
+    cs_budget_result_clear(&budget);
+    base_options(&opts);
+    opts.base.signed_reconvergence_no_reapplication = 1;
+    rc = cs_solve_aig_minimum_budget(3, truth, care, 8, 5, &opts, NULL, 0,
+                                     &budget, err, sizeof(err));
+    CHECK(rc == -1 &&
+              strcmp(err, "signed reconvergence no-reapplication is valid "
+                          "only in increasing minimum_aig search") == 0,
+          "zoo2 signed single-budget message");
+    cs_budget_result_clear(&budget);
+    base_options(&opts);
+    opts.base.signed_reconvergence_no_reapplication = 1;
+    rc = cs_minimum_aig(3, truth, care, 8, 1, 6, &opts, NULL, NULL, &result,
+                        err, sizeof(err));
+    CHECK(rc == 0 && result.status == CS_AIG_SAT,
+          "zoo2 signed minimum preserved");
+    cs_minimum_result_clear(&result);
+    opts.truth_table_operators = 1;
+    rc = cs_minimum_aig(3, truth, care, 8, 1, 6, &opts, NULL, NULL, &result,
+                        err, sizeof(err));
+    CHECK(rc == 0 && result.status == CS_AIG_SAT,
+          "zoo2 signed truth-table minimum preserved");
+    cs_minimum_result_clear(&result);
+
+    /* Monotone combinations: canalization is refused by the monotone
+     * scope, first-gate bounds by their own precondition; factored
+     * mux, prefix-colex, full and signed reconvergence are not in
+     * the monotone scope list and stay allowed (oracle-verified). */
+    make_tables(2, 0x8, 0, truth, care);
+    base_options(&opts);
+    opts.base.monotone = 1;
+    opts.base.prune_output_canalization = 1;
+    rc = cs_minimum_aig(2, truth, care, 4, 1, 1, &opts, NULL, NULL, &result,
+                        err, sizeof(err));
+    CHECK(rc == -1 && strstr(err, "monotone combines") != NULL,
+          "zoo2 canalization with monotone refused");
+    cs_minimum_result_clear(&result);
+    base_options(&opts);
+    opts.base.monotone = 1;
+    opts.first_gate_bounds = 1;
+    rc = cs_minimum_aig(2, truth, care, 4, 1, 1, &opts, NULL, NULL, &result,
+                        err, sizeof(err));
+    CHECK(rc == -1 && strstr(err, "first-gate bounds require") != NULL,
+          "zoo2 first-gate with monotone refused");
+    cs_minimum_result_clear(&result);
+    {
+      static const int mono_ok[4] = {2, 3, 4, 5}; /* full, signed, prefix, factored */
+      int mi;
+      for (mi = 0; mi < 4; ++mi) {
+        char msg[160];
+        base_options(&opts);
+        opts.base.monotone = 1;
+        set_zoo2_flag(&opts, mono_ok[mi]);
+        snprintf(msg, sizeof(msg), "zoo2 %s with monotone allowed",
+                 zoo2_names[mono_ok[mi]]);
+        rc = cs_minimum_aig(2, truth, care, 4, 1, 1, &opts, NULL, NULL,
+                            &result, err, sizeof(err));
+        CHECK(rc == 0 && result.status == CS_AIG_SAT, msg);
+        cs_minimum_result_clear(&result);
+      }
+    }
+
+    /* Proof-scope combinations: forced symvar in proof mode is
+     * refused for the outside-scope flags (canalization, full,
+     * signed); factored mux and prefix-colex are encoding-only and
+     * stay inside, first-gate bounds refuse proof mode outright. */
+    {
+      static const int proof_refused[3] = {0, 2, 3};
+      int pi;
+      for (pi = 0; pi < 3; ++pi) {
+        char msg[160];
+        base_options(&opts);
+        set_zoo2_flag(&opts, proof_refused[pi]);
+        opts.produce_proof = 1;
+        opts.base.symmetric_input_order = 1;
+        snprintf(msg, sizeof(msg), "zoo2 %s proof scope refused",
+                 zoo2_names[proof_refused[pi]]);
+        rc = cs_minimum_aig(2, truth, care, 4, 1, 1, &opts, NULL, NULL,
+                            &result, err, sizeof(err));
+        CHECK(rc == -1 && strstr(err, "symvar proof scope") != NULL, msg);
+        cs_minimum_result_clear(&result);
+      }
+      static const int proof_ok[2] = {4, 5};
+      for (pi = 0; pi < 2; ++pi) {
+        char msg[160];
+        base_options(&opts);
+        set_zoo2_flag(&opts, proof_ok[pi]);
+        opts.produce_proof = 1;
+        opts.base.symmetric_input_order = 1;
+        snprintf(msg, sizeof(msg), "zoo2 %s proof scope allowed",
+                 zoo2_names[proof_ok[pi]]);
+        rc = cs_minimum_aig(2, truth, care, 4, 1, 1, &opts, NULL, NULL,
+                            &result, err, sizeof(err));
+        CHECK(rc == 0 && result.status == CS_AIG_SAT, msg);
+        cs_minimum_result_clear(&result);
+      }
+    }
+
+    /* First-gate exclusion pins: certified floors exceed small
+     * budgets (oracle: XOR3 k=2 excludes 12 choices, 55/314; AND4
+     * k=3 excludes 18, 153/1890; at k=6/K=8 they exclude none). */
+    make_tables(3, 0x96, 0, truth, care);
+    base_options(&opts);
+    opts.first_gate_bounds = 1;
+    opts.trace_cegar_cnf = 1;
+    rc = cs_solve_aig_minimum_budget(3, truth, care, 8, 2, &opts, NULL, 0,
+                                     &budget, err, sizeof(err));
+    CHECK(rc == 0 && budget.status == CS_AIG_UNSAT &&
+              budget.variables == 55 && budget.clauses == 314 &&
+              budget.first_gate_choices_excluded == 12,
+          "zoo2 first-gate XOR3 k2 pin");
+    cs_budget_result_clear(&budget);
+    make_tables(4, 0x8000, 0, truth, care);
+    base_options(&opts);
+    opts.first_gate_bounds = 1;
+    opts.trace_cegar_cnf = 1;
+    rc = cs_solve_aig_minimum_budget(4, truth, care, 16, 3, &opts, NULL, 0,
+                                     &budget, err, sizeof(err));
+    CHECK(rc == 0 && budget.status == CS_AIG_SAT && budget.variables == 153 &&
+              budget.clauses == 1890 &&
+              budget.first_gate_choices_excluded == 18,
+          "zoo2 first-gate AND4 k3 pin");
+    if (rc == 0)
+      CHECK(cs_satisfies_aig(4, truth, care, 16, budget.gates,
+                             budget.gate_count, budget.output_node,
+                             budget.output_inverted, 0, 0) == 1,
+            "zoo2 first-gate AND4 witness");
+    cs_budget_result_clear(&budget);
+
+    /* Prefix-colex variants: pairwise/hybrid cardinality is forced
+     * back to sequential for the fanin exactly-one (oracle pin
+     * 315/3750, identical to the default-policy prefix encoding);
+     * with colex fanins off, prefix-colex adds nothing (315/3700). */
+    make_tables(3, 0x96, 0, truth, care);
+    base_options(&opts);
+    opts.prefix_colex = 1;
+    opts.exactly_one = CS_EXACTLY_ONE_PAIRWISE;
+    opts.trace_cegar_cnf = 1;
+    rc = cs_solve_aig_minimum_budget(3, truth, care, 8, 6, &opts, NULL, 0,
+                                     &budget, err, sizeof(err));
+    CHECK(rc == 0 && budget.variables == 315 && budget.clauses == 3750,
+          "zoo2 prefix pairwise forced sequential pin");
+    cs_budget_result_clear(&budget);
+    base_options(&opts);
+    opts.prefix_colex = 1;
+    opts.colex_fanins = 0;
+    opts.trace_cegar_cnf = 1;
+    rc = cs_solve_aig_minimum_budget(3, truth, care, 8, 6, &opts, NULL, 0,
+                                     &budget, err, sizeof(err));
+    CHECK(rc == 0 && budget.variables == 315 && budget.clauses == 3700,
+          "zoo2 prefix no-colex pin");
+    cs_budget_result_clear(&budget);
+
+    /* One-hot operator variants (oracle pins). */
+    base_options(&opts);
+    opts.factored_mux = 1;
+    opts.truth_table_operators = 0;
+    opts.trace_cegar_cnf = 1;
+    rc = cs_solve_aig_minimum_budget(3, truth, care, 8, 6, &opts, NULL, 0,
+                                     &budget, err, sizeof(err));
+    CHECK(rc == 0 && budget.variables == 423 && budget.clauses == 4347,
+          "zoo2 factored one-hot XOR3 k6 pin");
+    cs_budget_result_clear(&budget);
+    base_options(&opts);
+    opts.base.signed_reconvergence_no_reapplication = 1;
+    opts.truth_table_operators = 0;
+    rc = cs_minimum_aig(3, truth, care, 8, 6, 6, &opts, NULL, NULL, &result,
+                        err, sizeof(err));
+    CHECK(rc == 0 && result.status == CS_AIG_SAT &&
+              result.budget_count == 1 && result.budgets[0].variables == 244 &&
+              result.budgets[0].clauses == 33158,
+          "zoo2 signed one-hot XOR3 k6 pin");
+    cs_minimum_result_clear(&result);
+
+    /* Canalization is a no-op on AND3 (every input can canalize):
+     * oracle pin 36/220 at k=2. */
+    make_tables(3, 0x80, 0, truth, care);
+    base_options(&opts);
+    opts.base.prune_output_canalization = 1;
+    opts.trace_cegar_cnf = 1;
+    rc = cs_solve_aig_minimum_budget(3, truth, care, 8, 2, &opts, NULL, 0,
+                                     &budget, err, sizeof(err));
+    CHECK(rc == 0 && budget.variables == 36 && budget.clauses == 220,
+          "zoo2 canalization AND3 pin");
+    cs_budget_result_clear(&budget);
+
+    /* All batch-2a flags together on XOR3 k=6 (oracle pin
+     * 304/23397), and first-gate+prefix+factored (399/3462). */
+    make_tables(3, 0x96, 0, truth, care);
+    base_options(&opts);
+    opts.base.prune_output_canalization = 1;
+    opts.base.full_no_reapplication = 1;
+    opts.base.signed_reconvergence_no_reapplication = 1;
+    opts.prefix_colex = 1;
+    opts.factored_mux = 1;
+    rc = cs_minimum_aig(3, truth, care, 8, 6, 6, &opts, NULL, NULL, &result,
+                        err, sizeof(err));
+    CHECK(rc == 0 && result.status == CS_AIG_SAT && result.budget_count == 1 &&
+              result.budgets[0].variables == 304 &&
+              result.budgets[0].clauses == 23397,
+          "zoo2 combo XOR3 k6 pin");
+    cs_minimum_result_clear(&result);
+    base_options(&opts);
+    opts.first_gate_bounds = 1;
+    opts.prefix_colex = 1;
+    opts.factored_mux = 1;
+    opts.trace_cegar_cnf = 1;
+    rc = cs_solve_aig_minimum_budget(3, truth, care, 8, 6, &opts, NULL, 0,
+                                     &budget, err, sizeof(err));
+    CHECK(rc == 0 && budget.variables == 399 && budget.clauses == 3462,
+          "zoo2 first-gate+prefix+factored XOR3 k6 pin");
     cs_budget_result_clear(&budget);
   }
 

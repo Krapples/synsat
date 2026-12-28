@@ -5,8 +5,9 @@
 # conflict-budget UNKNOWN, and - since SYN-3 - the proof-mode sections:
 # proof-mode trust tiers, --proof-prefix/--check-proofs output checking,
 # and the archived-floor proof-mode bypass). The prune-outside-scope
-# symmetry sections of the C++ test are likewise refusal checks here
-# (--prune-output-canalization is Phase 8 zoo).
+# symmetry sections of the C++ test are refusal checks in proof mode
+# (Phase 8 batch-2a canalization is implemented; forced symmetry in
+# proof mode outside the proved scope is refused, as in C++).
 if(NOT DEFINED EXE OR NOT DEFINED SOURCE_DIR)
   message(FATAL_ERROR "cs_synthesis_cli: EXE and SOURCE_DIR required")
 endif()
@@ -179,13 +180,20 @@ if(NOT off_final MATCHES "\"symmetry_scope\":\"off\""
 endif()
 message(STATUS "symmetry off: ok")
 
-# The C++ prune-outside-scope sections become Phase 8 refusal checks here.
-expect_fail2("prune canalization refused"
-  "synsat_synth_c: --prune-output-canalization is not implemented in this build (encoder zoo is Phase 8)\n"
+# Canalization pruning is implemented (Phase 8 batch 2a): AND2 k=1
+# is a no-op encoding-wise, and the scope reports outside-proved.
+expect_ok("prune canalization and2" prune_out
   --n 2 --tt 8 --start 1 --max 1 --no-cegar --cubes 0 --seed 0 --prune-output-canalization)
-expect_fail("forced symmetry with prune refused"
+line_with("${prune_out}" "\"final\":\"SAT\"" prune_final)
+if(NOT prune_final MATCHES "\"symmetry_options_proved_compatible\":false")
+  message(FATAL_ERROR "canalization final scope wrong\n${prune_final}")
+endif()
+# Forced symmetry with canalization in proof mode is refused (the
+# certified-scope gate fires before the search, as in C++).
+expect_fail2("forced symmetry with prune in proof mode refused"
+  "synsat_synth_c: proofs with --symvar/--symgroup need the symvar proof scope: native operator order, no monotone basis and no opt-in pruning rule outside that proof\n"
   --n 2 --tt 8 --start 1 --max 1 --no-cegar --cubes 0 --seed 0
-  --symvar --prune-output-canalization)
+  --symvar --prune-output-canalization --proof-prefix "${work}/prune_proof")
 
 expect_ok("archived minimum tier" arch_out
   --n 2 --tt 8 --start 1 --max 1 --no-cegar --cubes 0 --seed 0 --trust-archived-bounds)
@@ -436,6 +444,102 @@ expect_fail2("monotone with recursive elimination"
   --n 2 --tt 8 --start 1 --max 1 --no-cegar --cubes 0 --seed 0
   --monotone --recursive-gate-elimination)
 message(STATUS "zoo tuning/refusals: ok")
+
+# --- Phase 8 batch-2a encoder zoo (CLI) ---
+# Per-flag XOR3 k=6 SAT runs: verdict, exact encoding counts (derived
+# from the C++ oracle trace battery, 69 --no-cegar cases), and
+# symmetry-scope JSON. Canalization/full/signed are outside the
+# proved scope (auto symvar/symgroup off); first-gate bounds,
+# prefix-colex and factored mux are inside it.
+foreach(_zoo2 IN ITEMS
+    "prune-output-canalization 220 3497 false"
+    "full-noreapply 220 3499 false"
+    "signed-reconvergence-noreapply 220 23975 false"
+    "first-gate-bounds 315 4078 true"
+    "prefix-colex 315 3750 true"
+    "factored-mux 399 3790 true")
+  string(REPLACE " " ";" _zoo2_parts "${_zoo2}")
+  list(GET _zoo2_parts 0 _zoo2_flag)
+  list(GET _zoo2_parts 1 _zoo2_vars)
+  list(GET _zoo2_parts 2 _zoo2_clauses)
+  list(GET _zoo2_parts 3 _zoo2_proved)
+  expect_ok("zoo2 ${_zoo2_flag}" _zoo2_out
+    --n 3 --tt 96 --start 6 --max 6 --no-cegar --cubes 0 --seed 0 --${_zoo2_flag})
+  line_with("${_zoo2_out}" "\"k\":6,\"status\":\"SAT\"" _zoo2_budget)
+  if(NOT _zoo2_budget MATCHES "\"variables\":${_zoo2_vars},\"clauses\":${_zoo2_clauses}"
+     OR NOT _zoo2_budget MATCHES "\"symmetry_options_proved_compatible\":${_zoo2_proved}"
+     OR NOT _zoo2_budget MATCHES "\"symmetric_input_order_applied\":${_zoo2_proved}")
+    message(FATAL_ERROR "zoo2 ${_zoo2_flag} budget pin wrong\n${_zoo2_budget}")
+  endif()
+  line_with("${_zoo2_out}" "\"final\":\"SAT\",\"steps\":6" _zoo2_final)
+  if(_zoo2_proved AND NOT _zoo2_final MATCHES "\"symmetry_scope\":\"proved-compatible\""
+     OR NOT _zoo2_proved AND NOT _zoo2_final MATCHES "\"symmetry_scope\":\"off\"")
+    message(FATAL_ERROR "zoo2 ${_zoo2_flag} final scope wrong\n${_zoo2_final}")
+  endif()
+  message(STATUS "zoo2 ${_zoo2_flag}: ok")
+endforeach()
+
+# First-gate bounds JSON echo: certified floors exclude choices at
+# small budgets (XOR3 k=2: 12 exclusions, 55/314).
+expect_ok("zoo2 first-gate xor3 k2" _fg_out
+  --n 3 --tt 96 --start 2 --max 2 --no-cegar --cubes 0 --seed 0 --first-gate-bounds)
+line_with("${_fg_out}" "\"k\":2,\"status\":\"UNSAT\"" _fg_budget)
+if(NOT _fg_budget MATCHES "\"variables\":55,\"clauses\":314"
+   OR NOT _fg_budget MATCHES "\"first_gate_choices_excluded\":12"
+   OR NOT _fg_budget MATCHES "\"first_gate_bounds_seconds\":")
+  message(FATAL_ERROR "zoo2 first-gate XOR3 k2 pin wrong\n${_fg_budget}")
+endif()
+message(STATUS "zoo2 first-gate JSON: ok")
+
+# Batch-2a variants (oracle pins).
+expect_ok("zoo2 prefix pairwise" _px_out
+  --n 3 --tt 96 --start 6 --max 6 --no-cegar --cubes 0 --seed 0
+  --prefix-colex --cardinality pairwise)
+line_with("${_px_out}" "\"k\":6,\"status\":\"SAT\"" _px_budget)
+if(NOT _px_budget MATCHES "\"variables\":315,\"clauses\":3750")
+  message(FATAL_ERROR "zoo2 prefix pairwise pin wrong\n${_px_budget}")
+endif()
+expect_ok("zoo2 prefix no-colex after" _pn_out
+  --n 3 --tt 96 --start 6 --max 6 --no-cegar --cubes 0 --seed 0
+  --prefix-colex --no-colex-fanins)
+line_with("${_pn_out}" "\"k\":6,\"status\":\"SAT\"" _pn_budget)
+if(NOT _pn_budget MATCHES "\"variables\":315,\"clauses\":3700")
+  message(FATAL_ERROR "zoo2 prefix no-colex-after pin wrong\n${_pn_budget}")
+endif()
+expect_ok("zoo2 prefix no-colex before" _pn2_out
+  --n 3 --tt 96 --start 6 --max 6 --no-cegar --cubes 0 --seed 0
+  --no-colex-fanins --prefix-colex)
+line_with("${_pn2_out}" "\"k\":6,\"status\":\"SAT\"" _pn2_budget)
+if(NOT _pn2_budget MATCHES "\"variables\":315,\"clauses\":3700")
+  message(FATAL_ERROR "zoo2 prefix no-colex-before pin wrong\n${_pn2_budget}")
+endif()
+expect_ok("zoo2 factored one-hot" _fo_out
+  --n 3 --tt 96 --start 6 --max 6 --no-cegar --cubes 0 --seed 0
+  --factored-mux --no-truth-table-ops)
+line_with("${_fo_out}" "\"k\":6,\"status\":\"SAT\"" _fo_budget)
+if(NOT _fo_budget MATCHES "\"variables\":423,\"clauses\":4347")
+  message(FATAL_ERROR "zoo2 factored one-hot pin wrong\n${_fo_budget}")
+endif()
+expect_ok("zoo2 signed one-hot" _so_out
+  --n 3 --tt 96 --start 6 --max 6 --no-cegar --cubes 0 --seed 0
+  --signed-reconvergence-noreapply --no-truth-table-ops)
+line_with("${_so_out}" "\"k\":6,\"status\":\"SAT\"" _so_budget)
+if(NOT _so_budget MATCHES "\"variables\":244,\"clauses\":33158")
+  message(FATAL_ERROR "zoo2 signed one-hot pin wrong\n${_so_budget}")
+endif()
+expect_fail2("zoo2 monotone canalization refused"
+  "synsat_synth_c: --monotone combines only with the default breaks: no constructive witnesses, witness cache, truth-table operators, symmetry orders or opt-in pruning rules\n"
+  --n 2 --tt 8 --start 1 --max 1 --no-cegar --cubes 0 --seed 0
+  --monotone --prune-output-canalization)
+expect_fail2("zoo2 first-gate monotone refused"
+  "synsat_synth_c: first-gate bounds require a live-gate free-complement search with at most six inputs; portable proof export for its selector exclusions is still unavailable\n"
+  --n 2 --tt 8 --start 1 --max 1 --no-cegar --cubes 0 --seed 0
+  --monotone --first-gate-bounds)
+expect_fail2("zoo2 signed proof scope refused"
+  "synsat_synth_c: proofs with --symvar/--symgroup need the symvar proof scope: native operator order, no monotone basis and no opt-in pruning rule outside that proof\n"
+  --n 2 --tt 8 --start 1 --max 1 --no-cegar --cubes 0 --seed 0
+  --signed-reconvergence-noreapply --symgroup --proof-prefix "${work}/signed_proof")
+message(STATUS "zoo2 variants/refusals: ok")
 
 # --- trace-cnf smoke ---
 set(trace_prefix "${work}/trace_and2")

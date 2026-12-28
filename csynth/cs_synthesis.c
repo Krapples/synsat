@@ -12,7 +12,7 @@
  *   - SD0/GE JSON blocks are omitted (counters are zero; enabling the
  *     census/SOB env knobs is refused, Phase 12 D6);
  *   - topology fences, portfolios, cubes and the remaining encoder
- *     zoo (Phase 8 batch 1 is implemented) are refused at the
+ *     zoo (Phase 8 batches 1 and 2a are implemented) are refused at the
  *     CLI/library boundary (Phases 8/11). Single-solver
  *     proof modes (DRUP/LRUP text/binary, retained LRUP steps,
  *     --proof-timing) are implemented (SYN-3); cube proof packages are
@@ -538,14 +538,6 @@ static int validate_search_options(const CsSearchOptions *options, int n,
                    "rather than silently falling back to pairwise)");
   if (options->exactly_one < 0 || options->exactly_one > 3)
     return set_err(err, err_cap, "unknown cardinality encoding");
-  if (options->factored_mux)
-    return set_err(err, err_cap,
-                   "--factored-mux is not implemented in this build "
-                   "(encoder zoo is Phase 8)");
-  if (options->prefix_colex)
-    return set_err(err, err_cap,
-                   "--prefix-colex is not implemented in this build "
-                   "(encoder zoo is Phase 8)");
   if (options->clause_insertion_order != CS_CLAUSE_ORDER_ORIGINAL)
     return set_err(err, err_cap,
                    "--clause-order is not implemented in this build "
@@ -568,25 +560,17 @@ static int validate_search_options(const CsSearchOptions *options, int n,
     return set_err(err, err_cap,
                    "--cubes with a positive worker count is not implemented "
                    "in this build (parallel search is Phase 11)");
-  if (b->full_no_reapplication)
-    return set_err(err, err_cap,
-                   "--full-noreapply is not implemented in this build "
-                   "(encoder zoo is Phase 8)");
-  if (b->signed_reconvergence_no_reapplication)
-    return set_err(err, err_cap,
-                   "--signed-reconvergence-noreapply is not implemented in "
-                   "this build (encoder zoo is Phase 8)");
-  if (b->prune_output_canalization)
-    return set_err(err, err_cap,
-                   "--prune-output-canalization is not implemented in this "
-                   "build (encoder zoo is Phase 8)");
   /* Batch-1 zoo flags (cofactor_reader_caps, residual_frontier,
    * recursive_gate_elimination, single_reader_constraints,
-   * essential_input_coverage, signed_path_constraints) are
-   * implemented in the encoder; the remaining zoo refusals above
-   * stay. elimination_max_slack < 0 is refused at the CLI parse
-   * (C++ "negative elimination slack"); the encoder only reads
-   * values the CLI/library caller supplied. */
+   * essential_input_coverage, signed_path_constraints) and batch-2a
+   * flags (prune_output_canalization, full_no_reapplication,
+   * signed_reconvergence_no_reapplication, prefix_colex,
+   * factored_mux) are implemented in the encoder; the remaining zoo
+   * refusals above stay. elimination_max_slack < 0 is refused at the
+   * CLI parse (C++ "negative elimination slack"); the encoder only
+   * reads values the CLI/library caller supplied. The full/signed
+   * rules are minimum-search-only: cs_solve_aig_minimum_budget
+   * rejects them with the C++ messages (synthesis.cpp:3659-3666). */
   if (options->cegar_row_policy < 0 || options->cegar_row_policy > 3)
     return set_err(err, err_cap, "unknown CEGAR row order");
   if (options->cegar_refinement < 0 || options->cegar_refinement > 3)
@@ -1013,6 +997,9 @@ typedef struct {
   size_t feature_count;
   int features_built;
   int *row_values;
+  int *row_arguments; /* [budget * 2] factored-mux gate arguments */
+  int *prev_pair_prefix;
+  size_t prev_pair_prefix_len;
   char errmsg[512];
 } Enc;
 
@@ -1106,22 +1093,29 @@ static int enc_clause6(Enc *e, int a, int b, int c, int d, int f, int g) {
 }
 
 /* add_exactly_one transliteration (Sequential/Pairwise/Hybrid only;
- * Native and the prefix-colex return path are refused upstream, so the
- * returned prefix here is scratch the caller frees immediately). */
+ * Native is refused upstream). require_prefix is the C++ prefix-colex
+ * path: it forces the sequential branch (native/pairwise are skipped)
+ * and returns the sequential prefix variables (count-1 of them) in
+ * *prefix_out / *prefix_len_out for the caller to chain across gates;
+ * in every other branch the prefix is empty. The caller owns the
+ * returned prefix array. */
 static int enc_add_exactly_one(Enc *e, const int *variables, size_t count,
-                               int gate, int **prefix_out) {
+                               int gate, int require_prefix,
+                               int **prefix_out, size_t *prefix_len_out) {
   int rc;
   size_t i, j;
   int pairwise;
   *prefix_out = NULL;
+  if (prefix_len_out) *prefix_len_out = 0;
   rc = enc_clause(e, variables, count);
   if (rc != 0) return rc;
   if (count <= 1) return 0;
-  pairwise = e->opts->exactly_one == CS_EXACTLY_ONE_PAIRWISE ||
-             (e->opts->exactly_one == CS_EXACTLY_ONE_HYBRID &&
-              count <= (size_t)(e->opts->pairwise_threshold > 2
-                                    ? e->opts->pairwise_threshold
-                                    : 2));
+  pairwise = !require_prefix &&
+             (e->opts->exactly_one == CS_EXACTLY_ONE_PAIRWISE ||
+              (e->opts->exactly_one == CS_EXACTLY_ONE_HYBRID &&
+               count <= (size_t)(e->opts->pairwise_threshold > 2
+                                     ? e->opts->pairwise_threshold
+                                     : 2)));
   if (pairwise) {
     for (i = 0; i < count; ++i)
       for (j = i + 1; j < count; ++j) {
@@ -1138,6 +1132,7 @@ static int enc_add_exactly_one(Enc *e, const int *variables, size_t count,
       if (prefix[i] < 0) { free(prefix); return -1; }
     }
     *prefix_out = prefix;
+    if (prefix_len_out) *prefix_len_out = count - 1;
     rc = enc_clause2(e, -variables[0], prefix[0]);
     if (rc != 0) return rc;
     for (i = 1; i + 1 < count; ++i) {
@@ -1172,6 +1167,26 @@ static int gate_truth_table_of(int op) {
   return result;
 }
 
+/* target_can_be_canalizing transliteration (synthesis.cpp:1507-1521):
+ * a restriction with no cared rows is compatible with either constant,
+ * so the input can canalize iff at least one of its two values does not
+ * see conflicting cared outputs. */
+static int enc_target_can_be_canalizing(const Enc *e, int input) {
+  int fixed_value[2] = {-1, -1};
+  int conflicting[2] = {0, 0};
+  size_t row;
+  for (row = 0; row < e->rows; ++row) {
+    const int input_value = (int)((row >> input) & 1u);
+    const int output_value = e->truth[row] != 0;
+    if (!e->care[row]) continue;
+    if (fixed_value[input_value] < 0)
+      fixed_value[input_value] = output_value;
+    else if (fixed_value[input_value] != output_value)
+      conflicting[input_value] = 1;
+  }
+  return !conflicting[0] || !conflicting[1];
+}
+
 static int enc_create_structural_variables(Enc *e) {
   const int op_count = e->truth_table_ops ? 3 : 4;
   int gate;
@@ -1186,6 +1201,22 @@ static int enc_create_structural_variables(Enc *e) {
     for (second = 0; second < node; ++second) {
       for (first = 0; first < second; ++first) {
         PairSelector pair;
+        int prune_pair = 0;
+        /* Output-canalization pruning (synthesis.cpp:1219-1229): only
+         * the final gate can be the output, and a pair reading a
+         * primary input that cannot canalize the target is pruned.
+         * The {-selector} clause is emitted here, interleaved with
+         * selector creation and before this gate's exactly-one. */
+        if (e->opts->base.prune_output_canalization &&
+            gate + 1 == e->budget) {
+          const int inputs[2] = {first, second};
+          int ii;
+          for (ii = 0; ii < 2; ++ii) {
+            const int input = inputs[ii];
+            if (input < e->n && !enc_target_can_be_canalizing(e, input))
+              prune_pair = 1;
+          }
+        }
         pair.first = first;
         pair.second = second;
         pair.rank = rank++;
@@ -1193,6 +1224,10 @@ static int enc_create_structural_variables(Enc *e) {
         if (pair.variable < 0) return -1;
         rc = pairvec_push(pairs, pair);
         if (rc != 0) return enc_fail(e, rc, "out of memory");
+        if (prune_pair) {
+          rc = enc_clause1(e, -pair.variable);
+          if (rc != 0) return rc;
+        }
       }
     }
     pair_variables =
@@ -1202,10 +1237,42 @@ static int enc_create_structural_variables(Enc *e) {
       size_t i;
       for (i = 0; i < pairs->len; ++i) pair_variables[i] = pairs->data[i].variable;
     }
-    rc = enc_add_exactly_one(e, pair_variables, pairs->len, gate, &prefix);
-    free(pair_variables);
-    free(prefix);
-    if (rc != 0) return rc;
+    {
+      /* Prefix-colex (synthesis.cpp:1235-1249): with exactly one
+       * selector, prefix[i] iff the selected rank is <= i, so chaining
+       * consecutive gates' prefixes enforces non-decreasing pair rank
+       * (the colex order) at shared thresholds. There are no topology
+       * fences in this slice, so the previous-gate prefix simply
+       * carries across gates until a gate without prefix-colex. */
+      const int prefix_colex_here = e->opts->colex_fanins &&
+                                    e->opts->prefix_colex;
+      size_t prefix_len = 0;
+      rc = enc_add_exactly_one(e, pair_variables, pairs->len, gate,
+                               prefix_colex_here, &prefix, &prefix_len);
+      free(pair_variables);
+      if (rc != 0) {
+        free(prefix);
+        return rc;
+      }
+      if (prefix_colex_here) {
+        size_t i;
+        for (i = 0; i < e->prev_pair_prefix_len; ++i) {
+          rc = enc_clause2(e, -prefix[i], e->prev_pair_prefix[i]);
+          if (rc != 0) {
+            free(prefix);
+            return rc;
+          }
+        }
+        free(e->prev_pair_prefix);
+        e->prev_pair_prefix = prefix;
+        e->prev_pair_prefix_len = prefix_len;
+      } else {
+        free(prefix);
+        free(e->prev_pair_prefix);
+        e->prev_pair_prefix = NULL;
+        e->prev_pair_prefix_len = 0;
+      }
+    }
     for (op = 0; op < op_count; ++op) {
       const int variable =
           enc_new_variable(e, CF_ROLE_GATE_OPERATION, gate, -1);
@@ -1228,7 +1295,7 @@ static int enc_create_structural_variables(Enc *e) {
       int tmp[4];
       int *op_prefix = NULL;
       for (op = 0; op < 4; ++op) tmp[op] = e->ops[gate * 4 + op];
-      rc = enc_add_exactly_one(e, tmp, 4, gate, &op_prefix);
+      rc = enc_add_exactly_one(e, tmp, 4, gate, 0, &op_prefix, NULL);
       free(op_prefix);
       if (rc != 0) return rc;
     }
@@ -1298,7 +1365,11 @@ static int enc_exclude_first_gate_choices(Enc *e) {
 }
 
 static int enc_preallocate_simulation_variables(Enc *e) {
-  const size_t count = e->eligible_count * (size_t)e->budget;
+  /* Factored mux (synthesis.cpp:1067-1088): each row reserves its
+   * budget truth values plus, per gate, two gate-argument variables
+   * (3x variables per row), created after that row's truth values. */
+  const size_t count = e->eligible_count * (size_t)e->budget *
+                       (e->opts->factored_mux ? 3u : 1u);
   size_t i;
   int gate;
   if (count > (size_t)(INT_MAX - e->next_variable))
@@ -1319,6 +1390,13 @@ static int enc_preallocate_simulation_variables(Enc *e) {
     e->row_first_variable[row] = e->next_variable + 1;
     for (gate = 0; gate < e->budget; ++gate) {
       if (enc_new_variable(e, CF_ROLE_TRUTH_VALUE, gate, row) < 0) return -1;
+    }
+    if (e->opts->factored_mux) {
+      int side;
+      for (gate = 0; gate < e->budget; ++gate)
+        for (side = 0; side < 2; ++side)
+          if (enc_new_variable(e, CF_ROLE_GATE_ARGUMENT, gate, row) < 0)
+            return -1;
     }
   }
   return 0;
@@ -1423,6 +1501,247 @@ static int enc_add_basic_no_reapplication(Enc *e) {
       }
     }
   }
+  return 0;
+}
+
+/* add_full_no_reapplication transliteration (synthesis.cpp:1953-1974):
+ * a later gate reading g and one of g's own fanins can be rewired to
+ * the earlier fanins without increasing size, so forbid that pair
+ * combination at every later gate. */
+static int enc_add_full_no_reapplication(Enc *e) {
+  int gate;
+  for (gate = 0; gate < e->budget; ++gate) {
+    const int node = e->n + gate;
+    const PairVec *current_pairs = &e->pairs[gate];
+    int later;
+    for (later = gate + 1; later < e->budget; ++later) {
+      const PairVec *later_pairs = &e->pairs[later];
+      size_t ci;
+      for (ci = 0; ci < current_pairs->len; ++ci) {
+        const PairSelector *current = &current_pairs->data[ci];
+        const int others[2] = {current->first, current->second};
+        int approach;
+        for (approach = 0; approach < 2; ++approach) {
+          const int other = others[approach];
+          const int lo = other < node ? other : node;
+          const int hi = other < node ? node : other;
+          size_t ni;
+          for (ni = 0; ni < later_pairs->len; ++ni) {
+            const PairSelector *next = &later_pairs->data[ni];
+            int rc;
+            if (next->first != lo || next->second != hi) continue;
+            rc = enc_clause2(e, -current->variable, -next->variable);
+            if (rc != 0) return rc;
+          }
+        }
+      }
+    }
+  }
+  return 0;
+}
+
+/* Append the literals excluding operator `op` at `gate` to a clause
+ * under construction (add_operator_mismatch, synthesis.cpp:1987-2000):
+ * three truth-code literals in truth-table mode, one one-hot literal
+ * otherwise. */
+static int enc_operator_mismatch(IntVec *clause, Enc *e, int gate, int op) {
+  static const int truth_code[4][3] = {
+      {0, 0, 1}, {1, 0, 0}, {0, 1, 0}, {1, 1, 1}};
+  const int *vars = &e->ops[gate * 4];
+  int bit;
+  if (e->truth_table_ops) {
+    for (bit = 0; bit < 3; ++bit) {
+      const int rc = intvec_push(
+          clause, truth_code[op][bit] ? -vars[bit] : vars[bit]);
+      if (rc != 0) return rc;
+    }
+  } else {
+    const int rc = intvec_push(clause, -vars[op]);
+    if (rc != 0) return rc;
+  }
+  return 0;
+}
+
+/* add_signed_reconvergence_no_reapplication transliteration
+ * (synthesis.cpp:1976-2110). Normalized operators are signed
+ * products: 0=(+,+), 1=(+,-), 2=(-,+), 3=NOT((-,-)); the consumer's
+ * code gives effective literal phases on its two inputs, and a
+ * producer coded 3 flips every read of its output once more. Clauses
+ * forbid exactly the operator combinations whose reconvergence
+ * rewrites to a strictly smaller unfolded formula. */
+static int enc_add_signed_reconvergence_no_reapplication(Enc *e) {
+  static const int phase[4][2] = {{0, 0}, {0, 1}, {1, 0}, {1, 1}};
+  static const int truth_code[4][3] = {
+      {0, 0, 1}, {1, 0, 0}, {0, 1, 0}, {1, 1, 1}};
+  IntVec clause;
+  int first_gate;
+  memset(&clause, 0, sizeof(clause));
+  for (first_gate = 0; first_gate < e->budget; ++first_gate) {
+    const int first_node = e->n + first_gate;
+    int second_gate;
+    for (second_gate = first_gate + 1; second_gate < e->budget;
+         ++second_gate) {
+      const int second_node = e->n + second_gate;
+      int consumer_gate;
+      for (consumer_gate = second_gate + 1; consumer_gate < e->budget;
+           ++consumer_gate) {
+        const PairVec *first_pairs = &e->pairs[first_gate];
+        const PairVec *second_pairs = &e->pairs[second_gate];
+        const PairVec *consumer_pairs = &e->pairs[consumer_gate];
+        size_t ai, bi;
+        for (ai = 0; ai < first_pairs->len; ++ai) {
+          const PairSelector *a = &first_pairs->data[ai];
+          for (bi = 0; bi < second_pairs->len; ++bi) {
+            const PairSelector *b = &second_pairs->data[bi];
+            int shared = -1;
+            int other_a, other_b;
+            const int xs[2] = {a->first, a->second};
+            const int ys[2] = {b->first, b->second};
+            int xi, yi, ci, op_a, op_b;
+            const int lo = first_node < second_node ? first_node : second_node;
+            const int hi = first_node < second_node ? second_node : first_node;
+            for (xi = 0; xi < 2; ++xi) {
+              for (yi = 0; yi < 2; ++yi) {
+                if (xs[xi] == ys[yi]) {
+                  if (shared != -1) { shared = -2; break; }
+                  shared = xs[xi];
+                }
+              }
+              if (shared == -2) break;
+            }
+            if (shared < 0) continue;
+            other_a = a->first == shared ? a->second : a->first;
+            other_b = b->first == shared ? b->second : b->first;
+            if (other_a == other_b) continue;
+            for (ci = 0; ci < (int)consumer_pairs->len; ++ci) {
+              const PairSelector *c = &consumer_pairs->data[ci];
+              if (c->first != lo || c->second != hi) continue;
+              for (op_a = 0; op_a < 4; ++op_a) {
+                for (op_b = 0; op_b < 4; ++op_b) {
+                  const int shared_a =
+                      a->first == shared ? phase[op_a][0] : phase[op_a][1];
+                  const int shared_b =
+                      b->first == shared ? phase[op_b][0] : phase[op_b][1];
+                  const int same_shared_literal = shared_a == shared_b;
+                  int rc;
+                  if (!same_shared_literal && e->truth_table_ops) {
+                    /* Opposite producer phases allow only the consumer
+                     * operator whose two effective reads are both
+                     * negative; two implications over the first two
+                     * truth bits select that codeword (the third bit
+                     * is fixed by the odd-parity encoding). */
+                    int allowed_op = -1;
+                    int op_c;
+                    const int *consumer_ops = &e->ops[consumer_gate * 4];
+                    int bit;
+                    size_t common_len;
+                    for (op_c = 0; op_c < 4; ++op_c) {
+                      int read_a = c->first == first_node
+                                       ? phase[op_c][0]
+                                       : phase[op_c][1];
+                      int read_b = c->first == second_node
+                                       ? phase[op_c][0]
+                                       : phase[op_c][1];
+                      read_a ^= op_a == 3;
+                      read_b ^= op_b == 3;
+                      if (read_a == 1 && read_b == 1) {
+                        allowed_op = op_c;
+                        break;
+                      }
+                    }
+                    if (allowed_op < 0) {
+                      intvec_free(&clause);
+                      return enc_fail(
+                          e, -1,
+                          "no allowed signed reconvergence consumer operator");
+                    }
+                    clause.len = 0;
+                    rc = intvec_push(&clause, -a->variable);
+                    if (rc == 0) rc = intvec_push(&clause, -b->variable);
+                    if (rc == 0) rc = intvec_push(&clause, -c->variable);
+                    if (rc == 0)
+                      rc = enc_operator_mismatch(&clause, e, first_gate, op_a);
+                    if (rc == 0)
+                      rc = enc_operator_mismatch(&clause, e, second_gate, op_b);
+                    if (rc != 0) {
+                      intvec_free(&clause);
+                      return enc_fail(e, rc, "out of memory");
+                    }
+                    common_len = clause.len;
+                    for (bit = 0; bit < 2; ++bit) {
+                      const int variable = consumer_ops[bit];
+                      clause.len = common_len;
+                      rc = intvec_push(
+                          &clause,
+                          truth_code[allowed_op][bit] ? variable : -variable);
+                      if (rc != 0) {
+                        intvec_free(&clause);
+                        return enc_fail(e, rc, "out of memory");
+                      }
+                      rc = enc_clause(e, clause.data, clause.len);
+                      if (rc != 0) { intvec_free(&clause); return rc; }
+                    }
+                    continue;
+                  }
+                  {
+                    int op_c;
+                    for (op_c = 0; op_c < 4; ++op_c) {
+                      int read_a = c->first == first_node
+                                       ? phase[op_c][0]
+                                       : phase[op_c][1];
+                      int read_b = c->first == second_node
+                                       ? phase[op_c][0]
+                                       : phase[op_c][1];
+                      read_a ^= op_a == 3;
+                      read_b ^= op_b == 3;
+                      if (same_shared_literal ? (read_a == 0 && read_b == 0)
+                                              : (read_a == 0 || read_b == 0)) {
+                        clause.len = 0;
+                        rc = intvec_push(&clause, -a->variable);
+                        if (rc == 0) rc = intvec_push(&clause, -b->variable);
+                        if (rc == 0) rc = intvec_push(&clause, -c->variable);
+                        if (rc == 0)
+                          rc = enc_operator_mismatch(&clause, e, first_gate,
+                                                     op_a);
+                        if (rc == 0)
+                          rc = enc_operator_mismatch(&clause, e, second_gate,
+                                                     op_b);
+                        if (rc == 0 && same_shared_literal &&
+                            e->truth_table_ops) {
+                          /* Forbid this one consumer codeword by its
+                           * first two bits (unique under odd parity). */
+                          const int *consumer_ops =
+                              &e->ops[consumer_gate * 4];
+                          int bit;
+                          for (bit = 0; bit < 2; ++bit) {
+                            const int variable = consumer_ops[bit];
+                            rc = intvec_push(
+                                &clause,
+                                truth_code[op_c][bit] ? -variable : variable);
+                            if (rc != 0) break;
+                          }
+                        } else if (rc == 0) {
+                          rc = enc_operator_mismatch(&clause, e, consumer_gate,
+                                                     op_c);
+                        }
+                        if (rc != 0) {
+                          intvec_free(&clause);
+                          return enc_fail(e, rc, "out of memory");
+                        }
+                        rc = enc_clause(e, clause.data, clause.len);
+                        if (rc != 0) { intvec_free(&clause); return rc; }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  intvec_free(&clause);
   return 0;
 }
 
@@ -2358,7 +2677,7 @@ static int enc_add_minimum_search_constraints(Enc *e) {
     size_t ci;
     for (ci = 0; ci < current_pairs->len; ++ci) {
       const PairSelector *current = &current_pairs->data[ci];
-      if (e->opts->colex_fanins) {
+      if (e->opts->colex_fanins && !e->opts->prefix_colex) {
         size_t ni;
         for (ni = 0; ni < next_pairs->len; ++ni) {
           const PairSelector *next = &next_pairs->data[ni];
@@ -2382,8 +2701,18 @@ static int enc_add_minimum_search_constraints(Enc *e) {
       }
     }
   }
-  if (e->opts->basic_no_reapplication) {
+  /* Full no-reapplication replaces (not augments) the basic rule
+   * (synthesis.cpp:1385-1389); signed reconvergence follows it,
+   * before the symmetry orders. */
+  if (e->opts->base.full_no_reapplication) {
+    rc = enc_add_full_no_reapplication(e);
+    if (rc != 0) return rc;
+  } else if (e->opts->basic_no_reapplication) {
     rc = enc_add_basic_no_reapplication(e);
+    if (rc != 0) return rc;
+  }
+  if (e->opts->base.signed_reconvergence_no_reapplication) {
+    rc = enc_add_signed_reconvergence_no_reapplication(e);
     if (rc != 0) return rc;
   }
   {
@@ -2420,6 +2749,81 @@ static int enc_add_minimum_search_constraints(Enc *e) {
   return 0;
 }
 
+/* add_factored_row gate clauses (synthesis.cpp:2232-2285; the shared
+ * output-inverter tail and finish_row live in enc_add_row). Each
+ * gate's two argument variables are muxed from the selected fanin
+ * pair (a constant bit for primary inputs, an equality with the
+ * source gate value otherwise), then the shared operator semantics
+ * over the four argument combinations drive the gate truth value. */
+static int enc_add_factored_row_clauses(Enc *e, int row) {
+  int gate;
+  int pattern[5];
+  for (gate = 0; gate < e->budget; ++gate) {
+    const int lhs = e->row_arguments[gate * 2 + 0];
+    const int rhs = e->row_arguments[gate * 2 + 1];
+    const PairVec *pairs = &e->pairs[gate];
+    const int *ops = &e->ops[gate * 4];
+    const int output = e->row_values[gate];
+    size_t pi;
+    int a, b;
+    for (pi = 0; pi < pairs->len; ++pi) {
+      const PairSelector *pair = &pairs->data[pi];
+      const int inputs[2][2] = {{pair->first, lhs}, {pair->second, rhs}};
+      int side;
+      for (side = 0; side < 2; ++side) {
+        const int source = inputs[side][0];
+        const int argument = inputs[side][1];
+        int rc;
+        if (source < e->n) {
+          const int bit = (int)((row >> source) & 1u);
+          rc = enc_clause2(e, -pair->variable, bit ? argument : -argument);
+          if (rc != 0) return rc;
+        } else {
+          const int signal = e->row_values[source - e->n];
+          rc = enc_clause3(e, -pair->variable, -signal, argument);
+          if (rc != 0) return rc;
+          rc = enc_clause3(e, -pair->variable, signal, -argument);
+          if (rc != 0) return rc;
+        }
+      }
+    }
+    for (a = 0; a <= 1; ++a) {
+      for (b = 0; b <= 1; ++b) {
+        int plen = 0;
+        int rc;
+        pattern[plen++] = a ? -lhs : lhs;
+        pattern[plen++] = b ? -rhs : rhs;
+        if (a == 0 && b == 0) {
+          pattern[plen++] = -output;
+          rc = enc_clause(e, pattern, (size_t)plen);
+          if (rc != 0) return rc;
+          continue;
+        }
+        if (e->truth_table_ops) {
+          const int value = ops[(a | (b << 1)) - 1];
+          pattern[plen++] = -value;
+          pattern[plen++] = output;
+          rc = enc_clause(e, pattern, (size_t)plen);
+          if (rc != 0) return rc;
+          pattern[plen - 2] = value;
+          pattern[plen - 1] = -output;
+          rc = enc_clause(e, pattern, (size_t)plen);
+          if (rc != 0) return rc;
+        } else {
+          int op;
+          for (op = 0; op < 4; ++op) {
+            pattern[2] = -ops[op];
+            pattern[3] = op_value_of(op, a, b) ? output : -output;
+            rc = enc_clause(e, pattern, 4);
+            if (rc != 0) return rc;
+          }
+        }
+      }
+    }
+  }
+  return 0;
+}
+
 static int enc_add_row(Enc *e, int row) {
   int gate, rc = 0;
   int next;
@@ -2433,6 +2837,23 @@ static int enc_add_row(Enc *e, int row) {
     if (cf_set_variable_active(e->solver, e->row_values[gate], true) != CF_OK)
       return enc_fail(e, -2, "out of memory");
   }
+  /* Factored mux (synthesis.cpp:2123-2152): the row's argument
+   * variables follow its truth values in the preallocation, gate by
+   * gate, side by side; the factored clauses replace the per-pair
+   * direct encoding below (the output tail is shared). */
+  if (e->opts->factored_mux) {
+    int side;
+    for (gate = 0; gate < e->budget; ++gate)
+      for (side = 0; side < 2; ++side) {
+        e->row_arguments[gate * 2 + side] = next++;
+        if (cf_set_variable_active(e->solver,
+                                   e->row_arguments[gate * 2 + side],
+                                   true) != CF_OK)
+          return enc_fail(e, -2, "out of memory");
+      }
+    rc = enc_add_factored_row_clauses(e, row);
+    if (rc != 0) return rc;
+  } else
   for (gate = 0; gate < e->budget; ++gate) {
     const PairVec *pairs = &e->pairs[gate];
     const int *ops = &e->ops[gate * 4];
@@ -2777,6 +3198,8 @@ static void enc_free(Enc *e) {
   free(e->nearest);
   free(e->row_features);
   free(e->row_values);
+  free(e->row_arguments);
+  free(e->prev_pair_prefix);
   cf_free(e->solver);
   e->solver = NULL;
 }
@@ -2863,7 +3286,9 @@ static int enc_init(Enc *e, int n, int budget, const uint8_t *truth,
   e->ops = (int *)calloc((size_t)budget * 4, sizeof(int));
   e->row_active = (uint8_t *)calloc(rows ? rows : 1, 1);
   e->row_values = (int *)malloc(sizeof(int) * (size_t)budget);
-  if (!e->pairs || !e->ops || !e->row_active || !e->row_values)
+  e->row_arguments = (int *)malloc(sizeof(int) * (size_t)budget * 2u);
+  if (!e->pairs || !e->ops || !e->row_active || !e->row_values ||
+      !e->row_arguments)
     return enc_fail(e, -2, "out of memory");
   if (!care[0]) {
     e->inverter = enc_new_variable(e, CF_ROLE_AUXILIARY, -1, -1);
@@ -3288,6 +3713,16 @@ int cs_solve_aig_minimum_budget(int n, const uint8_t *truth,
   normalize_options(&local);
   rc = validate_spec_and_options(n, truth, care, rows, &local, err, err_cap);
   if (rc != 0) return rc;
+  /* Minimum-search-only rules (synthesis.cpp:3659-3666), in C++
+   * order: certified-scope/monotone gates above fire first. */
+  if (local.base.full_no_reapplication)
+    return set_err(err, err_cap,
+                   "full no-reapplication is valid only in increasing "
+                   "minimum_aig search");
+  if (local.base.signed_reconvergence_no_reapplication)
+    return set_err(err, err_cap,
+                   "signed reconvergence no-reapplication is valid only "
+                   "in increasing minimum_aig search");
   if (budget <= 0)
     return set_err(err, err_cap,
                    "positive gate budget required; zero-gate functions are "
