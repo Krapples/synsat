@@ -6,8 +6,9 @@ r1-correctness.md): as a *checker-parity* gate this catches 0/8 of the
 correctness findings F1-F8. Its unique, measured value is narrower:
 
 * Mode A (default) -- checker rejection-path parity: identical mutated
-  CNF+proof bytes are fed to the C checkers (*_cf) and the C++ checkers and
-  the *rejection-path output* is compared (exit code, ok/refuted/verdict
+  CNF+proof bytes are fed to the C checkers and the C++ checkers (legacy
+  oracle build) and the *rejection-path output* is compared (exit code,
+  ok/refuted/verdict
   fields, failed_line/failed_lemma, phi/counter fields, message, stderr) --
   far more than the R1 experiment's (exit, ok) pair. This also watches the
   three cf_lrup.c compilations (cfcert_lib, cfull_lib cf_xgchk_* copy,
@@ -27,6 +28,13 @@ correctness findings F1-F8. Its unique, measured value is narrower:
   Mode A (no proof is ever produced) and visible here as C-crash vs
   C++-clean. F2 (minimization OOM) is NOT caught by either mode (needs
   fault injection); neither mode catches F3-F8. Do not over-claim.
+
+Manual-oracle-only since Phase 13A2: this script has no CTest registration
+(the C++ checker/solver exes it compared against are no longer built by
+the default tree). Run it manually against a legacy build, passing
+explicit --cf-*-check/--cpp-*-check (and --cpp-exe for Mode B) paths; in a
+post-13A2 build --build-dir discovery resolves both stems of a pair to the
+same canonical C exe, so discovery alone cannot form a genuine pair there.
 
 Outputs compared in Mode A: exit code; full checker JSON with only the
 volatile "seconds" field removed (floats compared with a small tolerance);
@@ -58,9 +66,9 @@ what makes a deliberately corrupted golden copy fail loudly.
 
 Usage:
     python tools/differential_fuzz.py --mode checker \
-        --cf-lrup-check B/cfcert/lrup_check_cf --cpp-lrup-check B/lrup_check \
-        --cf-drup-check B/cfcert/drup_check_cf --cpp-drup-check B/drup_check \
-        --cf-cube-check B/cfcert/cube_certificate_cf \
+        --cf-lrup-check B/cfcert/lrup_check --cpp-lrup-check B/lrup_check \
+        --cf-drup-check B/cfcert/drup_check --cpp-drup-check B/drup_check \
+        --cf-cube-check B/cfcert/cube_certificate \
         --cpp-cube-check B/cube_certificate --cf-solver B/cfull/synsat
     python tools/differential_fuzz.py --mode solver --cpp-exe B/synsat_cpp \
         --cf-solver B/cfull/synsat_cfull [--quick]
@@ -1451,9 +1459,9 @@ def resolve_exes(args):
             print("differential_fuzz: NOTE %s checker pair incomplete "
                   "(cf=%s cpp=%s); corpus kinds using it will be skipped"
                   % (key, cf, cpp))
-    need("lrup_check_cf", "lrup_check", "lrup")
-    need("drup_check_cf", "drup_check", "drup")
-    need("cube_certificate_cf", "cube_certificate", "cube")
+    need("lrup_check", "lrup_check", "lrup")
+    need("drup_check", "drup_check", "drup")
+    need("cube_certificate", "cube_certificate", "cube")
     args.checker_pairs = pairs
     if not args.cf_solver and args.build_dir:
         got = discover_exe(args.build_dir, "synsat_cfull") or \

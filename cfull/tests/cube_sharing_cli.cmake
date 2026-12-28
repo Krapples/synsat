@@ -1,8 +1,8 @@
 # cube_sharing_cli.cmake - Phase 11b port of tests/sharing_audit.py:
 # PHP(holes+1, holes) cube runs with and without --no-cube-root,
-# verified by the C cube_certificate_cf checker (and by lrat_isa when
+# verified by the C cube_certificate checker (and by lrat_isa when
 # its path is passed in an LRAT-ISA build). Registered only in the
-# root build (cube_certificate_cf lives in cfcert/).
+# root build (cube_certificate lives in cfcert/).
 if(NOT EXE)
   message(FATAL_ERROR "EXE not set")
 endif()
@@ -78,8 +78,8 @@ foreach(_mode "" "--no-cube-root")
   endif()
   message(STATUS "cube sharing mode '${_mode}': ${err}")
   run_case(out err rc ${CUBE_CHECK} --cnf "${_cnf}" "${_proof}")
-  expect_eq("${rc}" "0" "cube_certificate_cf mode '${_mode}' exit code")
-  message(STATUS "cube_certificate_cf: ${out}")
+  expect_eq("${rc}" "0" "cube_certificate mode '${_mode}' exit code")
+  message(STATUS "cube_certificate: ${out}")
   if(LRAT_ISA AND EXISTS "${LRAT_ISA}")
     run_case(out err rc ${LRAT_ISA} --cube-lrup "${_proof}")
     expect_eq("${rc}" "0" "lrat_isa mode '${_mode}' exit code")

@@ -577,13 +577,13 @@ if(BUILD_TESTING)
   set_tests_properties(test_cf_kissat_wrapper PROPERTIES TIMEOUT 120)
   # CLI spec for --symmetry/--dump-transformed-cnf/--kissat-wrapper
   # against synsat_cfull + the fake helper. The LRUP checker sub-case
-  # runs only in the root build (lrup_check_cf lives in cfcert/).
+  # runs only in the root build (lrup_check lives in cfcert/).
   if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
     add_test(NAME test_cf_external_modes_cli
       COMMAND ${CMAKE_COMMAND}
               -DEXE=$<TARGET_FILE:synsat_cfull>
               -DFAKE_HELPER=$<TARGET_FILE:cf_fake_helper_child>
-              -DLRUP_CHECK=$<TARGET_FILE:lrup_check_cf>
+              -DLRUP_CHECK=$<TARGET_FILE:lrup_check>
               -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}
               -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/external_modes_cli.cmake)
   else()
@@ -685,15 +685,15 @@ if(BUILD_TESTING)
   )
   add_test(NAME test_cf_inprocess COMMAND test_cf_inprocess)
   # CLI proof gate against the CF checker executables. Root build only:
-  # drup_check_cf/lrup_check_cf are defined by cfcert/, added after
+  # drup_check/lrup_check are defined by cfcert/, added after
   # cfull/ in the root build (generator expressions resolve then);
   # a standalone cfull build has no checker targets to run against.
   if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
     add_test(NAME test_cf_proof_cli
       COMMAND ${CMAKE_COMMAND}
               -DEXE=$<TARGET_FILE:synsat_cfull>
-              -DDRUP_CHECK=$<TARGET_FILE:drup_check_cf>
-              -DLRUP_CHECK=$<TARGET_FILE:lrup_check_cf>
+              -DDRUP_CHECK=$<TARGET_FILE:drup_check>
+              -DLRUP_CHECK=$<TARGET_FILE:lrup_check>
               -DPHP_CNF=${CMAKE_CURRENT_SOURCE_DIR}/../tests/data/lrat_isa/php65.cnf
               -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}
               -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/proof_cli.cmake)
@@ -740,72 +740,11 @@ if(BUILD_TESTING)
             -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}
             -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_proof_cli.cmake)
   set_tests_properties(test_cf_check_proof_cli PROPERTIES TIMEOUT 180)
-  # Rescoped differential fuzz gate (tools/differential_fuzz.py, team
-  # quality N1 downgraded in cross-examination to a parity guard, plus its
-  # solver flag-matrix extension). Root-build only: Mode A compares the C
-  # (*_cf) checkers against the C++ checkers on identical mutated bytes,
-  # so both checker sets must exist. The C++ checker targets are created
-  # by the root build before this directory (guarded on below); the *_cf
-  # targets are created by cfcert/ after this directory and resolve via
-  # the same $<TARGET_FILE:...> generator expressions proof_cli uses.
-  # Mode B (solver flag-matrix vs the synsat_cpp oracle) is registered
-  # only when the C++ solver target exists: in this tree that target is
-  # named `synsat` with OUTPUT_NAME synsat_cpp (there is no target
-  # literally named synsat_cpp), so the guard accepts either name. When
-  # the oracle is absent (the default build) the solver test is still
-  # registered but its wrapper prints a single SKIP line and CTest
-  # reports it Skipped via SKIP_REGULAR_EXPRESSION -- never Failed.
-  # The Python gate's own --mode solver likewise refuses to run without
-  # an explicit --cpp-exe.
-  if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR
-     AND TARGET lrup_check AND TARGET drup_check
-     AND TARGET cube_certificate)
-    if(NOT Python3_Interpreter_FOUND)
-      find_package(Python3 COMPONENTS Interpreter QUIET)
-    endif()
-    if(Python3_Interpreter_FOUND)
-      add_test(NAME test_cf_differential_fuzz
-        COMMAND ${CMAKE_COMMAND}
-                -DEXE=$<TARGET_FILE:synsat_cfull>
-                -DCF_LRUP_CHECK=$<TARGET_FILE:lrup_check_cf>
-                -DCPP_LRUP_CHECK=$<TARGET_FILE:lrup_check>
-                -DCF_DRUP_CHECK=$<TARGET_FILE:drup_check_cf>
-                -DCPP_DRUP_CHECK=$<TARGET_FILE:drup_check>
-                -DCF_CUBE_CHECK=$<TARGET_FILE:cube_certificate_cf>
-                -DCPP_CUBE_CHECK=$<TARGET_FILE:cube_certificate>
-                -DPYTHON_EXECUTABLE=${Python3_EXECUTABLE}
-                -DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/..
-                -DMODE=checker
-                -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}
-                -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/differential_fuzz_cli.cmake)
-      # Sized for <120 s by design (measured in the fuzzgate report);
-      # 300 s is CI headroom, not the expected runtime.
-      set_tests_properties(test_cf_differential_fuzz PROPERTIES TIMEOUT 300)
-      if(TARGET synsat_cpp OR TARGET synsat)
-        add_test(NAME test_cf_differential_fuzz_solver
-          COMMAND ${CMAKE_COMMAND}
-                  -DEXE=$<TARGET_FILE:synsat_cfull>
-                  -DCPP_EXE=$<TARGET_FILE:synsat>
-                  -DPYTHON_EXECUTABLE=${Python3_EXECUTABLE}
-                  -DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/..
-                  -DMODE=solver
-                  -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}
-                  -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/differential_fuzz_cli.cmake)
-        set_tests_properties(test_cf_differential_fuzz_solver
-          PROPERTIES TIMEOUT 300)
-      else()
-        add_test(NAME test_cf_differential_fuzz_solver
-          COMMAND ${CMAKE_COMMAND}
-                  -DMODE=solver
-                  -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}
-                  -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/differential_fuzz_cli.cmake)
-        set_tests_properties(test_cf_differential_fuzz_solver PROPERTIES
-          TIMEOUT 60
-          SKIP_REGULAR_EXPRESSION
-            "SKIP: synsat_cpp oracle exe absent")
-      endif()
-    endif()
-  endif()
+  # Differential fuzz (tools/differential_fuzz.py) is manual-oracle-only
+  # since 13A2: no CTest registration (the C++ checker/solver oracles it
+  # compared against are no longer built; run the script manually with
+  # explicit --cf-*-check/--cpp-*-check paths to a legacy build's exes -
+  # see its docstring).
   # Phase 11A competitive portfolio: lane framework, specialists,
   # cascade race, router shadow (test_cf_competitive) and the
   # detector-prologue log-order port of tests/detector_prologue.cmake.
@@ -840,7 +779,7 @@ if(BUILD_TESTING)
   add_test(NAME test_cf_cube_search COMMAND test_cf_cube_search)
   set_tests_properties(test_cf_cube_search PROPERTIES TIMEOUT 300)
   # Phase 11b sharing-audit port (tests/sharing_audit.py): PHP cube
-  # runs +/- --no-cube-root verified by the C cube_certificate_cf
+  # runs +/- --no-cube-root verified by the C cube_certificate
   # (root build only: that checker lives in cfcert/). lrat_isa joins
   # only in SYNSAT_BUILD_LRAT_ISA=ON builds (target exists then; the
   # generator expression resolves at generate time).
@@ -852,7 +791,7 @@ if(BUILD_TESTING)
     add_test(NAME test_cf_cube_sharing_cli
       COMMAND ${CMAKE_COMMAND}
               -DEXE=$<TARGET_FILE:synsat_cfull>
-              -DCUBE_CHECK=$<TARGET_FILE:cube_certificate_cf>
+              -DCUBE_CHECK=$<TARGET_FILE:cube_certificate>
               ${_cf_cube_sharing_lrat_arg}
               -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}
               -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/cube_sharing_cli.cmake)

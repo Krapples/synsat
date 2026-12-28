@@ -3,8 +3,9 @@
 # pattern: every input arrives as a -D variable, the Python gate does the
 # work (binary LRUP mutations and JSON comparison do not fit CMake string
 # handling), and this wrapper only forwards arguments and checks the exit
-# code. Registered from cfull/CMakeLists.txt in the root build only, where
-# both the C (*_cf) and C++ checker targets exist:
+# code. Manual-oracle-only since 13A2 (no CTest registration in
+# cfull/CMakeLists.txt; run manually against a legacy build where both
+# the C and C++ checker targets exist:
 #   MODE=checker  (test_cf_differential_fuzz)
 #   MODE=solver   (test_cf_differential_fuzz_solver; requires CPP_EXE, the
 #                  synsat_cpp oracle. Without it this wrapper prints a
@@ -53,7 +54,7 @@ if(NOT _diff_fuzz_skip)
     foreach(_req CF_LRUP_CHECK CPP_LRUP_CHECK CF_DRUP_CHECK CPP_DRUP_CHECK
                  CF_CUBE_CHECK CPP_CUBE_CHECK)
       if(NOT ${_req})
-        message(FATAL_ERROR "${_req} not set (checker mode needs both the C *_cf and C++ checker exes)")
+        message(FATAL_ERROR "${_req} not set (checker mode needs both the C and C++ checker exes)")
       endif()
     endforeach()
     list(APPEND _cmd

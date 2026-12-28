@@ -1,9 +1,8 @@
-/* cf_farkas_main.c - farkas_check_cf driver; mirrors
+/* cf_farkas_main.c - farkas_check driver; mirrors
  * certificates/farkas_main.cpp exactly (argument handling, mode
  * dispatch incl. header sniffing, JSON field order/shape, cert-out
  * behaviour, exit codes 0 verified / 1 abstain-or-reject / 2 usage or
- * open error). The executable is named farkas_check_cf to avoid
- * colliding with the C++ farkas_check target during transition. */
+ * open error). */
 #include "cf_farkas.h"
 #include "cf_util.h"
 

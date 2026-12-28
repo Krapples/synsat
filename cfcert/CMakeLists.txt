@@ -129,67 +129,48 @@ if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR AND SYNSAT_BUILD_LRAT_ISA)
   )
 endif()
 
-# transition output names: lrup_check_cf / lrup_binary_cf, so the C++
-# lrup_check / lrup_binary targets keep theirs until the C++ checkers go.
-add_executable(lrup_check_cf cf_lrup_check_main.c)
-target_link_libraries(lrup_check_cf PRIVATE cfcert_lib)
-set_target_properties(lrup_check_cf PROPERTIES
-  OUTPUT_NAME lrup_check_cf
+add_executable(lrup_check cf_lrup_check_main.c)
+target_link_libraries(lrup_check PRIVATE cfcert_lib)
+set_target_properties(lrup_check PROPERTIES
   INTERPROCEDURAL_OPTIMIZATION OFF
 )
 
-# transition output name: drup_check_cf, so the C++ drup_check target
-# keeps its name until the C++ checkers go.
-add_executable(drup_check_cf cf_drup_check_main.c)
-target_link_libraries(drup_check_cf PRIVATE cfcert_lib)
-set_target_properties(drup_check_cf PROPERTIES
-  OUTPUT_NAME drup_check_cf
+add_executable(drup_check cf_drup_check_main.c)
+target_link_libraries(drup_check PRIVATE cfcert_lib)
+set_target_properties(drup_check PROPERTIES
   INTERPROCEDURAL_OPTIMIZATION OFF
 )
 
-add_executable(lrup_binary_cf cf_lrup_binary_main.c)
-target_link_libraries(lrup_binary_cf PRIVATE cfcert_lib)
-set_target_properties(lrup_binary_cf PROPERTIES
-  OUTPUT_NAME lrup_binary_cf
+add_executable(lrup_binary cf_lrup_binary_main.c)
+target_link_libraries(lrup_binary PRIVATE cfcert_lib)
+set_target_properties(lrup_binary PROPERTIES
   INTERPROCEDURAL_OPTIMIZATION OFF
 )
 
-# Transition output name: cube_certificate_cf, so the C++ cube_certificate
-# target keeps its name until the C++ checkers go.
-add_executable(cube_certificate_cf cf_cube_check_main.c)
-target_link_libraries(cube_certificate_cf PRIVATE cfcert_lib)
-set_target_properties(cube_certificate_cf PROPERTIES
-  OUTPUT_NAME cube_certificate_cf
+add_executable(cube_certificate cf_cube_check_main.c)
+target_link_libraries(cube_certificate PRIVATE cfcert_lib)
+set_target_properties(cube_certificate PROPERTIES
   INTERPROCEDURAL_OPTIMIZATION OFF
 )
 
-# Transition output name: math_certificate_cf, so the C++ math_certificate
-# target keeps its name until the C++ checkers go. The checker is
-# generator-free (standalone cf_math.c); the math store lives in csynth/
-# (synth_c_lib) next to the cs_bounds generator and links cfcert_lib -
-# see csynth/cs_math_store.h.
-add_executable(math_certificate_cf cf_math_check_main.c)
-target_link_libraries(math_certificate_cf PRIVATE cfcert_lib)
-set_target_properties(math_certificate_cf PROPERTIES
-  OUTPUT_NAME math_certificate_cf
+# The checker is generator-free (standalone cf_math.c); the math store
+# lives in csynth/ (synth_c_lib) next to the cs_bounds generator and
+# links cfcert_lib - see csynth/cs_math_store.h.
+add_executable(math_certificate cf_math_check_main.c)
+target_link_libraries(math_certificate PRIVATE cfcert_lib)
+set_target_properties(math_certificate PROPERTIES
   INTERPROCEDURAL_OPTIMIZATION OFF
 )
 
-# Transition output name: farkas_check_cf, so the C++ farkas_check
-# target keeps its name until the C++ checkers go.
-add_executable(farkas_check_cf cf_farkas_main.c)
-target_link_libraries(farkas_check_cf PRIVATE cfcert_lib)
-set_target_properties(farkas_check_cf PROPERTIES
-  OUTPUT_NAME farkas_check_cf
+add_executable(farkas_check cf_farkas_main.c)
+target_link_libraries(farkas_check PRIVATE cfcert_lib)
+set_target_properties(farkas_check PROPERTIES
   INTERPROCEDURAL_OPTIMIZATION OFF
 )
 
-# Transition output name: gf2_dep_check_cf, so the C++ gf2_dep_check
-# target keeps its name until the C++ checkers go.
-add_executable(gf2_dep_check_cf cf_gf2dep_main.c)
-target_link_libraries(gf2_dep_check_cf PRIVATE cfcert_lib)
-set_target_properties(gf2_dep_check_cf PROPERTIES
-  OUTPUT_NAME gf2_dep_check_cf
+add_executable(gf2_dep_check cf_gf2dep_main.c)
+target_link_libraries(gf2_dep_check PRIVATE cfcert_lib)
+set_target_properties(gf2_dep_check PROPERTIES
   INTERPROCEDURAL_OPTIMIZATION OFF
 )
 
@@ -203,14 +184,14 @@ if(BUILD_TESTING)
   set(_cfcert_golden_dir "${CMAKE_CURRENT_SOURCE_DIR}/../tests/data/lrat_isa")
   add_test(NAME test_cfcert_lrup COMMAND test_cfcert_lrup ${_cfcert_golden_dir})
   add_test(NAME test_cfcert_lrup_check_valid
-    COMMAND lrup_check_cf ${_cfcert_golden_dir}/contradictory.cnf ${_cfcert_golden_dir}/valid.lrup)
+    COMMAND lrup_check ${_cfcert_golden_dir}/contradictory.cnf ${_cfcert_golden_dir}/valid.lrup)
   add_test(NAME test_cfcert_lrup_check_valid_binary
-    COMMAND lrup_check_cf --binary ${_cfcert_golden_dir}/contradictory.cnf ${_cfcert_golden_dir}/valid.lratb)
+    COMMAND lrup_check --binary ${_cfcert_golden_dir}/contradictory.cnf ${_cfcert_golden_dir}/valid.lratb)
   add_test(NAME test_cfcert_lrup_check_invalid_hint
-    COMMAND lrup_check_cf ${_cfcert_golden_dir}/contradictory.cnf ${_cfcert_golden_dir}/invalid-hint.lrup)
+    COMMAND lrup_check ${_cfcert_golden_dir}/contradictory.cnf ${_cfcert_golden_dir}/invalid-hint.lrup)
   set_tests_properties(test_cfcert_lrup_check_invalid_hint PROPERTIES WILL_FAIL TRUE)
   add_test(NAME test_cfcert_lrup_check_invalid_hint_binary
-    COMMAND lrup_check_cf --binary ${_cfcert_golden_dir}/contradictory.cnf ${_cfcert_golden_dir}/invalid-hint.lratb)
+    COMMAND lrup_check --binary ${_cfcert_golden_dir}/contradictory.cnf ${_cfcert_golden_dir}/invalid-hint.lratb)
   set_tests_properties(test_cfcert_lrup_check_invalid_hint_binary PROPERTIES WILL_FAIL TRUE)
 
   add_executable(test_cfcert_drup tests/test_cfcert_drup.c)
@@ -221,13 +202,13 @@ if(BUILD_TESTING)
   add_test(NAME test_cfcert_drup COMMAND test_cfcert_drup)
   set(_cfcert_drup_data_dir "${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
   add_test(NAME test_cfcert_drup_check_valid
-    COMMAND drup_check_cf ${_cfcert_drup_data_dir}/drup_xor.cnf ${_cfcert_drup_data_dir}/drup_valid.drup)
+    COMMAND drup_check ${_cfcert_drup_data_dir}/drup_xor.cnf ${_cfcert_drup_data_dir}/drup_valid.drup)
   add_test(NAME test_cfcert_drup_check_valid_backward
-    COMMAND drup_check_cf --backward ${_cfcert_drup_data_dir}/drup_xor.cnf ${_cfcert_drup_data_dir}/drup_valid.drup)
+    COMMAND drup_check --backward ${_cfcert_drup_data_dir}/drup_xor.cnf ${_cfcert_drup_data_dir}/drup_valid.drup)
   add_test(NAME test_cfcert_drup_check_valid_forward
-    COMMAND drup_check_cf --forward ${_cfcert_drup_data_dir}/drup_xor.cnf ${_cfcert_drup_data_dir}/drup_valid.drup)
+    COMMAND drup_check --forward ${_cfcert_drup_data_dir}/drup_xor.cnf ${_cfcert_drup_data_dir}/drup_valid.drup)
   add_test(NAME test_cfcert_drup_check_invalid
-    COMMAND drup_check_cf ${_cfcert_drup_data_dir}/drup_xor.cnf ${_cfcert_drup_data_dir}/drup_invalid.drup)
+    COMMAND drup_check ${_cfcert_drup_data_dir}/drup_xor.cnf ${_cfcert_drup_data_dir}/drup_invalid.drup)
   set_tests_properties(test_cfcert_drup_check_invalid PROPERTIES WILL_FAIL TRUE)
   # Constant-hash variant of the DRUP suite (mirrors the C++ special
   # target test_drup_hash_collision): cf_drup.c is compiled into the
@@ -290,9 +271,9 @@ if(BUILD_TESTING)
   )
   add_test(NAME test_cfcert_cube COMMAND test_cfcert_cube ${_cfcert_golden_dir})
   add_test(NAME test_cfcert_cube_certificate_valid
-    COMMAND cube_certificate_cf ${_cfcert_golden_dir}/cubes-valid.cube-lrup)
+    COMMAND cube_certificate ${_cfcert_golden_dir}/cubes-valid.cube-lrup)
   add_test(NAME test_cfcert_cube_certificate_invalid_hint
-    COMMAND cube_certificate_cf ${_cfcert_golden_dir}/cubes-invalid-hint.cube-lrup)
+    COMMAND cube_certificate ${_cfcert_golden_dir}/cubes-invalid-hint.cube-lrup)
   set_tests_properties(test_cfcert_cube_certificate_invalid_hint PROPERTIES WILL_FAIL TRUE)
 
   # Farkas v1 + staged v2 checker/detectors (cf_farkas.c): port of
@@ -306,7 +287,7 @@ if(BUILD_TESTING)
   add_test(NAME test_cfcert_farkas COMMAND test_cfcert_farkas)
   add_test(NAME test_cfcert_farkas_cli
     COMMAND ${CMAKE_COMMAND}
-            -DEXE=$<TARGET_FILE:farkas_check_cf>
+            -DEXE=$<TARGET_FILE:farkas_check>
             -DDATA_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/data
             -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/farkas_cli.cmake)
   set_tests_properties(test_cfcert_farkas_cli PROPERTIES TIMEOUT 120)
@@ -342,15 +323,15 @@ if(BUILD_TESTING)
   add_test(NAME test_cfcert_gf2dep COMMAND test_cfcert_gf2dep)
   add_test(NAME test_cfcert_gf2_cli
     COMMAND ${CMAKE_COMMAND}
-            -DEXE=$<TARGET_FILE:gf2_dep_check_cf>
+            -DEXE=$<TARGET_FILE:gf2_dep_check>
             -DDATA_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/data
             -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/gf2_cli.cmake)
   set_tests_properties(test_cfcert_gf2_cli PROPERTIES TIMEOUT 120)
 
-  # CLI parity for math_certificate_cf (exact JSON + exit codes).
+  # CLI parity for math_certificate (exact JSON + exit codes).
   add_test(NAME test_cfcert_math_cli
     COMMAND ${CMAKE_COMMAND}
-            -DEXE=$<TARGET_FILE:math_certificate_cf>
+            -DEXE=$<TARGET_FILE:math_certificate>
             -DDATA_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/data
             -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/math_cli.cmake)
   set_tests_properties(test_cfcert_math_cli PROPERTIES TIMEOUT 120)

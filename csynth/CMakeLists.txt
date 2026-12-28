@@ -255,15 +255,15 @@ if(BUILD_TESTING)
   # checked in-CLI and by the standalone CF checker, CNF SHA-256 pin,
   # corrupt-proof control, DRUP variant. Root build only (the CF
   # checker executables are cfcert targets, added before csynth/).
-  if(TARGET lrup_check_cf)
+  if(TARGET lrup_check)
     set(_cs_bundle_k8_drup_check "")
-    if(TARGET drup_check_cf)
-      set(_cs_bundle_k8_drup_check -DDRUP_CHECK=$<TARGET_FILE:drup_check_cf>)
+    if(TARGET drup_check)
+      set(_cs_bundle_k8_drup_check -DDRUP_CHECK=$<TARGET_FILE:drup_check>)
     endif()
     add_test(NAME test_synthesis_bundle_k8
       COMMAND ${CMAKE_COMMAND}
               -DEXE=$<TARGET_FILE:synsat_synth_c>
-              -DLRUP_CHECK=$<TARGET_FILE:lrup_check_cf>
+              -DLRUP_CHECK=$<TARGET_FILE:lrup_check>
               ${_cs_bundle_k8_drup_check}
               -DBUILD_TYPE=${CMAKE_BUILD_TYPE}
               -DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/..

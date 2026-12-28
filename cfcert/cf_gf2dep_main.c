@@ -1,8 +1,7 @@
-/* cf_gf2dep_main.c - gf2_dep_check_cf driver; mirrors
+/* cf_gf2dep_main.c - gf2_dep_check driver; mirrors
  * certificates/gf2_dep_check_main.cpp exactly (usage string, JSON
  * field order/shape, exit code keys on `ok` alone rather than
- * ok && refuted). The executable is named gf2_dep_check_cf to avoid
- * colliding with the C++ gf2_dep_check target during transition. */
+ * ok && refuted). */
 #include "cf_gf2dep.h"
 
 #include <stdio.h>

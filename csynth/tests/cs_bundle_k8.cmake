@@ -2,9 +2,9 @@
 # synsat_synth_c --start 8 --max 8 --no-cegar --cubes 0 --seed 0
 # --lrup-prefix unsat8 --check-proofs -> UNSAT, proof_checked:true,
 # variables 995 / clauses 21559, encoding CNF SHA-256 pin (Release),
-# standalone CF lrup_check_cf on unsat8.k8.cnf + unsat8.k8.lrat exit 0
+# standalone CF lrup_check on unsat8.k8.cnf + unsat8.k8.lrat exit 0
 # with clauses:21559, corrupt-proof control rejected. Also the DRUP
-# prefix variant checked by the CF drup_check_cf. Port of section 3 of
+# prefix variant checked by the CF drup_check. Port of section 3 of
 # tests/synthesis_bundle.cmake to the C executables.
 #
 # Variables: EXE, LRUP_CHECK, optional DRUP_CHECK, SOURCE_DIR,
@@ -96,19 +96,19 @@ else()
   message(STATUS "cs_bundle_k8: CNF hash pin skipped for ${BUILD_TYPE} build")
 endif()
 
-k8_run_ok("lrup_check_cf k8 proof" lrup_out "${LRUP_CHECK}" "${unsat_cnf}" "${unsat_lrat}")
+k8_run_ok("lrup_check k8 proof" lrup_out "${LRUP_CHECK}" "${unsat_cnf}" "${unsat_lrat}")
 k8_line_with("${lrup_out}" "\"ok\"" lrup_line)
 string(JSON lrup_ok GET "${lrup_line}" ok)
 if(NOT lrup_ok)
-  message(FATAL_ERROR "cs_bundle_k8: lrup_check_cf did not accept the k8 proof")
+  message(FATAL_ERROR "cs_bundle_k8: lrup_check did not accept the k8 proof")
 endif()
 string(JSON lrup_refuted GET "${lrup_line}" refuted)
 if(NOT lrup_refuted)
-  message(FATAL_ERROR "cs_bundle_k8: lrup_check_cf did not refute from the k8 proof")
+  message(FATAL_ERROR "cs_bundle_k8: lrup_check did not refute from the k8 proof")
 endif()
 string(JSON lrup_clauses GET "${lrup_line}" clauses)
-k8_require_eq("lrup_check_cf clauses" "${lrup_clauses}" "${k8_clauses}")
-message(STATUS "cs_bundle_k8: standalone lrup_check_cf accepts k8 LRUP (clauses ${lrup_clauses})")
+k8_require_eq("lrup_check clauses" "${lrup_clauses}" "${k8_clauses}")
+message(STATUS "cs_bundle_k8: standalone lrup_check accepts k8 LRUP (clauses ${lrup_clauses})")
 
 # Corrupt control: flip the first proof byte; the checker must reject.
 file(READ "${unsat_lrat}" proof_first LIMIT 1)
@@ -125,7 +125,7 @@ execute_process(COMMAND "${LRUP_CHECK}" "${unsat_cnf}" "${corrupt_lrat}"
                 OUTPUT_VARIABLE corrupt_out
                 ERROR_VARIABLE corrupt_err)
 if(corrupt_rc EQUAL 0)
-  message(FATAL_ERROR "cs_bundle_k8: lrup_check_cf accepted a corrupted proof\n${corrupt_out}${corrupt_err}")
+  message(FATAL_ERROR "cs_bundle_k8: lrup_check accepted a corrupted proof\n${corrupt_out}${corrupt_err}")
 endif()
 string(FIND "${corrupt_out}" "\"ok\":false" corrupt_at)
 if(corrupt_at EQUAL -1)
@@ -152,13 +152,13 @@ if(DEFINED DRUP_CHECK AND NOT "${DRUP_CHECK}" STREQUAL "")
     file(SHA256 "${drup_prefix}.k8.cnf" drup_cnf_sha256)
     k8_require_eq("k8 DRUP CNF SHA-256" "${drup_cnf_sha256}" "${k8_cnf_sha256}")
   endif()
-  k8_run_ok("drup_check_cf k8 proof" drup_check_out
+  k8_run_ok("drup_check k8 proof" drup_check_out
     "${DRUP_CHECK}" "${drup_prefix}.k8.cnf" "${drup_prefix}.k8.drup")
   string(FIND "${drup_check_out}" "\"ok\":true" _at)
   if(_at EQUAL -1)
-    message(FATAL_ERROR "cs_bundle_k8: drup_check_cf did not accept the k8 DRUP proof\n${drup_check_out}")
+    message(FATAL_ERROR "cs_bundle_k8: drup_check did not accept the k8 DRUP proof\n${drup_check_out}")
   endif()
-  message(STATUS "cs_bundle_k8: standalone drup_check_cf accepts k8 DRUP")
+  message(STATUS "cs_bundle_k8: standalone drup_check accepts k8 DRUP")
 endif()
 
 message(STATUS "cs_bundle_k8: PASS (k8 UNSAT proof_checked, 995/21559, hash pin, standalone CF checkers, corrupt rejected)")

@@ -1,4 +1,4 @@
-/* cf_lrup_binary_main.c - lrup_binary_cf driver; mirrors
+/* cf_lrup_binary_main.c - lrup_binary driver; mirrors
  * certificates/lrup_binary_main.cpp (usage, same-path refusal by file
  * identity, exit codes 0 ok / 2 usage-or-same-path / 1 conversion or
  * open error). */

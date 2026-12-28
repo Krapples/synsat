@@ -1,4 +1,4 @@
-/* cf_math_check_main.c - math_certificate_cf CLI driver (C port of
+/* cf_math_check_main.c - math_certificate CLI driver (C port of
  * certificates/math_certificate_main.cpp): same usage/error strings and
  * exit codes (0 verified, 1 invalid certificate, 2 usage/open). */
 #include "cf_math.h"

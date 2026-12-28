@@ -1,7 +1,6 @@
-/* cf_drup_check_main.c - drup_check_cf driver; mirrors
+/* cf_drup_check_main.c - drup_check driver; mirrors
  * certificates/drup_check_main.cpp (usage string, JSON field order and
- * shape, exit codes 0/1/2). The executable is named drup_check_cf to
- * avoid colliding with the C++ drup_check target during transition. */
+ * shape, exit codes 0/1/2). */
 #include "cf_drup.h"
 #include "cf_util.h"
 

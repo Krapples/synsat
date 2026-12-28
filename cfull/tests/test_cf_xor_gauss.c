@@ -15,8 +15,8 @@
  * The case builders also write DIMACS/proof/cert artifacts
  * (cf_xor_prim.*, cf_xor_super.*, cf_xor_tierc_*.{cnf,gf2dep} in
  * the working directory) so the Temp oracle script can verify the
- * same bytes with the standalone gf2_dep_check_cf /
- * gf2_dep_check and lrup_check_cf / lrup_check executables. */
+ * same bytes with the standalone gf2_dep_check and
+ * lrup_check executables. */
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>

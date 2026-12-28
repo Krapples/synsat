@@ -1,7 +1,6 @@
-/* cf_lrup_check_main.c - lrup_check_cf driver; mirrors
+/* cf_lrup_check_main.c - lrup_check driver; mirrors
  * certificates/lrup_check_main.cpp (usage string, JSON field order and
- * shape, exit codes 0/1/2). The executable is named lrup_check_cf to
- * avoid colliding with the C++ lrup_check target during transition. */
+ * shape, exit codes 0/1/2). */
 #include "cf_lrup.h"
 #include "cf_util.h"
 
