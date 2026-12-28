@@ -548,17 +548,24 @@ static void cf_ensure_rollback(CfSolver* s, int32_t old_count) {
   if (old_count == 0 && s->literal_marks.len > 1 && s->variable_count == 0) s->literal_marks.len = 1;
   s->shrink_mark.len = (size_t)old_count;
   s->minimize_visit.len = (size_t)old_count;
-  s->level_seen.len = (size_t)old_count + 1;
+  /* Lazy arrays (scope/core/assumption stamps, level storage): never
+   * extend on rollback -- that would fabricate uninitialized prefix
+   * entries; truncate only. Absent allocations stay absent. */
+  if (s->level_seen.len > (size_t)old_count + 1)
+    s->level_seen.len = (size_t)old_count + 1;
   s->variable_activity.len = (size_t)old_count;
   s->heap_position.len = (size_t)old_count;
   s->saved_phase.len = (size_t)old_count;
   s->target_phase.len = (size_t)old_count;
   s->best_phase.len = (size_t)old_count;
   s->variable_active.len = (size_t)old_count;
-  s->variable_scope_len = (size_t)old_count;
-  s->core_seen.len = (size_t)old_count;
-  s->assumption_seen.len = 2 * (size_t)old_count;
-  s->assumption_by_level.len = (size_t)old_count + 1;
+  if (s->variable_scope_len > (size_t)old_count)
+    s->variable_scope_len = (size_t)old_count;
+  if (s->core_seen.len > (size_t)old_count) s->core_seen.len = (size_t)old_count;
+  if (s->assumption_seen.len > 2 * (size_t)old_count)
+    s->assumption_seen.len = 2 * (size_t)old_count;
+  if (s->assumption_by_level.len > (size_t)old_count + 1)
+    s->assumption_by_level.len = (size_t)old_count + 1;
   s->vmtf_prev.len = (size_t)old_count;
   s->vmtf_next.len = (size_t)old_count;
   s->vmtf_stamp.len = (size_t)old_count;
@@ -604,7 +611,8 @@ static bool cf_ensure_variable_bool(CfSolver* s, int32_t variable, bool active) 
   ok = ok && cf_u8vec_resize(&s->literal_marks, 2 * v + 1);
   ok = ok && cf_u8vec_resize(&s->shrink_mark, v);
   ok = ok && cf_u32vec_resize(&s->minimize_visit, v);
-  ok = ok && cf_u32vec_resize(&s->level_seen, v + 1);
+  /* level_seen is depth-indexed and lazy: grown by cf_level_seen_ensure
+   * (and the exact-levels minimize path) on first use, not per variable. */
   ok = ok && cf_doublevec_resize(&s->variable_activity, v);
   /* heap_position new entries must be -1, not 0 */
   if (ok) {
@@ -630,25 +638,13 @@ static bool cf_ensure_variable_bool(CfSolver* s, int32_t variable, bool active) 
       s->variable_active.len = v;
     }
   }
-  /* Variable scopes (synsat.cpp:240 default VariableScope{}). */
-  if (ok) {
-    void* next = cf_grow_bytes(s->variable_scope, &s->variable_scope_cap, v,
-                               sizeof(CfVarScope));
-    if (next == NULL) ok = false;
-    else {
-      s->variable_scope = (CfVarScope*)next;
-      for (size_t i = (size_t)old_count; i < v; i++) {
-        s->variable_scope[i].role = CF_ROLE_UNKNOWN;
-        s->variable_scope[i].gate = -1;
-        s->variable_scope[i].row = -1;
-      }
-      s->variable_scope_len = v;
-    }
-  }
-  /* Assumption-core walk stamps (synsat.cpp:3586-3591, 3617-3618). */
-  ok = ok && cf_u32vec_resize(&s->core_seen, v);
-  ok = ok && cf_u32vec_resize(&s->assumption_seen, 2 * v);
-  ok = ok && cf_intvec_resize(&s->assumption_by_level, v + 1);
+  /* Lazy Phase 2a storage (Astra follow-up #3): variable scopes are
+   * allocated by cf_set_variable_scope (absent prefix reads as the
+   * Unknown/-1/-1 default at every reader); core_seen is sized by
+   * cf_begin_core_walk on first walk; assumption_seen on first core
+   * collection; assumption_by_level by decision depth (reset/grown in
+   * cf_solve_internal). A header reserve therefore allocates none of
+   * them for never-scoped variables. */
   if (ok && s->clause_subsumption) ok = cf_subocc_resize(s, 2 * v);
   if (ok) {
     if (!cf_intvec_resize(&s->vmtf_prev, v)) ok = false;
@@ -878,7 +874,8 @@ static void cf_decay_activities(CfSolver* s) {
 /* ---------- learned LBD / clause uses ---------- */
 static bool cf_level_stamp_next(CfSolver* s) {
   if (++s->level_stamp == 0) {
-    memset(s->level_seen.data, 0, s->level_seen.len * sizeof(uint32_t));
+    if (s->level_seen.len > 0)
+      memset(s->level_seen.data, 0, s->level_seen.len * sizeof(uint32_t));
     s->level_stamp = 1;
   }
   return true;
@@ -1826,7 +1823,11 @@ static bool cf_minimize_learned_clause(CfSolver* s, CfIntVec* learned) {
     cf_level_stamp_next(s);
     level_stamp = s->level_stamp;
     size_t needed = (size_t)cf_decision_level(s) + 1;
-    if (s->level_seen.len < needed && !cf_u32vec_resize(&s->level_seen, needed)) result = false;
+    if (s->level_seen.len < needed && !cf_u32vec_resize(&s->level_seen, needed)) {
+      result = false;
+      s->callback_oom = true;
+      s->terminal_error = true;
+    }
   }
   for (size_t i = 0; i < learned->len; i++) {
     int32_t lit = learned->data[i];
@@ -3119,11 +3120,15 @@ static int cf_solve_internal(CfSolver* s, const int32_t* assumptions, size_t n_a
       if (s->callback_oom || s->terminal_error) return CF_PROP_OOM;
       if (cf_decision_level(s) <= assumption_level) {
         bool root_conflict = cf_decision_level(s) == 0;
-        /* synsat.cpp:3912: collect while the trail is live; on the plain
-         * path (assumption_level 0) every variable is at level 0 and the
-         * walk stops immediately, leaving the core empty. */
-        cf_collect_core_from_clause(s, conflict);
-        if (s->terminal_error || s->callback_oom) return CF_PROP_OOM;
+        /* synsat.cpp:3912: collect while the trail is live. Plain path
+         * (assumption_level 0): decision level <= 0 here, so every
+         * assigned variable is at level 0 and the walk provably stops
+         * immediately with an empty core -- skip it (and its first-walk
+         * core_seen allocation) instead of running the walk. */
+        if (assumption_level > 0) {
+          cf_collect_core_from_clause(s, conflict);
+          if (s->terminal_error || s->callback_oom) return CF_PROP_OOM;
+        }
         cf_cancel_until(s, 0);
         s->last_result = CF_RESULT_UNSAT;
         if (root_conflict) s->consistent = false;
@@ -3168,9 +3173,15 @@ static int cf_solve_internal(CfSolver* s, const int32_t* assumptions, size_t n_a
       if (!cf_enqueue(s, asserting, learned_id)) {
         if (s->terminal_error || s->callback_oom) return CF_PROP_OOM;
         /* synsat.cpp:3985/3993: a failed asserting enqueue collects the
-         * core from the learned clause before backtracking. */
-        cf_collect_core_from_clause(s, learned_id);
-        if (s->terminal_error || s->callback_oom) return CF_PROP_OOM;
+         * core from the learned clause before backtracking. Plain path
+         * (assumption_level 0): assumption_by_level was reset to len 1
+         * and never grown, so no reached variable can name an
+         * assumption and the walk provably leaves the core empty --
+         * skip it as at the root-conflict exit above. */
+        if (assumption_level > 0) {
+          cf_collect_core_from_clause(s, learned_id);
+          if (s->terminal_error || s->callback_oom) return CF_PROP_OOM;
+        }
         cf_cancel_until(s, 0);
         s->last_result = CF_RESULT_UNSAT;
         return CF_RESULT_UNSAT;
@@ -3390,6 +3401,27 @@ CfStatus cf_set_variable_scope(CfSolver* s, int32_t variable, int32_t role,
   if (role < CF_ROLE_UNKNOWN || role > CF_ROLE_AUXILIARY) return CF_INVALID;
   if (!cf_ensure_variable_bool(s, variable, true)) return CF_OOM;
   size_t index = (size_t)(variable - 1);
+  /* Lazy scope storage: grow the allocated prefix to index+1 here (the
+   * first cf_set_variable_scope for a high variable allocates once for
+   * the prefix; gap entries get the Unknown/-1/-1 default readers
+   * already assume). Failure leaves scope_len untouched and is sticky,
+   * mirroring ensure failure -- no verdict change. */
+  if (index + 1 > s->variable_scope_len) {
+    void* next = cf_grow_bytes(s->variable_scope, &s->variable_scope_cap,
+                               index + 1, sizeof(CfVarScope));
+    if (next == NULL) {
+      s->callback_oom = true;
+      s->terminal_error = true;
+      return CF_OOM;
+    }
+    s->variable_scope = (CfVarScope*)next;
+    for (size_t i = s->variable_scope_len; i <= index; i++) {
+      s->variable_scope[i].role = CF_ROLE_UNKNOWN;
+      s->variable_scope[i].gate = -1;
+      s->variable_scope[i].row = -1;
+    }
+    s->variable_scope_len = index + 1;
+  }
   s->variable_scope[index].role = (uint8_t)role;
   s->variable_scope[index].gate = gate;
   s->variable_scope[index].row = row;

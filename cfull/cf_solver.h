@@ -245,7 +245,7 @@ typedef struct CfSolver {
   size_t queue_head;
 
   CfU8Vec seen;
-  CfU32Vec level_seen;
+  CfU32Vec level_seen; /* lazy, depth-indexed: grown on first use by level */
   uint32_t level_stamp;
   CfDoubleVec variable_activity;
   CfIntVec heap_position;
@@ -255,13 +255,17 @@ typedef struct CfSolver {
   CfI8Vec initial_phases; /* pending per-var phases; empty = unset
                              (synsat.hpp:1032 initial_phases_) */
   CfU8Vec variable_active;
-  CfVarScope* variable_scope; /* len == variable_count (grown in ensure) */
+  CfVarScope* variable_scope; /* lazy allocated prefix: entries at or
+                                 beyond variable_scope_len (incl. the
+                                 never-scoped case len==0) read as the
+                                 Unknown/-1/-1 default; grown only by
+                                 cf_set_variable_scope */
   size_t variable_scope_len, variable_scope_cap;
-  CfIntVec assumption_by_level;
+  CfIntVec assumption_by_level; /* lazy, depth-indexed (reset per solve) */
   CfIntVec assumption_core; /* core of last UNSAT-under-assumptions solve */
-  CfU32Vec core_seen;
+  CfU32Vec core_seen; /* lazy: sized to variable_count on first core walk */
   uint32_t core_stamp;
-  CfU32Vec assumption_seen;
+  CfU32Vec assumption_seen; /* lazy: sized on first core collection */
   uint32_t assumption_stamp;
   CfIntVec core_stack;
   CfIntVec model;

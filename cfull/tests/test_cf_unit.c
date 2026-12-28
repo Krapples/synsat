@@ -368,6 +368,206 @@ static void test_subsumption_gates(void) {
   }
 }
 
+/* ---- lazy Phase 2a storage + progress observer (Astra follow-up #3) ---- */
+static void* lazy_fail_malloc(size_t n) { (void)n; return NULL; }
+static void* lazy_fail_calloc(size_t a, size_t b) { (void)a; (void)b; return NULL; }
+static void* lazy_fail_realloc(void* p, size_t n) { (void)p; (void)n; return NULL; }
+
+static void test_lazy_storage(void) {
+  printf("test_lazy_storage\n");
+  /* Reserve allocates none of the lazy arrays; defaults read through. */
+  {
+    CfSolver* s = cf_new();
+    CHECK(s != NULL, "lazy cf_new");
+    CHECK(cf_ensure_variable(s, 1000, true) == CF_OK, "lazy ensure 1000");
+    CHECK(s->variable_scope == NULL && s->variable_scope_len == 0,
+          "scope absent after reserve len=%zu ptr=%p", s->variable_scope_len,
+          (void*)s->variable_scope);
+    CHECK(s->core_seen.data == NULL && s->core_seen.len == 0, "core_seen absent after reserve");
+    CHECK(s->assumption_seen.data == NULL && s->assumption_seen.len == 0,
+          "assumption_seen absent after reserve");
+    CHECK(s->level_seen.data == NULL && s->level_seen.len == 0,
+          "level_seen absent after reserve");
+    CHECK(s->assumption_by_level.data == NULL && s->assumption_by_level.len == 0,
+          "assumption_by_level absent after reserve");
+    const int32_t c1[] = {1, 2};
+    const int32_t c2[] = {-1, 2};
+    CHECK(cf_add_clause(s, c1, 2) == 1, "lazy add c1");
+    CHECK(cf_add_clause(s, c2, 2) == 1, "lazy add c2");
+    CHECK(cf_solve(s) == CF_RESULT_SAT, "lazy plain SAT");
+    CHECK(s->variable_scope_len == 0, "scope still absent after plain SAT");
+    CHECK(s->core_seen.len == 0 && s->assumption_seen.len == 0,
+          "stamps still absent after plain SAT core=%zu assump=%zu",
+          s->core_seen.len, s->assumption_seen.len);
+    CHECK(s->level_seen.len < s->variable_count,
+          "level_seen depth-sized not var-sized len=%zu", s->level_seen.len);
+    /* Late scope after a solve allocates the prefix once, gap defaults. */
+    CHECK(cf_set_variable_scope(s, 1000, CF_ROLE_AUXILIARY, 9, 3) == CF_OK,
+          "late scope var1000");
+    CHECK(s->variable_scope_len == 1000, "scope prefix sized len=%zu", s->variable_scope_len);
+    CHECK(s->variable_scope[999].role == CF_ROLE_AUXILIARY &&
+              s->variable_scope[999].gate == 9 && s->variable_scope[999].row == 3,
+          "late scope stored");
+    CHECK(s->variable_scope[0].role == CF_ROLE_UNKNOWN &&
+              s->variable_scope[0].gate == -1 && s->variable_scope[0].row == -1,
+          "gap scope defaults Unknown/-1/-1");
+    CHECK(cf_solve(s) == CF_RESULT_SAT, "re-solve after late scope SAT");
+    cf_free(s);
+  }
+  /* Plain UNSAT at the root conflict skips the core walk entirely. */
+  {
+    CfSolver* s = cf_new();
+    CHECK(cf_ensure_variable(s, 100, true) == CF_OK, "lazy ensure 100 (plain)");
+    const int32_t c[4][2] = {{1, 2}, {1, -2}, {-1, 2}, {-1, -2}};
+    for (int i = 0; i < 4; i++) CHECK(cf_add_clause(s, c[i], 2) == 1, "plain add %d", i);
+    CHECK(cf_solve(s) == CF_RESULT_UNSAT, "plain-shape UNSAT");
+    CHECK(s->assumption_core.len == 0, "plain UNSAT core empty");
+    CHECK(s->core_seen.len == 0 && s->assumption_seen.len == 0,
+          "plain UNSAT walk skipped core_len=%zu assump_len=%zu",
+          s->core_seen.len, s->assumption_seen.len);
+    cf_free(s);
+  }
+  /* First assumption walk sizes stamps to the variable count; level
+   * storage stays depth-sized. */
+  {
+    CfSolver* s = cf_new();
+    CHECK(cf_ensure_variable(s, 100, true) == CF_OK, "lazy ensure 100 (assump)");
+    const int32_t c1[] = {1, 2};
+    const int32_t c2[] = {-1, 2};
+    CHECK(cf_add_clause(s, c1, 2) == 1, "assump add c1");
+    CHECK(cf_add_clause(s, c2, 2) == 1, "assump add c2");
+    const int32_t a[] = {-1, -2};
+    CHECK(cf_solve_with_assumptions(s, a, 2) == CF_RESULT_UNSAT, "assume {-1,-2} UNSAT");
+    CHECK(s->core_seen.len == 100, "core_seen sized on first walk len=%zu", s->core_seen.len);
+    CHECK(s->assumption_seen.len == 200, "assumption_seen sized on first use len=%zu",
+          s->assumption_seen.len);
+    /* {-1} opens level 1; {-2} is already false there, so depth is 2. */
+    CHECK(s->assumption_by_level.len == 2, "assumption_by_level depth-sized len=%zu",
+          s->assumption_by_level.len);
+    CHECK(s->level_seen.len <= 3 && s->level_seen.len < s->variable_count,
+          "level_seen depth-sized len=%zu", s->level_seen.len);
+    CHECK(s->assumption_core.len == 2, "core len=%zu", s->assumption_core.len);
+    cf_free(s);
+  }
+  /* Rollback with absent allocations: a failed ensure fabricates no
+   * lazy prefix entries and leaves the sticky terminal error set. */
+  {
+    CfSolver* s = cf_new();
+    CHECK(cf_set_variable_scope(s, 3, CF_ROLE_GATE_OPERATION, 1, 2) == CF_OK,
+          "rollback seed scope");
+    CHECK(s->variable_count == 3 && s->variable_scope_len == 3, "rollback seed state");
+    void* (*save_malloc)(size_t) = cfp_malloc;
+    void* (*save_calloc)(size_t, size_t) = cfp_calloc;
+    void* (*save_realloc)(void*, size_t) = cfp_realloc;
+    cfp_malloc = lazy_fail_malloc;
+    cfp_calloc = lazy_fail_calloc;
+    cfp_realloc = lazy_fail_realloc;
+    CfStatus st = cf_ensure_variable(s, 50, true);
+    cfp_malloc = save_malloc;
+    cfp_calloc = save_calloc;
+    cfp_realloc = save_realloc;
+    CHECK(st == CF_OOM, "failed ensure reports OOM st=%d", (int)st);
+    CHECK(s->variable_count == 3, "rollback keeps count=%d", (int)s->variable_count);
+    CHECK(s->variable_scope_len == 3, "rollback keeps scope_len=%zu", s->variable_scope_len);
+    CHECK(s->core_seen.len == 0 && s->core_seen.data == NULL, "rollback core absent");
+    CHECK(s->assumption_seen.len == 0 && s->assumption_seen.data == NULL,
+          "rollback assumption stamps absent");
+    CHECK(s->level_seen.len == 0, "rollback level_seen absent len=%zu", s->level_seen.len);
+    CHECK(s->assumption_by_level.len == 0, "rollback assumption_by_level absent len=%zu",
+          s->assumption_by_level.len);
+    CHECK(s->terminal_error, "rollback failure is sticky terminal");
+    cf_free(s);
+  }
+}
+
+typedef struct {
+  CfSolver* solver;
+  uint64_t fire_conflicts[8];
+  int fires;
+  uint64_t last_now;
+  bool mono_ok;
+  bool sane_ok;
+  int reentry_result;
+  bool reentry_done;
+} CfObserverProbe;
+
+static void cf_observer_probe(void* ctx, CfProgressSnapshot snap) {
+  CfObserverProbe* p = (CfObserverProbe*)ctx;
+  if (p->fires < 8) p->fire_conflicts[p->fires] = snap.conflicts;
+  p->fires++;
+  if (snap.now_ns < p->last_now) p->mono_ok = false;
+  p->last_now = snap.now_ns;
+  if (snap.learned > snap.conflicts || snap.decisions == 0) p->sane_ok = false;
+  if (p->solver != NULL && !p->reentry_done) {
+    p->reentry_done = true;
+    p->reentry_result = cf_solve(p->solver); /* must be rejected pre-state-change */
+  }
+}
+
+static CfSolver* make_php_solver(int holes, int pigeons) {
+  CfSolver* s = cf_new();
+  int32_t clause[64];
+  for (int p = 0; p < pigeons; p++) {
+    int n = 0;
+    for (int h = 0; h < holes; h++) clause[n++] = p * holes + h + 1;
+    cf_add_clause(s, clause, (size_t)n);
+  }
+  for (int h = 0; h < holes; h++)
+    for (int p = 0; p < pigeons; p++)
+      for (int q = p + 1; q < pigeons; q++) {
+        clause[0] = -(p * holes + h + 1);
+        clause[1] = -(q * holes + h + 1);
+        cf_add_clause(s, clause, 2);
+      }
+  return s;
+}
+
+static void test_progress_observer(void) {
+  printf("test_progress_observer\n");
+  CfSolver* s = make_php_solver(11, 12);
+  CHECK(s != NULL, "observer cf_new php");
+  CfObserverProbe probe;
+  memset(&probe, 0, sizeof(probe));
+  probe.solver = s;
+  probe.mono_ok = true;
+  probe.sane_ok = true;
+  probe.reentry_result = 999;
+  /* Enabled: fires exactly at 4096 multiples; reentry rejected. */
+  cf_set_progress_observer(s, cf_observer_probe, &probe);
+  cf_set_limits(s, 20000, 0);
+  int r = cf_solve(s);
+  CHECK(r == CF_RESULT_UNKNOWN, "observer php capped UNKNOWN r=%d", r);
+  CHECK(s->stats.conflicts == 20000, "observer conflicts=%llu",
+        (unsigned long long)s->stats.conflicts);
+  CHECK(probe.fires == 4, "observer fires=%d want 4", probe.fires);
+  for (int i = 0; i < 4 && i < probe.fires; i++)
+    CHECK(probe.fire_conflicts[i] == (uint64_t)(4096 * (i + 1)),
+          "observer fire[%d]=%llu want %d", i,
+          (unsigned long long)probe.fire_conflicts[i], 4096 * (i + 1));
+  CHECK(probe.reentry_result == CF_PROP_CONFIG,
+        "observer reentry rejected r=%d", probe.reentry_result);
+  CHECK(probe.mono_ok && probe.sane_ok, "observer snapshots sane/monotonic");
+  /* Disabled: >9000 further conflicts, zero firings (one NULL compare). */
+  cf_set_progress_observer(s, NULL, NULL);
+  probe.fires = 0;
+  cf_set_limits(s, 9000, 0);
+  r = cf_solve(s);
+  CHECK(r == CF_RESULT_UNKNOWN, "observer disabled capped UNKNOWN r=%d", r);
+  CHECK(probe.fires == 0, "disabled observer fired %d times", probe.fires);
+  CHECK(s->stats.conflicts == 29000, "disabled conflicts=%llu",
+        (unsigned long long)s->stats.conflicts);
+  /* Re-registering re-arms at current conflicts + 4096 exactly. */
+  cf_set_progress_observer(s, cf_observer_probe, &probe);
+  probe.fires = 0;
+  cf_set_limits(s, 5000, 0);
+  r = cf_solve(s);
+  CHECK(r == CF_RESULT_UNKNOWN, "observer re-armed UNKNOWN r=%d", r);
+  CHECK(probe.fires == 1 && probe.fire_conflicts[0] == 33096,
+        "re-armed fire count=%d first=%llu want 33096", probe.fires,
+        (unsigned long long)(probe.fires > 0 ? probe.fire_conflicts[0] : 0ULL));
+  cf_free(s);
+}
+
 int main(void) {
   test_subsumption_gates();
   test_mt64();
@@ -377,6 +577,8 @@ int main(void) {
   test_normalize();
   test_sha256();
   test_solve_smoke();
+  test_lazy_storage();
+  test_progress_observer();
   printf("unit checks=%d failures=%d\n", checks, fails);
   int rc1 = oracle_main();
   int rc2 = extra_main();
