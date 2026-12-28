@@ -31,18 +31,14 @@
   Configure and build only; do not run CTest.
 
 .PARAMETER NoCfull
-  Opt out of the cfull C solver: forwards -DSYNSAT_CFULL=OFF. The C
-  solver IS synsat by default: by default (omitted) the CMake default
-  SYNSAT_CFULL=ON applies and synsat.exe is the native C implementation.
-  -NoCfull alone (without -CppSolver) therefore builds no synsat solver
-  executable at all; pass -CppSolver as well for the legacy C++ solver.
+  Deprecated one-release stub: ignored, forwards nothing. The C-only
+  build has no separate solver to opt out of; synsat.exe is the C
+  solver. Library-only builds use -DSYNSAT_BUILD_CLI=OFF in CMake.
 
 .PARAMETER CppSolver
-  Build the legacy C++ solver as an opt-in extra: forwards
-  -DSYNSAT_CPP_SOLVER=ON. With it, the C++ solver is built as
-  synsat_cpp.exe and the C solver as synsat_cfull.exe (instead of
-  synsat.exe). By default (omitted) no C++ solver executable is built
-  and synsat.exe is the C implementation.
+  Deprecated one-release stub: ignored, forwards nothing. The C++
+  solver was removed in the C-only build; synsat.exe is the C solver.
+  Library-only builds use -DSYNSAT_BUILD_CLI=OFF in CMake.
 
 .PARAMETER WithXz
   Enable native .xz input: forwards -DSYNSAT_WITH_XZ=ON (off by default;
@@ -51,8 +47,7 @@
 
 .PARAMETER ClangCl
   Optional path to clang-cl.exe. When given, CMake configures with
-  clang-cl for both C and C++ (propagate.c is C17 on MSVC cl and on
-  clang-cl alike); MSVC cl stays the default when omitted.
+  clang-cl as the C compiler; MSVC cl stays the default when omitted.
 
 .PARAMETER ClangPgoProfile
   Optional path to a clang PGO profile (.profdata) for an opt-in
@@ -105,6 +100,15 @@ if ([string]::IsNullOrWhiteSpace($Config)) {
 }
 if ($Jobs -lt 0) {
   throw 'build.ps1: -Jobs must be greater than or equal to 0.'
+}
+
+# Deprecated one-release stubs (13A4): retained so pinned user scripts
+# keep working, but both switches are ignored and forward nothing.
+if ($CppSolver) {
+  Write-Warning 'build.ps1: -CppSolver ignored: the C++ solver was removed in the C-only build; synsat.exe is the C solver / library-only builds use -DSYNSAT_BUILD_CLI=OFF'
+}
+if ($NoCfull) {
+  Write-Warning 'build.ps1: -NoCfull ignored: removed in the C-only build; synsat.exe is the C solver / library-only builds use -DSYNSAT_BUILD_CLI=OFF'
 }
 
 if (-not [string]::IsNullOrWhiteSpace($ClangCl)) {
@@ -223,8 +227,9 @@ function Prepend-ToPath {
 
 $vsInstall = Find-VsInstall
 if (-not $vsInstall) {
-  throw ('build.ps1: no Visual Studio 2026-or-newer install with the C++ ' +
-         'toolset and bundled CMake was found (looked under "%ProgramFiles%\Microsoft Visual Studio\<major>=18>\<edition>" ' +
+  throw ('build.ps1: no Visual Studio 2026-or-newer install with the ' +
+         'MSVC C toolkit (Desktop development with C++ workload provides cl.exe) ' +
+         'and bundled CMake was found (looked under "%ProgramFiles%\Microsoft Visual Studio\<major>=18>\<edition>" ' +
          'and via vswhere). Install Visual Studio 2026 with "Desktop development with C++", then re-run.')
 }
 
@@ -245,7 +250,7 @@ if (Test-Path -LiteralPath $bundledNinja) {
 }
 if (-not $ninjaExe) {
   throw ('build.ps1: Ninja not found (looked in the VS-bundled CMake directory ' +
-         'and on PATH). Install Ninja or use the VS "Desktop development with C++" workload.')
+         'and on PATH). Install Ninja or use the MSVC C toolkit (Desktop development with C++ workload provides cl.exe) with VS-bundled CMake.')
 }
 Prepend-ToPath -Directory (Split-Path -Parent $ninjaExe)
 Prepend-ToPath -Directory (Split-Path -Parent $cmakeExe)
@@ -264,12 +269,6 @@ Write-Host "build.ps1: Config      : $Config"
 if ($WithXz) {
   Write-Host 'build.ps1: SYNSAT_WITH_XZ: ON'
 }
-if ($NoCfull) {
-  Write-Host 'build.ps1: SYNSAT_CFULL: OFF (-NoCfull)'
-}
-if ($CppSolver) {
-  Write-Host 'build.ps1: SYNSAT_CPP_SOLVER: ON (-CppSolver)'
-}
 if ($xzToolchainFileFull) {
   Write-Host "build.ps1: Toolchain   : $xzToolchainFileFull"
 }
@@ -277,18 +276,14 @@ if ($xzToolchainFileFull) {
 $configureArgs = @('-S', $repoRoot, '-B', $buildDirFull, '-G', 'Ninja', "-DCMAKE_BUILD_TYPE=$Config")
 if ($ClangCl) {
   $configureArgs += "-DCMAKE_C_COMPILER=$ClangCl"
-  $configureArgs += "-DCMAKE_CXX_COMPILER=$ClangCl"
   Write-Host "build.ps1: clang-cl    : $ClangCl"
 }
 if ($ClangPgoProfile) {
-  $configureArgs += '-DCMAKE_CXX_FLAGS_RELEASE=-O2 -DNDEBUG -fprofile-use -fprofile-correction'
   $configureArgs += '-DCMAKE_C_FLAGS_RELEASE=-O2 -DNDEBUG -fprofile-use -fprofile-correction'
   $configureArgs += '-DCMAKE_EXE_LINKER_FLAGS_RELEASE=-fprofile-use'
   Write-Host "build.ps1: clang PGO   : $ClangPgoProfile"
 }
 if ($WithXz) { $configureArgs += '-DSYNSAT_WITH_XZ=ON' }
-if ($NoCfull) { $configureArgs += '-DSYNSAT_CFULL=OFF' }
-if ($CppSolver) { $configureArgs += '-DSYNSAT_CPP_SOLVER=ON' }
 if ($xzToolchainFileFull) { $configureArgs += "-DCMAKE_TOOLCHAIN_FILE=$xzToolchainFileFull" }
 # vcpkg.cmake takes the triplet from the cache variable, not the
 # environment; forward VCPKG_TARGET_TRIPLET when the caller set it.

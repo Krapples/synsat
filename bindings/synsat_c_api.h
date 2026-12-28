@@ -4,7 +4,7 @@
 #include <stdint.h>
 
 // SYNSAT_BUILD_DLL (building the shared library itself) takes precedence
-// over SYNSAT_STATIC (propagated PUBLIC by synsat_core) so the
+// over SYNSAT_STATIC (propagated PUBLIC by synsat_c_api) so the
 // synsat_c_api_shared target exports exactly the C API symbols; all other
 // combinations resolve as before.
 #if defined(_WIN32) && defined(SYNSAT_BUILD_DLL)
@@ -383,7 +383,7 @@ enum {
 //   synsat_stats_schema_version(), never by version-string parsing.
 // - synsat_version() returns the library version string ("0.10.0" for
 //   this release), owned by the library; do not free it. It matches
-//   SYNSAT_VERSION_STRING in <synsat/version.hpp>.
+//   SYNSAT_VERSION_STRING in <synsat/version.h>.
 SYNSAT_API const char* synsat_version(void);
 SYNSAT_API uint32_t synsat_stats_size(void);
 SYNSAT_API SynsatHandle* synsat_create(int reduce_policy);

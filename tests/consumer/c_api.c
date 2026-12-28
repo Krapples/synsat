@@ -1,8 +1,8 @@
 /* Consumer C proof: pure C11 against installed <synsat/synsat_c_api.h>,
- * linked only against synsat::synsat_core via find_package. Solves a tiny
- * CNF and prints synsat_version() and synsat_stats_size(). */
+ * linked only against synsat::synsat_c_api via find_package. Solves a
+ * tiny CNF and prints synsat_version() and synsat_stats_size(). */
 #include <synsat/synsat_c_api.h>
-#include <synsat/version.hpp>
+#include <synsat/version.h>
 
 #include <stddef.h>
 #include <stdio.h>

@@ -97,15 +97,22 @@ if(NOT TARGET cfull_lib)
   )
 endif()
 add_library(synth_c_lib STATIC ${_synth_c_sources})
-target_include_directories(synth_c_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+if(NOT DEFINED CMAKE_INSTALL_INCLUDEDIR)
+  include(GNUInstallDirs)
+endif()
+target_include_directories(synth_c_lib PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
+  $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+  $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/synsat>)
 # ../cfull is PUBLIC because cs_synthesis.h includes cf_stats.h.
 target_include_directories(synth_c_lib PUBLIC
-  ${CMAKE_CURRENT_SOURCE_DIR}/../cfull)
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../cfull>)
 # PUBLIC (not PRIVATE): cs_main.c and the tests include the cfcert
 # checker headers for --check-proofs; standalone builds have no
 # cfcert_lib target to supply them.
 target_include_directories(synth_c_lib PUBLIC
-  ${CMAKE_CURRENT_SOURCE_DIR}/../cfcert)
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../cfcert>)
+add_library(synsat::synth_c_lib ALIAS synth_c_lib)
 # No cfcert_lib link (SYN-3 note above): the cfcert TUs synth_c_lib
 # needs (cf_math, cf_lrup, cf_drup, cf_lrup_binary, plus cf_lrup_log /
 # cf_util in standalone mode) are compiled directly into this library.

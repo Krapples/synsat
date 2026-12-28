@@ -48,9 +48,15 @@ add_library(cfcert_lib STATIC
   ../cfull/cf_dimacs.c
   ../cfull/cf_sha256.c
 )
+if(NOT DEFINED CMAKE_INSTALL_INCLUDEDIR)
+  include(GNUInstallDirs)
+endif()
 target_include_directories(cfcert_lib PUBLIC
-  ${CMAKE_CURRENT_SOURCE_DIR}
-  ${CMAKE_CURRENT_SOURCE_DIR}/../cfull)
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../cfull>
+  $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+  $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/synsat>)
+add_library(synsat::cfcert_lib ALIAS cfcert_lib)
 # Allocator unification (see the note at the top): single cfp_*
 # definition from cfull_lib in the root build, direct-source compile
 # of ../cfull/cf_allocator.c standalone (no cfull_lib target).

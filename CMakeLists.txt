@@ -36,18 +36,19 @@ option(SYNSAT_BUILD_CLI "Build the synsat command-line executables" ${_synsat_de
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 
-# Generated <synsat/version.hpp> (SYNSAT_VERSION_* from PROJECT_VERSION).
+# Generated <synsat/version.h> (SYNSAT_VERSION_* from PROJECT_VERSION).
 set(SYNSAT_GENERATED_INCLUDE_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
 configure_file(
-  "${CMAKE_CURRENT_SOURCE_DIR}/cmake/synsat_version.hpp.in"
-  "${SYNSAT_GENERATED_INCLUDE_DIR}/synsat/version.hpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/cmake/synsat_version.h.in"
+  "${SYNSAT_GENERATED_INCLUDE_DIR}/synsat/version.h"
   @ONLY)
 
 # Installed headers, flat under include/synsat/. See docs/LIBRARY_API.md
 # for the classification of every header; internal headers not listed
 # here are deliberately not installed.
-# 13A3 interim header lists (13A4 finalizes the export set): the C API
-# header is public; the C library headers are component headers.
+# 13A4 header lists: the C API header (plus the generated version.h,
+# installed separately below) is public; every cfull/cf_*.h,
+# cfcert/cf_*.h and csynth/cs_*.h header is a component header.
 # csynth/cs_data.h stays internal (not installed).
 set(SYNSAT_PUBLIC_HEADER_FILES
   "${CMAKE_CURRENT_SOURCE_DIR}/bindings/synsat_c_api.h")
@@ -324,6 +325,24 @@ if(SYNSAT_BUILD_SHARED_C_API)
     SOVERSION ${PROJECT_VERSION_MAJOR})
 endif()
 
+# 13A4: static C API library (the C API symbols formerly in the
+# deleted C++ core). PUBLIC SYNSAT_STATIC makes SYNSAT_API empty for
+# static consumers (synsat_c_api.h ranks SYNSAT_BUILD_DLL above it,
+# so the shared target above still exports its symbols). cfull_lib
+# is created by add_subdirectory(cfull) further below; the forward
+# target reference resolves at generate time.
+add_library(synsat_c_api STATIC bindings/synsat_c_api.c)
+add_library(synsat::synsat_c_api ALIAS synsat_c_api)
+target_include_directories(synsat_c_api PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/cfull>
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/bindings>
+  $<BUILD_INTERFACE:${SYNSAT_GENERATED_INCLUDE_DIR}>
+  $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+  $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/synsat>)
+target_link_libraries(synsat_c_api PUBLIC cfull_lib)
+target_compile_definitions(synsat_c_api PUBLIC SYNSAT_STATIC)
+target_compile_features(synsat_c_api PRIVATE c_std_17)
+
 # 13A3: the former WERROR option is deleted (the C libraries already
 # build /W4 /WX or -Werror directory-wide in their own CMakeLists;
 # passing it now is a harmless unused cache variable until 13D
@@ -418,14 +437,21 @@ add_subdirectory(cfull)
 if(SYNSAT_KISSAT_VENDORED)
   # After add_subdirectory(cfull): synsat exists. The IPASIR
   # slice itself lives in cf_kissat_wrapper.c inside cfull_lib, so
-  # the definition + link must reach cfull_lib as well (its static
-  # consumers, synsat and the cfull tests, link kissat_lib
-  # transitively); synsat carries the definition + direct
-  # link too so a cf_main.c call site can use it.
+  # the definition must reach cfull_lib; synsat carries the
+  # definition too so a cf_main.c call site can use it.
+  # 13A4 export: the kissat objects are merged directly into
+  # cfull_lib instead of PRIVATE-linking the non-exported
+  # kissat_lib (an exported LINK_ONLY:kissat_lib requirement would
+  # break find_package consumers). synsat and the cfull tests get
+  # the IPASIR symbols from the cfull_lib archive members; the
+  # kissat_vendored exe still links the kissat_lib archive for
+  # subprocess use.
   target_compile_definitions(synsat PRIVATE SYNSAT_HAVE_KISSAT_LIB=1)
-  target_link_libraries(synsat PRIVATE kissat_lib)
   target_compile_definitions(cfull_lib PRIVATE SYNSAT_HAVE_KISSAT_LIB=1)
-  target_link_libraries(cfull_lib PRIVATE kissat_lib)
+  target_include_directories(cfull_lib PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/kissat/src"
+    "${CMAKE_CURRENT_BINARY_DIR}/third_party/kissat/generated")
+  target_sources(cfull_lib PRIVATE $<TARGET_OBJECTS:kissat_lib_objs>)
 endif()
 add_subdirectory(cfcert)
 add_subdirectory(csynth)
@@ -709,33 +735,30 @@ endif()  # BUILD_TESTING
 # additionally to the conventional bash-completion/zsh site-functions
 # directories on non-Windows.
 # (GNUInstallDirs is included near the top, before the library targets.)
-# 13A3 interim export (13A4 installs the new C library export set):
-# the deleted C++ libraries are gone; only the opt-in shared C API
-# library is exported until 13A4.
-set(_synsat_export_targets "")
+# 13A4 export set: the C libraries created by the subdirectories
+# (aliases synsat::cfull_lib / synsat::cfcert_lib /
+# synsat::synth_c_lib) plus the static C API library and, when
+# built, the opt-in shared C API library.
+set(_synsat_export_targets cfull_lib cfcert_lib synth_c_lib synsat_c_api)
 if(SYNSAT_BUILD_SHARED_C_API)
   list(APPEND _synsat_export_targets synsat_c_api_shared)
 endif()
-if(_synsat_export_targets)
 install(TARGETS ${_synsat_export_targets}
   EXPORT synsatTargets
   ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
   LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
   RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
   INCLUDES DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
-endif()
 
 install(FILES ${SYNSAT_PUBLIC_HEADER_FILES} ${SYNSAT_COMPONENT_HEADER_FILES}
   DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/synsat)
-install(FILES "${SYNSAT_GENERATED_INCLUDE_DIR}/synsat/version.hpp"
+install(FILES "${SYNSAT_GENERATED_INCLUDE_DIR}/synsat/version.h"
   DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/synsat)
 
-if(_synsat_export_targets)
 install(EXPORT synsatTargets
   FILE synsatTargets.cmake
   NAMESPACE synsat::
   DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/synsat)
-endif()
 
 configure_package_config_file(
   "${CMAKE_CURRENT_SOURCE_DIR}/cmake/synsatConfig.cmake.in"

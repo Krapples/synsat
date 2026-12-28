@@ -38,6 +38,14 @@ any 0.x release). Release procedure: `docs/RELEASING.md`.
 
 ### Changed
 
+- Library export break (13A4): the exported CMake targets are now
+  `synsat::cfull_lib`, `synsat::cfcert_lib`, `synth_c_lib` (as
+  `synsat::synth_c_lib`) and the static `synsat::synsat_c_api`
+  (plus the unchanged opt-in `synsat::synsat_c_api_shared`), replacing
+  `synsat::synsat_core` / `synsat::synsat_certificates`; the generated
+  version header is `<synsat/version.h>` (macros only). `build.ps1
+  -CppSolver` / `-NoCfull` are deprecated no-op stubs (warn and build
+  the default C-only build). See `docs/LIBRARY_API.md`.
 - The native C17 solver (`cfull/`) is now the default `synsat.exe`
   (`SYNSAT_CFULL` default ON); the legacy C++ solver is opt-in only
   (`SYNSAT_CPP_SOLVER=ON` / `build.ps1 -CppSolver`, built as

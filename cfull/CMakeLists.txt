@@ -123,8 +123,15 @@ set_source_files_properties(../cfcert/cf_drup.c PROPERTIES
   COMPILE_DEFINITIONS "cf_drup_result_init=cf_compdrup_result_init;cf_check_drup=cf_compdrup_check_drup;cf_check_drup_backward=cf_compdrup_check_drup_backward;cf_check_drup_steps=cf_compdrup_check_drup_steps;cf_deadline_poll=cf_xgchk_deadline_poll")
 set_source_files_properties(../cfcert/cf_cube.c PROPERTIES
   COMPILE_DEFINITIONS "cf_lrup_result_init=cf_xgchk_lrup_result_init;cf_check_lrup_steps_source=cf_xgchk_check_lrup_steps_source")
-target_include_directories(cfull_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+if(NOT DEFINED CMAKE_INSTALL_INCLUDEDIR)
+  include(GNUInstallDirs)
+endif()
+target_include_directories(cfull_lib PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
+  $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+  $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/synsat>)
 target_include_directories(cfull_lib PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../cfcert)
+add_library(synsat::cfull_lib ALIAS cfull_lib)
 # Native .xz input (Phase 3 PLT, plan R5): SYNSAT_WITH_XZ retargeted to
 # cfull_lib (the former C++ core is deleted). In the root build the root
 # CMakeLists XZ block already ran find_package(LibLZMA) before this

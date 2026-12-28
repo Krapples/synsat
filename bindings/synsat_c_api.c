@@ -22,7 +22,7 @@
  * cf_solver.c's translation unit, so no header addition is made. */
 
 #include "synsat_c_api.h"
-#include "synsat/version.hpp"
+#include "synsat/version.h"
 
 #include "cf_solver.h"
 

@@ -64,7 +64,7 @@ set(KISSAT_LIB_SOURCES
 list(TRANSFORM KISSAT_LIB_SOURCES PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/src/")
 
 # kissat_lib: the in-process library linked by the cfull wrapper's
-# IPASIR main slice (and by synsat_cfull). Not QUIET: the wrapper
+# IPASIR main slice (and by synsat). Not QUIET: the wrapper
 # selects the quiet option at runtime (the equivalent of the helper's
 # -q), which suppresses progress reports on stdout; the library
 # itself stays upstream-default so the exe target below behaves like
@@ -95,6 +95,32 @@ else()
   target_link_libraries(kissat_lib PUBLIC m)
 endif()
 set_target_properties(kissat_lib PROPERTIES
+  INTERPROCEDURAL_OPTIMIZATION OFF
+  INTERPROCEDURAL_OPTIMIZATION_RELEASE OFF
+  INTERPROCEDURAL_OPTIMIZATION_RELWITHDEBINFO OFF)
+
+# kissat_lib_objs: OBJECT library over the same source list (13A4).
+# The root build merges these objects directly into cfull_lib
+# (target_sources(... $<TARGET_OBJECTS:kissat_lib_objs>)) instead of
+# PRIVATE-linking kissat_lib, so the exported synsat::cfull_lib does
+# not emit a LINK_ONLY requirement on this non-exported target.
+# Same compile settings as kissat_lib above; kissat_lib itself (and
+# the kissat_vendored exe below) is unchanged.
+add_library(kissat_lib_objs OBJECT ${KISSAT_LIB_SOURCES})
+target_include_directories(kissat_lib_objs PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/src" "${KISSAT_GENERATED_DIR}")
+target_compile_features(kissat_lib_objs PRIVATE c_std_17)
+target_compile_definitions(kissat_lib_objs PRIVATE
+  $<$<CONFIG:Release>:NDEBUG>
+  $<$<CONFIG:RelWithDebInfo>:NDEBUG>
+  $<$<CONFIG:MinSizeRel>:NDEBUG>)
+if(MSVC)
+  target_compile_options(kissat_lib_objs PRIVATE /W4 /WX-)
+else()
+  target_compile_options(kissat_lib_objs PRIVATE -Wall)
+  target_link_libraries(kissat_lib_objs PUBLIC m)
+endif()
+set_target_properties(kissat_lib_objs PROPERTIES
   INTERPROCEDURAL_OPTIMIZATION OFF
   INTERPROCEDURAL_OPTIMIZATION_RELEASE OFF
   INTERPROCEDURAL_OPTIMIZATION_RELWITHDEBINFO OFF)
