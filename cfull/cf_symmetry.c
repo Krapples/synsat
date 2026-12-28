@@ -1,7 +1,10 @@
 /* cf_symmetry.c - see cf_symmetry.h. Transliteration of the
  * main.cpp file-local satsuma/dump machinery noted there. */
 #if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
-#define _POSIX_C_SOURCE 200809L /* realpath/stat declarations under -std=c17 */
+#define _POSIX_C_SOURCE 200809L /* stat declarations under -std=c17 */
+#endif
+#if !defined(_WIN32) && !defined(_XOPEN_SOURCE)
+#define _XOPEN_SOURCE 700 /* realpath declaration under -std=c17 (glibc gates it on __USE_XOPEN_EXTENDED) */
 #endif
 #include "cf_symmetry.h"
 
