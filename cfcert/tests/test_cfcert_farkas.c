@@ -598,6 +598,97 @@ int main(void) {
     }
     cf_farkas_certificate_free(&parsed);
 
+    /* Long parse-error boundary: a duplicate row id reported at a
+     * six-digit line number drives the longest realistic parse-error
+     * messages through the bounded "parse error: %.242s" wrappers.
+     * Both the text and file entry points (v1 and staged) must keep
+     * the message exact, inside the 256-byte result buffer and
+     * NUL-terminated. */
+    {
+      const char* v1_head = "c farkas-cert v1\nrow 0 T1 ge 1 1 2\n";
+      const char* v1_dup = "row 0 T1 ge 1 1 2\n";
+      size_t blanks = 123456;
+      size_t v1_len = strlen(v1_head) + blanks + strlen(v1_dup) + 1;
+      char* v1_long = (char*)malloc(v1_len);
+      expect(v1_long != NULL, "long v1 parse-error fixture alloc");
+      if (v1_long != NULL) {
+        char* p = v1_long;
+        CfFarkasCheckResult lr;
+        CfFarkasCheckResult lfr;
+        FILE* lf;
+        size_t i;
+        memcpy(p, v1_head, strlen(v1_head));
+        p += strlen(v1_head);
+        for (i = 0; i < blanks; ++i) *p++ = '\n';
+        memcpy(p, v1_dup, strlen(v1_dup) + 1);
+        lr = cf_check_farkas_text(&cnf, v1_long, strlen(v1_long), NULL);
+        expect(!lr.ok, "long-line v1 parse error rejected");
+        expect_msg(lr.message, "parse error: duplicate row id at line 123459",
+                   "long-line v1 parse error message exact");
+        expect(strlen(lr.message) < sizeof(lr.message) &&
+                   lr.message[sizeof(lr.message) - 1] == '\0',
+               "long-line v1 message NUL-terminated within 256 bytes");
+        lf = cfcert_tmpfile();
+        expect(lf != NULL, "long v1 file fixture tmpfile");
+        if (lf != NULL) {
+          expect(fwrite(v1_long, 1, strlen(v1_long), lf) == strlen(v1_long),
+                 "long v1 file fixture write");
+          (void)fseek(lf, 0, SEEK_SET);
+          lfr = cf_check_farkas_file(&cnf, lf, NULL);
+          expect(!lfr.ok, "long-line v1 file parse error rejected");
+          expect_msg(lfr.message, "parse error: duplicate row id at line 123459",
+                     "long-line v1 file message exact");
+          expect(strlen(lfr.message) < sizeof(lfr.message) &&
+                     lfr.message[sizeof(lfr.message) - 1] == '\0',
+                 "long-line v1 file message NUL-terminated within 256 bytes");
+          fclose(lf);
+        }
+        free(v1_long);
+      }
+    }
+    {
+      const char* st_head = "c farkas-cert v2-staged\nc farkas_staged 1\n";
+      const char* st_bad = "bogus\n";
+      size_t blanks = 123456;
+      size_t st_len = strlen(st_head) + blanks + strlen(st_bad) + 1;
+      char* st_long = (char*)malloc(st_len);
+      expect(st_long != NULL, "long staged parse-error fixture alloc");
+      if (st_long != NULL) {
+        char* p = st_long;
+        CfFarkasStagedCheckResult lr;
+        CfFarkasStagedCheckResult lfr;
+        FILE* lf;
+        size_t i;
+        memcpy(p, st_head, strlen(st_head));
+        p += strlen(st_head);
+        for (i = 0; i < blanks; ++i) *p++ = '\n';
+        memcpy(p, st_bad, strlen(st_bad) + 1);
+        lr = cf_check_farkas_staged_text(&cnf, st_long, strlen(st_long), NULL);
+        expect(!lr.ok, "long-line staged parse error rejected");
+        expect_msg(lr.message, "parse error: unknown directive at line 123459",
+                   "long-line staged parse error message exact");
+        expect(strlen(lr.message) < sizeof(lr.message) &&
+                   lr.message[sizeof(lr.message) - 1] == '\0',
+               "long-line staged message NUL-terminated within 256 bytes");
+        lf = cfcert_tmpfile();
+        expect(lf != NULL, "long staged file fixture tmpfile");
+        if (lf != NULL) {
+          expect(fwrite(st_long, 1, strlen(st_long), lf) == strlen(st_long),
+                 "long staged file fixture write");
+          (void)fseek(lf, 0, SEEK_SET);
+          lfr = cf_check_farkas_staged_file(&cnf, lf, NULL);
+          expect(!lfr.ok, "long-line staged file parse error rejected");
+          expect_msg(lfr.message, "parse error: unknown directive at line 123459",
+                     "long-line staged file message exact");
+          expect(strlen(lfr.message) < sizeof(lfr.message) &&
+                     lfr.message[sizeof(lfr.message) - 1] == '\0',
+                 "long-line staged file message NUL-terminated within 256 bytes");
+          fclose(lf);
+        }
+        free(st_long);
+      }
+    }
+
     /* D cap: one huge T2 row blows the cited-literal budget before
      * any pair enumeration (fail-closed accounting order). */
     {
@@ -736,6 +827,17 @@ int main(void) {
       expect(found, "staged derive record found");
       expect(!cf_check_farkas_staged(&cnf, &det.certificate, "staged-id").ok,
              "staged flipped derive multiplier rejected");
+      det.certificate.records[ri].terms[0].mult = INT64_MIN;
+      {
+        CfFarkasStagedCheckResult dv =
+            cf_check_farkas_staged(&cnf, &det.certificate, "staged-id");
+        expect(!dv.ok, "staged INT64_MIN derive term rejected");
+        expect_msg(dv.message, "derive segment: segment multiplier overflow",
+                   "staged INT64_MIN derive term message");
+        expect(strlen(dv.message) < sizeof(dv.message) &&
+                   dv.message[sizeof(dv.message) - 1] == '\0',
+               "derive segment message NUL-terminated within 256 bytes");
+      }
       det.certificate.records[ri].terms[0].mult = 1;
     }
     det.certificate.refute_terms[0].mult = -1;

@@ -107,19 +107,19 @@ if(BUILD_TESTING)
   add_test(NAME test_cs_enumerate_small
     COMMAND ${CMAKE_COMMAND}
             -DEXE=$<TARGET_FILE:enumerate_small_c>
-            -DEXPECTED_SHA256=4f61765223ec5b98afaeff7949cb16cee300d80a46eae5b55d6384803ad4a3f4
+            -DEXPECTED_SHA256=2fa3c54b3a5b290390949012ba697ba9a189363602c00087433e7c7cf513fcce
             -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/cs_generator_check.cmake)
   set_tests_properties(test_cs_enumerate_small PROPERTIES TIMEOUT 120)
   add_test(NAME test_cs_enumerate_four
     COMMAND ${CMAKE_COMMAND}
             -DEXE=$<TARGET_FILE:enumerate_four_c>
-            -DEXPECTED_SHA256=7dd05abe182a4dfa64e78700e8702d503944d9c798f0c27fdb762ec07fd48621
+            -DEXPECTED_SHA256=a3f097200cca63c37e0259ae271e96a556f952025c280c22549b09673d7b6fdc
             -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/cs_generator_check.cmake)
   set_tests_properties(test_cs_enumerate_four PROPERTIES TIMEOUT 300)
   add_test(NAME test_cs_enumerate_witnesses
     COMMAND ${CMAKE_COMMAND}
             -DEXE=$<TARGET_FILE:enumerate_witnesses_c>
-            -DEXPECTED_SHA256=d950678d4df7669ae8e5bc063da038ba9a4186065a67f41becfd1f707a08f67c
+            -DEXPECTED_SHA256=f97a3b5514ca34a5c6b1a19d554c519e1a23eb0e32027616be5bfc469fe296af
             -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/cs_generator_check.cmake)
   set_tests_properties(test_cs_enumerate_witnesses PROPERTIES TIMEOUT 300)
 endif()

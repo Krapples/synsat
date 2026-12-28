@@ -644,7 +644,7 @@ static int infer_rule(CfCursor *c, CfMathTarget t,
   }
 
   if (token_is(rule_tok, rule_len, "read")) {
-    unsigned k;
+    unsigned k = 0;
     if (cursor_bounded(c, (unsigned)t.inputs, &k, err, err_cap) != 0)
       return -1;
     if (k < 2 || !verifies_read_set(t, (int)k))
@@ -655,7 +655,7 @@ static int infer_rule(CfCursor *c, CfMathTarget t,
   }
 
   if (token_is(rule_tok, rule_len, "small")) {
-    unsigned k;
+    unsigned k = 0;
     int minimum;
     if (cursor_bounded(c, (unsigned)CF_SMALL_MAX_GATES, &k, err, err_cap) != 0)
       return -1;
@@ -670,7 +670,7 @@ static int infer_rule(CfCursor *c, CfMathTarget t,
   }
 
   if (token_is(rule_tok, rule_len, "small4")) {
-    unsigned k;
+    unsigned k = 0;
     int floor;
     if (cursor_bounded(c, (unsigned)CF_CERTIFIED_FOUR_INPUT_CAP, &k, err,
                        err_cap) != 0)
@@ -687,7 +687,7 @@ static int infer_rule(CfCursor *c, CfMathTarget t,
   }
 
   if (token_is(rule_tok, rule_len, "max")) {
-    size_t li, ri;
+    size_t li = 0, ri = 0;
     CfMathBound left, right;
     if (cursor_premise(c, nodes, n_nodes, &li, err, err_cap) != 0) return -1;
     if (cursor_premise(c, nodes, n_nodes, &ri, err, err_cap) != 0) return -1;
@@ -700,11 +700,11 @@ static int infer_rule(CfCursor *c, CfMathTarget t,
   }
 
   if (token_is(rule_tok, rule_len, "npn")) {
-    size_t si;
+    size_t si = 0;
     CfMathBound source;
     unsigned permutation[6];
     unsigned used = 0;
-    unsigned phase, complement, row;
+    unsigned phase = 0, complement = 0, row;
     int i;
     if (cursor_premise(c, nodes, n_nodes, &si, err, err_cap) != 0) return -1;
     source = nodes[si];
@@ -750,7 +750,7 @@ static int infer_rule(CfCursor *c, CfMathTarget t,
   {
     const int is_fanout = token_is(rule_tok, rule_len, "fanout");
     const unsigned last = (1u << t.inputs) - 1u;
-    unsigned a, b;
+    unsigned a = 0, b = 0;
     uint64_t endpoints;
     int least = INT_MAX;
     int i;
@@ -765,7 +765,7 @@ static int infer_rule(CfCursor *c, CfMathTarget t,
       return math_fail(err, err_cap,
                        "elimination needs two opposite cared rows");
     for (i = 0; i < t.inputs; ++i) {
-      size_t li, hi;
+      size_t li = 0, hi = 0;
       CfMathBound low, high;
       int bound;
       if (!((a ^ b) & (1u << i))) continue;
@@ -842,7 +842,7 @@ static int check_core(const char *data, size_t len,
       goto done;
     }
     if (token_is(first_tok, first_len, "root")) {
-      size_t ri;
+      size_t ri = 0;
       CfMathBound root_bound;
       const char *extra_tok;
       size_t extra_len;

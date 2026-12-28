@@ -354,7 +354,7 @@ static int valid_witness(int n, U f, U c, const CsConstructiveResult *w) {
   }
   if (w->output_node < 0 || w->output_node >= n + (int)w->gate_count) return 0;
   {
-    U *v = (U *)malloc(sizeof(U) * ((size_t)n + w->gate_count + 1));
+    U *v = (U *)calloc((size_t)n + w->gate_count + 1, sizeof(U));
     size_t count = 0;
     int ok = 1;
     int j;
@@ -371,8 +371,10 @@ static int valid_witness(int n, U f, U c, const CsConstructiveResult *w) {
       }
       v[count++] = apply_op(g->truth_table, v[g->fanin0], v[g->fanin1], mask_of(n));
     }
-    if (ok) {
+    if (ok && w->output_node >= 0 && (size_t)w->output_node < count) {
       ok = ((v[w->output_node] ^ (w->output_inverted ? mask_of(n) : (U)0) ^ f) & c) == 0;
+    } else {
+      ok = 0;
     }
     free(v);
     return ok;

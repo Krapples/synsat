@@ -1227,7 +1227,7 @@ CfFarkasCheckResult cf_check_farkas_file(const CfCnf* cnf, FILE* cert_text_input
   if (!cf_parse_farkas_certificate(cert_text_input, &cert, error, sizeof(error))) {
     result.ok = false;
     result.refuted = false;
-    (void)snprintf(result.message, sizeof(result.message), "parse error: %s", error);
+    (void)snprintf(result.message, sizeof(result.message), "parse error: %.242s", error);
     return result;
   }
   result = cf_check_farkas(cnf, &cert, expected_formula_id);
@@ -1246,7 +1246,7 @@ CfFarkasCheckResult cf_check_farkas_text(const CfCnf* cnf, const char* text, siz
   if (!cf_parse_farkas_certificate_text(text, len, &cert, error, sizeof(error))) {
     result.ok = false;
     result.refuted = false;
-    (void)snprintf(result.message, sizeof(result.message), "parse error: %s", error);
+    (void)snprintf(result.message, sizeof(result.message), "parse error: %.242s", error);
     return result;
   }
   result = cf_check_farkas(cnf, &cert, expected_formula_id);
@@ -3886,7 +3886,7 @@ CfFarkasStagedCheckResult cf_check_farkas_staged(const CfCnf* cnf,
         if (!cf_staged_aggregate(rec->terms, rec->n_terms, procs, &by_id, &agg, &zeff,
                                  &bits, err, sizeof(err))) {
           cf_staged_lin_clear(&agg);
-          (void)snprintf(result.message, sizeof(result.message), "derive segment: %s",
+          (void)snprintf(result.message, sizeof(result.message), "derive segment: %.239s",
                          err);
           result.ok = false;
           result.refuted = false;
@@ -4163,7 +4163,7 @@ CfFarkasStagedCheckResult cf_check_farkas_staged(const CfCnf* cnf,
     if (!cf_staged_aggregate(cert->refute_terms, cert->n_refute_terms, procs, &by_id,
                              &agg, &zeff, &bits, err, sizeof(err))) {
       cf_staged_lin_clear(&agg);
-      (void)snprintf(result.message, sizeof(result.message), "refute segment: %s", err);
+      (void)snprintf(result.message, sizeof(result.message), "refute segment: %.239s", err);
       result.ok = false;
       result.refuted = false;
       goto staged_done;
@@ -4236,7 +4236,7 @@ CfFarkasStagedCheckResult cf_check_farkas_staged_file(const CfCnf* cnf, FILE* ce
   if (!cf_parse_farkas_staged_certificate(cert_text_in, &cert, error, sizeof(error))) {
     result.ok = false;
     result.refuted = false;
-    (void)snprintf(result.message, sizeof(result.message), "parse error: %s", error);
+    (void)snprintf(result.message, sizeof(result.message), "parse error: %.242s", error);
     return result;
   }
   result = cf_check_farkas_staged(cnf, &cert, expected_formula_id);
@@ -4256,7 +4256,7 @@ CfFarkasStagedCheckResult cf_check_farkas_staged_text(const CfCnf* cnf, const ch
   if (!cf_parse_farkas_staged_certificate_text(text, len, &cert, error, sizeof(error))) {
     result.ok = false;
     result.refuted = false;
-    (void)snprintf(result.message, sizeof(result.message), "parse error: %s", error);
+    (void)snprintf(result.message, sizeof(result.message), "parse error: %.242s", error);
     return result;
   }
   result = cf_check_farkas_staged(cnf, &cert, expected_formula_id);

@@ -41,6 +41,7 @@ static bool cf_same_file(const char* output_path, FILE* input, const char* input
   CloseHandle(out_handle);
   return ok;
 #else
+  (void)input;
   struct stat in_stat;
   struct stat out_stat;
   return stat(output_path, &out_stat) == 0 && stat(input_path, &in_stat) == 0 &&

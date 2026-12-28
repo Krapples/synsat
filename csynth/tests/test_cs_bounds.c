@@ -1,5 +1,5 @@
 /* test_cs_bounds.c - data conversion checksums (constants derived from
- * the C++ synthesis/*.hpp sources by the mechanical conversion), bound
+ * the C++ synthesis headers by the mechanical conversion), bound
  * spot values, and exact math-certificate generator output (FNV-1a64 of
  * the generated text compared against the C++ oracle synsat_synth
  * --math-certificate output). */
@@ -308,20 +308,22 @@ static void test_math_certificate(void) {
         const char *line3;
         char rule[32];
         long claimed = -1;
+        unsigned long long skipped0 = 0, skipped1 = 0;
         int fields = -1;
         if (!line2) { check(0, "ternary cert shape"); free(cert); return; }
         ++line2;
         line3 = strchr(line2, '\n');
         if (!line3) { check(0, "ternary cert shape"); free(cert); return; }
 #if defined(_WIN32)
-        fields = sscanf_s(line2, "%*d %*llu %*llu %31s %ld", rule,
-                          (unsigned)sizeof(rule), &claimed);
+        fields = sscanf_s(line2, "%*d %llu %llu %31s %ld", &skipped0, &skipped1,
+                          rule, (unsigned)sizeof(rule), &claimed);
 #else
-        fields = sscanf(line2, "%*d %*llu %*llu %31s %ld", rule, &claimed);
+        fields = sscanf(line2, "%*d %llu %llu %31s %ld", &skipped0, &skipped1, rule,
+                        &claimed);
 #endif
         if (strcmp(rule, "trivial") == 0) {
           check(exact == 0, "ternary trivial bound is 0");
-        } else if (strcmp(rule, "small") == 0 && fields == 2) {
+        } else if (strcmp(rule, "small") == 0 && fields == 4) {
           check((int)claimed == exact, "ternary small bound equals exact bound");
         } else {
           check(0, "ternary node rule is trivial/small");
