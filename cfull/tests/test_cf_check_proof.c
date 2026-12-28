@@ -1,7 +1,7 @@
 /* test_cf_check_proof.c - Phase 12 cf_check_proof_dispatch unit
  * tests. Links cfull_lib only; the dispatch + DRUP checker TUs are
  * compiled into this test with the cf_xgchk_* macro renaming the
- * synsat_cfull exe uses (cfull/CMakeLists.txt), so the LRUP calls
+ * synsat exe uses (cfull/CMakeLists.txt), so the LRUP calls
  * bind to cfull_lib's renamed cf_lrup.c copy and the Farkas text
  * checkers to its cf_farkas.c copy. Cases: DRUP valid/truncated,
  * LRUP text valid, LRUP binary valid/truncated, Farkas v1

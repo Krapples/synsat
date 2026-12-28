@@ -19,7 +19,7 @@
  * interrupted flag: cf_solver_interrupt / cf_clear_interrupt may be
  * called from another thread (the cf_main watchdog pattern), and
  * allocations behind the cfp_* pointers below must not be repointed
- * concurrently. The CLI (synsat_cfull) remains single-solver by
+ * concurrently. The CLI (synsat) remains single-solver by
  * construction. Shared process state after the Phase 11 audit
  * (file:line as of this contract; re-audit after refactors):
  *   - cf_solver.c:373 g_sort_ctx (comparators cf_cmp_stamp:374,

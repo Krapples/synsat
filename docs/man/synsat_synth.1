@@ -1,33 +1,28 @@
-.TH SYNSAT_SYNTH_C 1 "2026" "synsat_synth_c 0.10.0" "User Commands"
+.TH SYNSAT_SYNTH 1 "2026" "synsat_synth 0.10.0" "User Commands"
 .SH NAME
-synsat_synth_c \- exact AIG circuit synthesis from a truth table
+synsat_synth \- exact AIG circuit synthesis from a truth table
 .SH SYNOPSIS
-.B synsat_synth_c
+.B synsat_synth
 [\fIOPTIONS\fR]
 .br
-.B synsat_synth_c \-\-help
+.B synsat_synth \-\-help
 .br
-.B synsat_synth_c \-\-version
+.B synsat_synth \-\-version
 .SH DESCRIPTION
 .PP
 .B Note on which program this page describes:
-the default build installs the C transition executable
-.B synsat_synth_c
-(csynth/), and this page documents that program. The page file
-keeps its historical name, synsat_synth.1, until the Phase 13
-cutover renames synsat_synth_c to synsat_synth. The opt\-in C++
-tool synsat_synth implements the full option registry;
-synsat_synth_c implements the single\-thread search plus the
+the build installs the C executable
+.B synsat_synth
+(csynth/; 13A3 renamed the transition executable from its
+former _c-suffixed name), and this page documents that program.
+It implements the single\-thread search plus the
 static cube split documented under OPTIONS below and refuses
 the remaining parallel/auto/census
 flags listed under NOT IMPLEMENTED IN THIS BUILD with exit 2.
-Its \fB\-\-help\fR text is byte\-identical to the C++ tool's modulo
-the program\-name token (synsat_synth_c here, synsat_synth
-there). One deliberate divergence: \fB\-\-version\fR exists only in
-this build (prints \fBsynsat_synth_c version 0.10.0\fR on stdout,
-exit 0); the C++ tool rejects it as an unknown option (exit 2).
+\fB\-\-version\fR prints \fBsynsat_synth version 0.10.0\fR on
+stdout, exit 0.
 .PP
-The synsat_synth_c program searches for a small circuit
+The synsat_synth program searches for a small circuit
 implementing a specified Boolean function. In its main,
 single\-output mode it tries increasing gate budgets from a
 proved lower bound \-\-start up to \-\-max, and reports the first
@@ -40,7 +35,7 @@ during the search, then a final line. A SAT final line carries
 "gates", where gate i is [truth_table, fanin0, fanin1] over node
 numbers: inputs are nodes 0 to n\-1 and gate i drives node n+i.
 Run
-.B synsat_synth_c \-\-help
+.B synsat_synth \-\-help
 for the full, authoritative usage. Its two synopsis lines are the
 forms below, assembled from the option registry in
 csynth/cs_main.c (kHelpTable, 118 entries); the main\-mode
@@ -48,7 +43,7 @@ options are then listed in registry order, followed by the
 multi\-output\-only options.
 .PP
 .B Synopsis (main, single-output):
-.B synsat_synth_c
+.B synsat_synth
 \-\-n N (\-\-tt HEX [\-\-care HEX] | \-\-table\-file PATH) \-\-start LB \-\-max
 K [\-\-no\-cegar] [\-\-initial\-rows N] [\-\-seed N] [\-\-cegar\-order
 random|first|diverse|information\-gain] [\-\-reuse\-cegar\-rows]
@@ -94,7 +89,7 @@ geometric|luby|dynamic\-lbd] [\-\-proof\-prefix PATH | \-\-lrup\-prefix
 PATH | \-\-lrup\-binary\-prefix PATH] [\-\-aiger\-out FILE]
 [\-\-proof\-timing] [\-\-check\-joined\-drup] [\-\-synthesis\-branching]
 .br
-.B synsat_synth_c
+.B synsat_synth
 \-\-multi\-output \-\-n N \-\-target HEX[/CARE] [\-\-target HEX[/CARE] ...]
 \-\-max K [\-\-basis free\-complement|counted\-not]
 [\-\-component\-support\-bound true] [\-\-quadratic\-profile\-bound true]
@@ -152,7 +147,7 @@ listed here; see NOT IMPLEMENTED IN THIS BUILD.
 Select the multi\-output sub\-parser (argv[1] only; it must be the very first argument). See the multi\-output synopsis line in \fB\-\-help\fR. In this mode every following token is consumed as the value of the preceding option, and \fB\-\-help\fR is not accepted (exit 2). Multi\-output mode does not accept \fB\-\-cubes\fR or \fB\-\-cube\-depth\fR (exit 2, unsupported multi\-output option); cubes are single\-output search only.
 .TP
 .B \-\-help
-Print usage to stderr and exit 0 (also spelled \-h). Accepted only by the main parser; after \fB\-\-multi\-output\fR it is not a recognized flag and is rejected (exit 2). The usage text is byte\-identical to the C++ tool's modulo the program\-name token (synsat_synth_c here, synsat_synth there).
+Print usage to stderr and exit 0 (also spelled \-h). Accepted only by the main parser; after \fB\-\-multi\-output\fR it is not a recognized flag and is rejected (exit 2).
 .TP
 .BI \-\-n "N"
 Number of inputs (main: 0..6, or 0..16 with \fB\-\-table\-file\fR; multi\-output: 0..6). Default: required. Accepted by both the main and multi\-output parsers.
@@ -437,13 +432,13 @@ Enable the quadratic\-profile bound in multi\-output search (only the value true
 Multi\-output gate basis (default: free\-complement). Multi\-output only.
 .TP
 .B \-\-version
-Print \fBsynsat_synth_c version 0.10.0\fR on stdout and exit 0. C\-only addition: this flag is not in the 118\-entry registry and the C++ synsat_synth tool rejects it as an unknown option (exit 2). Kept as a documented divergence.
+Print \fBsynsat_synth version 0.10.0\fR on stdout and exit 0. This flag is not in the 118\-entry registry.
 .SH "NOT IMPLEMENTED IN THIS BUILD"
 .PP
 The flags in this section are in the 118\-entry registry and in
 \fB\-\-help\fR, but this build refuses them cleanly (exit 2, never
 silently accepted\-and\-ignored) with the stderr message
-\fBsynsat_synth_c: FLAG is not implemented in this build (PHASE)\fR.
+\fBsynsat_synth: FLAG is not implemented in this build (PHASE)\fR.
 They are grouped by the owning phase. The census/SOB
 environment knobs SYNSAT_DECISION_CENSUS and SYNSAT_SOB_ARM are
 likewise refused when enabled (see Trust tiers above).
@@ -515,7 +510,7 @@ Refused in every reachable combination (exit 2): without a positive \fB\-\-cubes
 Refused in every reachable combination (exit 2): it requires fixed DRUP cube splitting (\fB\-\-check\-joined\-drup requires fixed DRUP cube splitting\fR); with \fB\-\-cubes > 0\fR it is refused by the cubes+proof rule (Phase 11b) unless LRUP output is also requested, in which case the joined\-DRUP message applies.
 .SH "EXIT STATUS"
 .PP
-Exit status for synsat_synth_c is as follows. 0: \-\-help/\-h or
+Exit status for synsat_synth is as follows. 0: \-\-help/\-h or
 \-\-version printed; a \-\-bound\-only run completed; a
 \-\-construct\-only run found a witness; a main search finished
 SAT or UNSAT_WITHIN_RANGE; or a multi\-output run completed (any
@@ -534,19 +529,19 @@ minimum for PARITY4 (n = 4, truth table 0x6996, optimum 9 gates,
 starting bound 8) end to end. From a clean working directory
 containing parity4.table from that bundle, the starting bound
 alone is:
-.B synsat_synth_c \-\-n 4 \-\-table\-file parity4.table \-\-bound\-only
+.B synsat_synth \-\-n 4 \-\-table\-file parity4.table \-\-bound\-only
 which prints a JSON line with "lower_bound":8 and
 "archived_bounds_enabled":false. The same bound as an
 independently checked mathematical certificate is obtained by:
-.B synsat_synth_c \-\-n 4 \-\-table\-file parity4.table \-\-bound\-only \-\-math\-certificate parity4.mathcert
+.B synsat_synth \-\-n 4 \-\-table\-file parity4.table \-\-bound\-only \-\-math\-certificate parity4.mathcert
 and then checking the written file with:
 .B math_certificate parity4.mathcert
 The optimum witness at nine gates (single worker, non\-CEGAR
 encoding, as pinned by the bundle test) is:
-.B synsat_synth_c \-\-n 4 \-\-table\-file parity4.table \-\-start 9 \-\-max 9 \-\-no\-cegar \-\-cubes 0 \-\-seed 0 \-\-aiger\-out parity4.aag
+.B synsat_synth \-\-n 4 \-\-table\-file parity4.table \-\-start 9 \-\-max 9 \-\-no\-cegar \-\-cubes 0 \-\-seed 0 \-\-aiger\-out parity4.aag
 and the refutation at eight gates, with the LRUP proof written
 under the prefix and checked in\-process, is:
-.B synsat_synth_c \-\-n 4 \-\-table\-file parity4.table \-\-start 8 \-\-max 8 \-\-no\-cegar \-\-cubes 0 \-\-seed 0 \-\-lrup\-prefix unsat8 \-\-check\-proofs
+.B synsat_synth \-\-n 4 \-\-table\-file parity4.table \-\-start 8 \-\-max 8 \-\-no\-cegar \-\-cubes 0 \-\-seed 0 \-\-lrup\-prefix unsat8 \-\-check\-proofs
 The eight\-gate proof can then be independently re\-checked with:
 .B lrup_check unsat8.k8.cnf unsat8.k8.lrat
 (exit 0 when the refutation is verified).

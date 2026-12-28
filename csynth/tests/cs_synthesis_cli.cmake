@@ -1,4 +1,4 @@
-# cs_synthesis_cli.cmake - synsat_synth_c Phase 7 search CLI checks.
+# cs_synthesis_cli.cmake - synsat_synth Phase 7 search CLI checks.
 #
 # Ports the sections of tests/synthesis_cli.cmake to the C executable
 # (strict numerics, --aiger-out rules, trust-tier/symmetry JSON,
@@ -78,11 +78,11 @@ expect_fail("partial row token" --n 2 --table-file "${table}" --bound-only)
 file(WRITE "${table}" "0 0\n1 0\n2 0\n3 7\n")
 expect_fail("bad value" --n 2 --table-file "${table}" --bound-only)
 file(WRITE "${table}" "0 0\n1 0\n2 0\n3 1\n")
-expect_fail2("negative seed" "synsat_synth_c: invalid nonnegative integer: -1\n"
+expect_fail2("negative seed" "synsat_synth: invalid nonnegative integer: -1\n"
   --n 2 --table-file "${table}" --bound-only --seed -1)
 expect_fail("junk time-limit" --n 2 --table-file "${table}" --bound-only --time-limit 5x)
 expect_fail2("negative time-limit"
-  "synsat_synth_c: --time-limit needs a nonnegative number of seconds\n"
+  "synsat_synth: --time-limit needs a nonnegative number of seconds\n"
   --n 2 --table-file "${table}" --bound-only --time-limit -1)
 expect_fail("junk reduce-interval" --n 2 --table-file "${table}" --bound-only --reduce-interval 10x)
 expect_fail("negative conflict-budget" --n 2 --table-file "${table}" --bound-only --conflict-budget -1)
@@ -191,7 +191,7 @@ endif()
 # Forced symmetry with canalization in proof mode is refused (the
 # certified-scope gate fires before the search, as in C++).
 expect_fail2("forced symmetry with prune in proof mode refused"
-  "synsat_synth_c: proofs with --symvar/--symgroup need the symvar proof scope: native operator order, no monotone basis and no opt-in pruning rule outside that proof\n"
+  "synsat_synth: proofs with --symvar/--symgroup need the symvar proof scope: native operator order, no monotone basis and no opt-in pruning rule outside that proof\n"
   --n 2 --tt 8 --start 1 --max 1 --no-cegar --cubes 0 --seed 0
   --symvar --prune-output-canalization --proof-prefix "${work}/prune_proof")
 
@@ -329,21 +329,21 @@ message(STATUS "proof-mode UNKNOWN: ok")
 
 # Proof-mode validation errors (exit 2, C++ messages).
 expect_fail2("choose DRUP or LRUP"
-  "synsat_synth_c: choose DRUP or LRUP output\n"
+  "synsat_synth: choose DRUP or LRUP output\n"
   --n 2 --tt 6 --start 1 --max 1 --no-cegar --cubes 0
   --proof-prefix "${work}/a" --lrup-prefix "${work}/b")
 expect_fail2("choose ASCII or binary LRUP"
-  "synsat_synth_c: choose ASCII or binary LRUP output\n"
+  "synsat_synth: choose ASCII or binary LRUP output\n"
   --n 2 --tt 6 --start 1 --max 1 --no-cegar --cubes 0
   --lrup-prefix "${work}/b" --lrup-binary-prefix "${work}/c")
 expect_fail2("cube-lrup needs cubes"
-  "synsat_synth_c: --cube-lrup requires --cubes with a positive worker count\n"
+  "synsat_synth: --cube-lrup requires --cubes with a positive worker count\n"
   --n 2 --tt 6 --start 1 --max 1 --no-cegar --cubes 0 --cube-lrup)
 expect_fail2("check-joined-drup needs cube splitting"
-  "synsat_synth_c: --check-joined-drup requires fixed DRUP cube splitting\n"
+  "synsat_synth: --check-joined-drup requires fixed DRUP cube splitting\n"
   --n 2 --tt 6 --start 1 --max 1 --no-cegar --cubes 0 --check-joined-drup)
 expect_fail2("construct-only with proof prefix"
-  "synsat_synth_c: construct-only cannot generate fence or UNSAT proofs\n"
+  "synsat_synth: construct-only cannot generate fence or UNSAT proofs\n"
   --n 2 --tt 8 --construct-only --max 2 --proof-prefix "${work}/z")
 # (CMake cannot pass an empty argv element through execute_process, so
 # the exact "--lrup-prefix needs an output path" message for an empty
@@ -354,11 +354,11 @@ expect_fail("unwritable proof path"
   --n 2 --tt 6 --start 1 --max 1 --no-cegar --cubes 0
   --proof-prefix "${work}/no_such_dir/p" --check-proofs)
 expect_fail2("proof scope symvar monotone"
-  "synsat_synth_c: proofs with --symvar/--symgroup need the symvar proof scope: native operator order, no monotone basis and no opt-in pruning rule outside that proof\n"
+  "synsat_synth: proofs with --symvar/--symgroup need the symvar proof scope: native operator order, no monotone basis and no opt-in pruning rule outside that proof\n"
   --n 2 --tt 8 --start 1 --max 1 --no-cegar --cubes 0 --symvar --monotone
   --proof-prefix "${work}/m")
 expect_fail2("first-gate bounds with proof"
-  "synsat_synth_c: first-gate bounds require a live-gate free-complement search with at most six inputs; portable proof export for its selector exclusions is still unavailable\n"
+  "synsat_synth: first-gate bounds require a live-gate free-complement search with at most six inputs; portable proof export for its selector exclusions is still unavailable\n"
   --n 2 --tt 8 --start 1 --max 1 --no-cegar --cubes 0 --first-gate-bounds
   --proof-prefix "${work}/f")
 message(STATUS "proof-mode validation: ok")
@@ -437,10 +437,10 @@ if(NOT _zoo_cs_budget MATCHES "\"variables\":143,\"clauses\":1766")
   message(FATAL_ERROR "cofactor subsets3 pin wrong\n${_zoo_cs_budget}")
 endif()
 expect_fail2("negative elimination slack"
-  "synsat_synth_c: negative elimination slack\n"
+  "synsat_synth: negative elimination slack\n"
   --n 3 --tt 96 --start 6 --max 6 --elimination-max-slack -1)
 expect_fail2("monotone with recursive elimination"
-  "synsat_synth_c: --monotone combines only with the default breaks: no constructive witnesses, witness cache, truth-table operators, symmetry orders or opt-in pruning rules\n"
+  "synsat_synth: --monotone combines only with the default breaks: no constructive witnesses, witness cache, truth-table operators, symmetry orders or opt-in pruning rules\n"
   --n 2 --tt 8 --start 1 --max 1 --no-cegar --cubes 0 --seed 0
   --monotone --recursive-gate-elimination)
 message(STATUS "zoo tuning/refusals: ok")
@@ -528,15 +528,15 @@ if(NOT _so_budget MATCHES "\"variables\":244,\"clauses\":33158")
   message(FATAL_ERROR "zoo2 signed one-hot pin wrong\n${_so_budget}")
 endif()
 expect_fail2("zoo2 monotone canalization refused"
-  "synsat_synth_c: --monotone combines only with the default breaks: no constructive witnesses, witness cache, truth-table operators, symmetry orders or opt-in pruning rules\n"
+  "synsat_synth: --monotone combines only with the default breaks: no constructive witnesses, witness cache, truth-table operators, symmetry orders or opt-in pruning rules\n"
   --n 2 --tt 8 --start 1 --max 1 --no-cegar --cubes 0 --seed 0
   --monotone --prune-output-canalization)
 expect_fail2("zoo2 first-gate monotone refused"
-  "synsat_synth_c: first-gate bounds require a live-gate free-complement search with at most six inputs; portable proof export for its selector exclusions is still unavailable\n"
+  "synsat_synth: first-gate bounds require a live-gate free-complement search with at most six inputs; portable proof export for its selector exclusions is still unavailable\n"
   --n 2 --tt 8 --start 1 --max 1 --no-cegar --cubes 0 --seed 0
   --monotone --first-gate-bounds)
 expect_fail2("zoo2 signed proof scope refused"
-  "synsat_synth_c: proofs with --symvar/--symgroup need the symvar proof scope: native operator order, no monotone basis and no opt-in pruning rule outside that proof\n"
+  "synsat_synth: proofs with --symvar/--symgroup need the symvar proof scope: native operator order, no monotone basis and no opt-in pruning rule outside that proof\n"
   --n 2 --tt 8 --start 1 --max 1 --no-cegar --cubes 0 --seed 0
   --signed-reconvergence-noreapply --symgroup --proof-prefix "${work}/signed_proof")
 message(STATUS "zoo2 variants/refusals: ok")
@@ -556,7 +556,7 @@ foreach(_order IN ITEMS short-first long-first lexicographic)
   message(STATUS "zoo2b clause-order ${_order}: ok")
 endforeach()
 expect_fail2("zoo2b clause-order bogus"
-  "synsat_synth_c: unknown clause order: bogus\n"
+  "synsat_synth: unknown clause order: bogus\n"
   --n 3 --tt 96 --start 6 --max 6 --no-cegar --cubes 0 --clause-order bogus)
 
 # Dynamic simulation variables (oracle pins; totals match the
@@ -588,21 +588,21 @@ if(NOT _rp_budget MATCHES "\"cegar_rows\":\\[5,3,7,1,2,4,6\\]")
 endif()
 line_with("${_rp_out}" "\"final\":\"SAT\",\"steps\":6" _rp_final)
 expect_fail2("zoo2b replay duplicate"
-  "synsat_synth_c: CEGAR replay sequence contains a duplicate row\n"
+  "synsat_synth: CEGAR replay sequence contains a duplicate row\n"
   --n 3 --tt 96 --start 1 --max 6 --cubes 0 --cegar-replay 5,5)
 expect_fail2("zoo2b replay uncared"
-  "synsat_synth_c: CEGAR replay rows must be cared, nonredundant assignments\n"
+  "synsat_synth: CEGAR replay rows must be cared, nonredundant assignments\n"
   --n 2 --tt 6 --care 7 --start 1 --max 3 --cubes 0 --cegar-replay 3)
 expect_fail2("zoo2b replay without cegar"
-  "synsat_synth_c: CEGAR row replay requires CEGAR to be enabled\n"
+  "synsat_synth: CEGAR row replay requires CEGAR to be enabled\n"
   --n 3 --tt 96 --start 6 --max 6 --no-cegar --cubes 0 --cegar-replay 5)
 if(WIN32)
   expect_fail2("zoo2b replay junk list"
-    "synsat_synth_c: invalid stoi argument\n"
+    "synsat_synth: invalid stoi argument\n"
     --n 3 --tt 96 --start 1 --max 6 --cubes 0 --cegar-replay 1,x)
 else()
   expect_fail2("zoo2b replay junk list"
-    "synsat_synth_c: stoi\n"
+    "synsat_synth: stoi\n"
     --n 3 --tt 96 --start 1 --max 6 --cubes 0 --cegar-replay 1,x)
 endif()
 message(STATUS "zoo2b replay: ok")
@@ -658,11 +658,11 @@ if(NOT _rc EQUAL 1 OR NOT _out MATCHES "\"final\":\"UNKNOWN\""
   message(FATAL_ERROR "adaptive exhaustion pin wrong (exit ${_rc})\n${_out}${_err}")
 endif()
 expect_fail2("zoo2b light-conflicts zero"
-  "synsat_synth_c: light conflicts must be positive\n"
+  "synsat_synth: light conflicts must be positive\n"
   --n 3 --tt 96 --start 6 --max 6 --no-cegar --cubes 0
   --search-profile adaptive --light-conflicts 0)
 expect_fail2("zoo2b search-profile bogus"
-  "synsat_synth_c: unknown search profile: bogus\n"
+  "synsat_synth: unknown search profile: bogus\n"
   --n 3 --tt 96 --start 6 --max 6 --no-cegar --cubes 0 --search-profile bogus)
 message(STATUS "zoo2b profiles: ok")
 
@@ -676,7 +676,7 @@ if(NOT _md_final MATCHES "\"symmetry_options_proved_compatible\":false")
   message(FATAL_ERROR "zoo2b monotone final scope wrong\n${_md_final}")
 endif()
 expect_fail2("zoo2b monotone truth-table ops refused"
-  "synsat_synth_c: --monotone combines only with the default breaks: no constructive witnesses, witness cache, truth-table operators, symmetry orders or opt-in pruning rules\n"
+  "synsat_synth: --monotone combines only with the default breaks: no constructive witnesses, witness cache, truth-table operators, symmetry orders or opt-in pruning rules\n"
   --n 2 --tt 8 --start 1 --max 1 --no-cegar --cubes 0 --seed 0
   --monotone --truth-table-ops)
 message(STATUS "zoo2b monotone: ok")
@@ -932,22 +932,22 @@ message(STATUS "math parity4 search: ok")
 
 # Math refusals (exact C++ messages, exit 2, no stdout, no file).
 expect_fail2("math choose either"
-  "synsat_synth_c: choose either --math-certificate or --math-certificate-db\n"
+  "synsat_synth: choose either --math-certificate or --math-certificate-db\n"
   --n 2 --tt 8 --start 1 --max 1 --math-certificate "${work}/x.mathcert"
   --math-certificate-db "${work}/mathdbx")
 expect_fail2("math enum4 needs output"
-  "synsat_synth_c: --certified-enum4 requires mathematical certificate output\n"
+  "synsat_synth: --certified-enum4 requires mathematical certificate output\n"
   --n 2 --tt 8 --bound-only --certified-enum4)
 set(math_co "${work}/construct.mathcert")
 file(REMOVE "${math_co}")
 expect_fail2("math construct-only refused"
-  "synsat_synth_c: --construct-only does not run certified minimum search\n"
+  "synsat_synth: --construct-only does not run certified minimum search\n"
   --n 2 --tt 8 --construct-only --max 2 --math-certificate "${math_co}")
 if(EXISTS "${math_co}")
   message(FATAL_ERROR "math construct-only refusal must not create the certificate")
 endif()
 expect_fail2("math unwritable path"
-  "synsat_synth_c: cannot open mathematical certificate: ${work}/no_such_dir/x.mathcert\n"
+  "synsat_synth: cannot open mathematical certificate: ${work}/no_such_dir/x.mathcert\n"
   --n 2 --tt 8 --bound-only --math-certificate "${work}/no_such_dir/x.mathcert")
 # (CMake drops the empty argv element, so the exact empty-value
 # messages are pinned by direct invocation instead - see the SYN-12A
@@ -962,22 +962,22 @@ foreach(_r RANGE 0 127)
 endforeach()
 file(WRITE "${math_t7}" "${_t7_text}")
 expect_fail2("math n7 dimension"
-  "synsat_synth_c: mathematical certificates need 0 to 6 inputs and complete table dimensions\n"
+  "synsat_synth: mathematical certificates need 0 to 6 inputs and complete table dimensions\n"
   --n 7 --table-file "${math_t7}" --bound-only --math-certificate "${work}/t7.mathcert")
 expect_fail2("math n7 dimension db"
-  "synsat_synth_c: mathematical certificates need 0 to 6 inputs and complete table dimensions\n"
+  "synsat_synth: mathematical certificates need 0 to 6 inputs and complete table dimensions\n"
   --n 7 --table-file "${math_t7}" --bound-only --math-certificate-db "${work}/mathdb7")
 # DB path that is a regular file: store cannot create the directory.
 set(math_dbfile "${work}/mathdbfile")
 file(WRITE "${math_dbfile}" "x\n")
 expect_fail2("math db is a file"
-  "synsat_synth_c: cannot create mathematical certificate directory\n"
+  "synsat_synth: cannot create mathematical certificate directory\n"
   --n 2 --tt 8 --bound-only --math-certificate-db "${math_dbfile}")
 message(STATUS "math refusals: ok")
 
 # --- refusal table (exact stderr, exit 2, no stdout) ---
 expect_fail2("native cardinality refused"
-  "synsat_synth_c: --cardinality native is not implemented in this build: cfull has no native at-most-one constraint (refusing rather than silently falling back to pairwise)\n"
+  "synsat_synth: --cardinality native is not implemented in this build: cfull has no native at-most-one constraint (refusing rather than silently falling back to pairwise)\n"
   --n 2 --tt 8 --start 1 --max 1 --cardinality native)
 # Phase 11 explicit cube split (static partition, non-proof): accepted
 # with verdict/optimality pinned; SAT witness identity and solver
@@ -1004,34 +1004,34 @@ if(NOT _cubes_k5_d1 MATCHES "\"cubes_solved\":28,")
 endif()
 message(STATUS "cubes accepted: ok")
 expect_fail2("cubes proof refused"
-  "synsat_synth_c: --cubes with a positive worker count is not implemented with proof output in this build (cube proof packages are Phase 11b)\n"
+  "synsat_synth: --cubes with a positive worker count is not implemented with proof output in this build (cube proof packages are Phase 11b)\n"
   --n 2 --tt 8 --start 1 --max 1 --cubes 4 --proof-prefix "${work}/cp")
 expect_fail2("cube-lrup with cubes refused"
-  "synsat_synth_c: --cubes with a positive worker count is not implemented with proof output in this build (cube proof packages are Phase 11b)\n"
+  "synsat_synth: --cubes with a positive worker count is not implemented with proof output in this build (cube proof packages are Phase 11b)\n"
   --n 2 --tt 8 --start 1 --max 1 --cubes 4 --cube-lrup)
 expect_fail2("cubes trace refused"
-  "synsat_synth_c: the cube split does not record the CEGAR CNF trace\n"
+  "synsat_synth: the cube split does not record the CEGAR CNF trace\n"
   --n 2 --tt 8 --start 1 --max 1 --cubes 4 --trace-cnf "${work}/ct")
 expect_fail2("portfolio refused"
-  "synsat_synth_c: --portfolio with more than one worker is not implemented in this build (parallel search is Phase 11)\n"
+  "synsat_synth: --portfolio with more than one worker is not implemented in this build (parallel search is Phase 11)\n"
   --n 2 --tt 8 --start 1 --max 1 --portfolio 4 --cubes 0)
 expect_fail2("auto refused"
-  "synsat_synth_c: --auto is not implemented in this build (Levin auto mode is Phase 11/12)\n"
+  "synsat_synth: --auto is not implemented in this build (Levin auto mode is Phase 11/12)\n"
   --n 2 --tt 8 --start 1 --max 1 --auto)
 expect_fail2("auto-conflicts refused"
-  "synsat_synth_c: --auto-conflicts is not implemented in this build (Levin auto mode is Phase 11/12)\n"
+  "synsat_synth: --auto-conflicts is not implemented in this build (Levin auto mode is Phase 11/12)\n"
   --n 2 --tt 8 --start 1 --max 1 --auto-conflicts 100)
 expect_fail2("multi-output late refused"
-  "synsat_synth_c: unknown option: --multi-output\n"
+  "synsat_synth: unknown option: --multi-output\n"
   --n 2 --multi-output --target 6 --max 3)
 expect_fail2("fence refused"
-  "synsat_synth_c: --fence-topology is not implemented in this build (parallel search is Phase 11)\n"
+  "synsat_synth: --fence-topology is not implemented in this build (parallel search is Phase 11)\n"
   --n 2 --tt 8 --start 1 --max 1 --fence-topology)
 expect_fail2("inprocess refused"
-  "synsat_synth_c: --inprocess is not implemented in this build (inprocessing is Phase 9)\n"
+  "synsat_synth: --inprocess is not implemented in this build (inprocessing is Phase 9)\n"
   --n 2 --tt 8 --start 1 --max 1 --inprocess)
 expect_fail2("unknown option"
-  "synsat_synth_c: unknown option: --frobnicate\n"
+  "synsat_synth: unknown option: --frobnicate\n"
   --frobnicate)
 
 # --- Phase 12 census slice: SD0 decision census + SOB env knobs ---
@@ -1118,13 +1118,13 @@ message(STATUS "sob arm 0/prefix: ok")
 execute_process(COMMAND "${CMAKE_COMMAND}" -E env SYNSAT_SOB_ARM=5 "${EXE}" ${_census_args}
                 RESULT_VARIABLE _rc OUTPUT_VARIABLE _out ERROR_VARIABLE _err)
 if(NOT _rc EQUAL 2 OR NOT _out STREQUAL ""
-   OR NOT _err STREQUAL "synsat_synth_c: SOB arm must be in [0,3]\n")
+   OR NOT _err STREQUAL "synsat_synth: SOB arm must be in [0,3]\n")
   message(FATAL_ERROR "sob arm 5 refusal wrong: rc=${_rc} out=[${_out}] err=[${_err}]")
 endif()
 execute_process(COMMAND "${CMAKE_COMMAND}" -E env SYNSAT_SOB_ARM=abc "${EXE}" ${_census_args}
                 RESULT_VARIABLE _rc OUTPUT_VARIABLE _out ERROR_VARIABLE _err)
 if(NOT _rc EQUAL 2 OR NOT _out STREQUAL ""
-   OR NOT _err STREQUAL "synsat_synth_c: SYNSAT_SOB_ARM must be an integer in [0,3]\n")
+   OR NOT _err STREQUAL "synsat_synth: SYNSAT_SOB_ARM must be an integer in [0,3]\n")
   message(FATAL_ERROR "sob arm abc refusal wrong: rc=${_rc} out=[${_out}] err=[${_err}]")
 endif()
 message(STATUS "sob refusals: ok")

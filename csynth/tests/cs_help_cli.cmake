@@ -1,4 +1,4 @@
-# cs_help_cli.cmake - synsat_synth_c --help byte-parity (SYN-12B).
+# cs_help_cli.cmake - synsat_synth --help byte-parity (SYN-12B).
 #
 # Golden: tests/help_golden.txt is the stderr text of a fresh C++
 # synsat_synth --help oracle (synthesis_help_text() assembled from the
@@ -6,12 +6,7 @@
 # "synsat_synth".
 #
 # Normalization applied here (and ONLY this):
-#   1. Program-name token: the C executable prints "synsat_synth_c"
-#      (kProg) where the C++ oracle prints "synsat_synth" - twice in
-#      the help text (the usage line and the multi-output synopsis
-#      line). Actual output has "synsat_synth_c" replaced by
-#      "synsat_synth" before comparison. Every other byte must match.
-#   2. Line endings: CRLF is folded to LF on both sides. Both tools
+#   Line endings: CRLF is folded to LF on both sides. Both tools
 #      write help with '\n' through the platform stderr text mode
 #      (CRLF on Windows, LF on Linux); the golden is stored LF.
 #
@@ -21,9 +16,8 @@
 #   exit 0. Missing required arguments -> same help text on stderr,
 #   empty stdout, exit 2. --multi-output --help is NOT help: the
 #   sub-parser consumes it as an option name (exit 2, unchanged).
-#   --version is rejected by the C++ oracle ("unknown option", exit
-#   2); the C build keeps its C-only --version (exit 0) as a
-#   documented divergence, pinned below.
+#   --version prints "synsat_synth version 0.10.0" (exit 0), pinned
+#   below (13A3: progname token unified; no normalization needed).
 if(NOT DEFINED EXE OR NOT DEFINED HELP_GOLDEN)
   message(FATAL_ERROR "cs_help_cli: EXE and HELP_GOLDEN required")
 endif()
@@ -35,7 +29,6 @@ string(REPLACE "\r" "\n" _golden "${_golden}")
 function(normalize_help text out_var)
   string(REPLACE "\r\n" "\n" _t "${text}")
   string(REPLACE "\r" "\n" _t "${_t}")
-  string(REPLACE "synsat_synth_c" "synsat_synth" _t "${_t}")
   set(${out_var} "${_t}" PARENT_SCOPE)
 endfunction()
 
@@ -52,7 +45,7 @@ function(check_help label expected_rc)
     message(FATAL_ERROR "${label}: stdout not empty: [${_out}]")
   endif()
   if(NOT _err_norm STREQUAL _golden)
-    message(FATAL_ERROR "${label}: stderr != help_golden.txt (modulo synsat_synth_c->synsat_synth and CRLF->LF):\n--- got ---\n${_err_norm}\n--- golden ---\n${_golden}")
+    message(FATAL_ERROR "${label}: stderr != help_golden.txt (modulo CRLF->LF):\n--- got ---\n${_err_norm}\n--- golden ---\n${_golden}")
   endif()
   message(STATUS "${label}: ok (exit ${_rc}, stderr byte-parity modulo progname)")
 endfunction()
@@ -87,16 +80,14 @@ function(check_exact label expected_rc expected_out expected_err)
 endfunction()
 
 check_exact(multi_help_missing_value 2 ""
-  "synsat_synth_c: missing value for --help\n"
+  "synsat_synth: missing value for --help\n"
   --multi-output --help)
 check_exact(multi_help_with_value 2 ""
-  "synsat_synth_c: unsupported multi-output option: --help x\n"
+  "synsat_synth: unsupported multi-output option: --help x\n"
   --multi-output --help x)
 
-# --version divergence (documented): C++ oracle rejects it
-# ("synsat_synth: unknown option: --version", exit 2, stderr); the C
-# build keeps its pre-SYN-12B C-only behavior.
-check_exact(version_c_only 0 "synsat_synth_c version 0.10.0\n" ""
+# --version (13A3): prints "synsat_synth version 0.10.0", exit 0.
+check_exact(version_c_only 0 "synsat_synth version 0.10.0\n" ""
   --version)
 
 message(STATUS "cs_help_cli: all cases passed")

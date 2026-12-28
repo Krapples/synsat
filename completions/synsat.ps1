@@ -5,7 +5,7 @@
 #   . .\completions\synsat.ps1
 # (add that line to $PROFILE to make it permanent).
 #
-# Flag list mechanically extracted from cdcl/synsat_options.hpp (kept in
+# Flag list mechanically extracted from cfull/cf_registry.h (kept in
 # sync by tests/check_flag_parity.py):
 # 93 flags (32 take a value, 61 are boolean), plus the --stats=json alias.
 # The --file/--out-file spellings are arguments of the external satsuma

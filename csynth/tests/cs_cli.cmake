@@ -1,4 +1,4 @@
-# cs_cli.cmake - synsat_synth_c solver-free subset checks against the
+# cs_cli.cmake - synsat_synth solver-free subset checks against the
 # recorded C++ synsat_synth oracle output (exact stdout/stderr/exit codes).
 if(NOT DEFINED EXE OR NOT DEFINED SOURCE_DIR)
   message(FATAL_ERROR "cs_cli: EXE and SOURCE_DIR required")
@@ -86,7 +86,7 @@ execute_process(COMMAND "${EXE}" --help
 if(NOT _rc EQUAL 0 OR NOT _out STREQUAL "")
   message(FATAL_ERROR "help: exit ${_rc} stdout [${_out}]")
 endif()
-foreach(_needle "usage: synsat_synth_c" "--bound-only" "--construct-only" "--aiger-out" "--witness-cache" "--trust-archived-bounds")
+foreach(_needle "usage: synsat_synth" "--bound-only" "--construct-only" "--aiger-out" "--witness-cache" "--trust-archived-bounds")
   string(FIND "${_err}" "${_needle}" _pos)
   if(_pos EQUAL -1)
     message(FATAL_ERROR "help: stderr missing '${_needle}': ${_err}")
@@ -96,7 +96,7 @@ message(STATUS "help: ok")
 
 # 10. --version (new in the C subset; the C++ tool rejects it).
 check_case(version 0
-  [=[synsat_synth_c version 0.10.0
+  [=[synsat_synth version 0.10.0
 ]=]
   ""
   --version)
@@ -111,11 +111,11 @@ check_case(multi_xor2 0
   ""
   --multi-output --n 2 --target 6 --max 3)
 check_case(late_multi_unknown 2 ""
-  [=[synsat_synth_c: unknown option: --multi-output
+  [=[synsat_synth: unknown option: --multi-output
 ]=]
   --n 2 --multi-output --target 6 --max 3)
 check_case(unsupported_unknown 2 ""
-  [=[synsat_synth_c: unknown option: --frobnicate
+  [=[synsat_synth: unknown option: --frobnicate
 ]=]
   --frobnicate)
 execute_process(COMMAND "${EXE}" --n 2 --tt 6 --max 3
@@ -123,7 +123,7 @@ execute_process(COMMAND "${EXE}" --n 2 --tt 6 --max 3
 if(NOT _rc EQUAL 2 OR NOT _out STREQUAL "")
   message(FATAL_ERROR "search_missing_start: exit ${_rc} stdout [${_out}]")
 endif()
-string(FIND "${_err}" "usage: synsat_synth_c" _pos)
+string(FIND "${_err}" "usage: synsat_synth" _pos)
 if(_pos EQUAL -1)
   message(FATAL_ERROR "search_missing_start: expected usage on stderr, got [${_err}]")
 endif()
@@ -136,7 +136,7 @@ execute_process(COMMAND "${EXE}" --n 2 --tt 6 --construct-only
 if(NOT _rc EQUAL 2 OR NOT _out STREQUAL "")
   message(FATAL_ERROR "construct_missing_max: exit ${_rc} stdout [${_out}]")
 endif()
-string(FIND "${_err}" "usage: synsat_synth_c" _pos)
+string(FIND "${_err}" "usage: synsat_synth" _pos)
 if(_pos EQUAL -1)
   message(FATAL_ERROR "construct_missing_max: expected usage on stderr, got [${_err}]")
 endif()
@@ -144,7 +144,7 @@ message(STATUS "construct_missing_max: ok")
 
 # 13. Out-of-range truth bits rejected like the C++ CLI.
 check_case(bad_tt_bits 2 ""
-  [=[synsat_synth_c: truth table has bits outside its 2^n rows
+  [=[synsat_synth: truth table has bits outside its 2^n rows
 ]=]
   --n 2 --tt ff --bound-only)
 
@@ -152,7 +152,7 @@ check_case(bad_tt_bits 2 ""
 set(_bad_table "${CMAKE_CURRENT_BINARY_DIR}/cs_bad.table")
 file(WRITE "${_bad_table}" "0 0\n1\n")
 check_case(bad_table_dangling 2 ""
-  "synsat_synth_c: malformed --table-file ${_bad_table}: row 1 has no value\n"
+  "synsat_synth: malformed --table-file ${_bad_table}: row 1 has no value\n"
   --n 2 --table-file "${_bad_table}" --bound-only)
 
 # 15. --aiger-out on construct-only: binary-mode file, parsed content

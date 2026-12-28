@@ -1,5 +1,5 @@
 # cfull build: standalone (cmake -S cfull -B build-cfull) or via the root
-# build's add_subdirectory(cfull) (SYNSAT_CFULL, default ON). The project()
+# build's add_subdirectory(cfull) (unconditional since 13A3). The project()
 # call is standalone-only so inclusion from the root synsat project does
 # not shadow PROJECT_NAME/PROJECT_VERSION in this directory scope. The
 # source-dir comparison is the CMake 3.20-compatible guard (no
@@ -103,7 +103,7 @@ add_library(cfull_lib STATIC
   # provides the cf_cnf_* link symbols it needs) and cf_lrup.c
   # with every exported symbol renamed (cf_xgchk_*) so this copy
   # can never collide with csynth's directly-compiled cf_lrup.c in
-  # the root synsat_synth_c binary, which links cfull_lib.
+  # the root synsat_synth binary, which links cfull_lib.
   ../cfcert/cf_lrup.c
   ../cfcert/cf_gf2dep.c
   # Phase 11B kissat-proof lane verification: DRUP checker copy bound
@@ -125,9 +125,8 @@ set_source_files_properties(../cfcert/cf_cube.c PROPERTIES
   COMPILE_DEFINITIONS "cf_lrup_result_init=cf_xgchk_lrup_result_init;cf_check_lrup_steps_source=cf_xgchk_check_lrup_steps_source")
 target_include_directories(cfull_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_include_directories(cfull_lib PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../cfcert)
-# Native .xz input (Phase 3 PLT, plan R5): SYNSAT_WITH_XZ retargeted from
-# synsat_core to cfull_lib (the C++ core also keeps its link until the
-# deletion phase; both link liblzma when ON). In the root build the root
+# Native .xz input (Phase 3 PLT, plan R5): SYNSAT_WITH_XZ retargeted to
+# cfull_lib (the former C++ core is deleted). In the root build the root
 # CMakeLists XZ block already ran find_package(LibLZMA) before this
 # add_subdirectory, so only the define/link land here; in a standalone
 # cfull build the find happens here. The option is declared in the root
@@ -153,13 +152,13 @@ if(NOT MSVC)
   target_link_libraries(cfull_lib PUBLIC m)
 endif()
 # Phase 11 threading shim (cf_thread.c): Threads::Threads PUBLIC so
-# every cfull_lib consumer (synsat_cfull, the tests, standalone
+# every cfull_lib consumer (synsat, the tests, standalone
 # embedders) links pthread where needed. The root build already ran
-# find_package(Threads REQUIRED) for synsat_core before this
+# find_package(Threads REQUIRED) in the root build before this
 # add_subdirectory, so the find is guarded on target existence; a
 # standalone `cmake -S cfull` performs it here. On Windows the
 # imported target is a no-op link-wise (the CRT provides the thread
-# primitives _beginthreadex uses), matching the root synsat_core
+# primitives _beginthreadex uses), matching the former root C++ core
 # linkage.
 if(NOT TARGET Threads::Threads)
   find_package(Threads REQUIRED)
@@ -201,15 +200,15 @@ endif()
 # `cmake -S cfull` keeps working: the sources are the sibling
 # ../cfcert/ files, exactly like the cfull_lib entries above, in
 # both build modes.
-add_executable(synsat_cfull cf_main.c
+add_executable(synsat cf_main.c
   ../cfcert/cf_check_proof.c
   # cf_drup.c is no longer compiled here: Phase 11B moved the DRUP
   # checker into cfull_lib as the cf_compdrup_* renamed copy (above),
   # and this target binds to it via the definitions below, exactly
   # like the cf_xgchk_* LRUP copy.
 )
-target_include_directories(synsat_cfull PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../cfcert)
-target_compile_definitions(synsat_cfull PRIVATE
+target_include_directories(synsat PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../cfcert)
+target_compile_definitions(synsat PRIVATE
   cf_cancel_flag_init=cf_xgchk_cancel_flag_init
   cf_cancel_set=cf_xgchk_cancel_set
   cf_cancel_is_set=cf_xgchk_cancel_is_set
@@ -224,7 +223,7 @@ target_compile_definitions(synsat_cfull PRIVATE
   cf_check_lrup_steps_source=cf_xgchk_check_lrup_steps_source
   cf_check_drup=cf_compdrup_check_drup
   cf_drup_result_init=cf_compdrup_result_init)
-target_link_libraries(synsat_cfull PRIVATE cfull_lib)
+target_link_libraries(synsat PRIVATE cfull_lib)
 # Real --version (Phase 2b): mirror the root C++ synsat target's defines
 # (root CMakeLists.txt SYNSAT_PROJECT_VERSION/SYNSAT_GIT_HASH/
 # SYNSAT_BUILD_TYPE). In the root build PROJECT_VERSION is the root
@@ -260,7 +259,7 @@ if(CMAKE_BUILD_TYPE)
 else()
   set(_cfull_build_type "$<CONFIG>")
 endif()
-target_compile_definitions(synsat_cfull PRIVATE
+target_compile_definitions(synsat PRIVATE
   SYNSAT_PROJECT_VERSION=\"${_cfull_project_version}\"
   SYNSAT_GIT_HASH=\"${_cfull_git_hash}\"
   SYNSAT_BUILD_TYPE=\"${_cfull_build_type}\")
@@ -270,28 +269,19 @@ target_compile_definitions(synsat_cfull PRIVATE
 # no-op link-wise. MSVC/clang-cl keep the _beginthreadex path, untouched.
 if(NOT MSVC)
   find_package(Threads REQUIRED)
-  target_link_libraries(synsat_cfull PRIVATE Threads::Threads)
+  target_link_libraries(synsat PRIVATE Threads::Threads)
 endif()
-# Output name: the C solver IS synsat by default (root build with
-# SYNSAT_CPP_SOLVER OFF, or a standalone cfull build where the option is
-# undefined). Only when the legacy C++ solver is built as synsat_cpp
-# (SYNSAT_CPP_SOLVER=ON) does this executable keep its internal name
-# synsat_cfull.exe. The target name itself stays synsat_cfull.
-if(SYNSAT_CPP_SOLVER)
-  set(_cfull_output_name synsat_cfull)
-else()
-  set(_cfull_output_name synsat)
-endif()
-set_target_properties(synsat_cfull PROPERTIES
-  OUTPUT_NAME ${_cfull_output_name}
+# 13A3: the C solver target is synsat (canonical name in both root and
+# standalone builds; the legacy C++ solver is deleted).
+set_target_properties(synsat PROPERTIES
   INTERPROCEDURAL_OPTIMIZATION ${CFULL_INTERPROCEDURAL_OPTIMIZATION}
 )
 
 # --- satsuma/kissat helper packaging (Phase 10b move) ---
-# These blocks lived in the root CMakeLists.txt attached to the legacy
-# C++ synsat target (inside SYNSAT_CPP_SOLVER). They now attach to this
-# directory's synsat_cfull target: add_custom_command(TARGET ...) must
-# run in the directory that created the target, and synsat_cfull is
+# These blocks lived in the root CMakeLists.txt attached to the former
+# C++ synsat target. They now attach to this
+# directory's synsat target: add_custom_command(TARGET ...) must
+# run in the directory that created the target, and synsat is
 # created here (a root-scope attach is a configure error). Resolution,
 # warnings and copy destinations are otherwise unchanged from the
 # original blocks: SYNSAT_SATSUMA_EXE/SYNSAT_KISSAT_EXE cache vars
@@ -352,10 +342,10 @@ if(_cfull_satsuma_resolved)
       "${_cfull_satsuma_sha256}, satsuma 1.4 MIT, see THIRD_PARTY_NOTICES.md) "
       "is already beside synsat; not copying onto itself.")
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../THIRD_PARTY_NOTICES.md")
-      add_custom_command(TARGET synsat_cfull POST_BUILD
+      add_custom_command(TARGET synsat POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
                 "${CMAKE_CURRENT_SOURCE_DIR}/../THIRD_PARTY_NOTICES.md"
-                "$<TARGET_FILE_DIR:synsat_cfull>/THIRD_PARTY_NOTICES.md"
+                "$<TARGET_FILE_DIR:synsat>/THIRD_PARTY_NOTICES.md"
         COMMENT "Packaging third-party notices beside synsat (MIT helpers: satsuma)"
         VERBATIM)
     endif()
@@ -366,20 +356,20 @@ if(_cfull_satsuma_resolved)
       "beside synsat as ${_cfull_satsuma_name}; "
       "set SYNSAT_SATSUMA_EXE explicitly or clear it to change this.")
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../THIRD_PARTY_NOTICES.md")
-      add_custom_command(TARGET synsat_cfull POST_BUILD
+      add_custom_command(TARGET synsat POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
                 "${_cfull_satsuma_resolved}"
-                "$<TARGET_FILE_DIR:synsat_cfull>/${_cfull_satsuma_name}"
+                "$<TARGET_FILE_DIR:synsat>/${_cfull_satsuma_name}"
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
                 "${CMAKE_CURRENT_SOURCE_DIR}/../THIRD_PARTY_NOTICES.md"
-                "$<TARGET_FILE_DIR:synsat_cfull>/THIRD_PARTY_NOTICES.md"
+                "$<TARGET_FILE_DIR:synsat>/THIRD_PARTY_NOTICES.md"
         COMMENT "Packaging satsuma beside synsat: ${_cfull_satsuma_resolved} (sha256 ${_cfull_satsuma_sha256}), MIT notices in THIRD_PARTY_NOTICES.md"
         VERBATIM)
     else()
-      add_custom_command(TARGET synsat_cfull POST_BUILD
+      add_custom_command(TARGET synsat POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
                 "${_cfull_satsuma_resolved}"
-                "$<TARGET_FILE_DIR:synsat_cfull>/${_cfull_satsuma_name}"
+                "$<TARGET_FILE_DIR:synsat>/${_cfull_satsuma_name}"
         COMMENT "Packaging satsuma beside synsat: ${_cfull_satsuma_resolved} (sha256 ${_cfull_satsuma_sha256})"
         VERBATIM)
     endif()
@@ -436,10 +426,10 @@ if(_cfull_kissat_resolved)
       "${_cfull_kissat_sha256}, kissat 4.0.4 MIT, see THIRD_PARTY_NOTICES.md) "
       "is already beside synsat; not copying onto itself.")
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../THIRD_PARTY_NOTICES.md")
-      add_custom_command(TARGET synsat_cfull POST_BUILD
+      add_custom_command(TARGET synsat POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
                 "${CMAKE_CURRENT_SOURCE_DIR}/../THIRD_PARTY_NOTICES.md"
-                "$<TARGET_FILE_DIR:synsat_cfull>/THIRD_PARTY_NOTICES.md"
+                "$<TARGET_FILE_DIR:synsat>/THIRD_PARTY_NOTICES.md"
         COMMENT "Packaging third-party notices beside synsat (MIT helpers: kissat)"
         VERBATIM)
     endif()
@@ -450,20 +440,20 @@ if(_cfull_kissat_resolved)
       "beside synsat as ${_cfull_kissat_name}; "
       "set SYNSAT_KISSAT_EXE explicitly or clear it to change this.")
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../THIRD_PARTY_NOTICES.md")
-      add_custom_command(TARGET synsat_cfull POST_BUILD
+      add_custom_command(TARGET synsat POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
                 "${_cfull_kissat_resolved}"
-                "$<TARGET_FILE_DIR:synsat_cfull>/${_cfull_kissat_name}"
+                "$<TARGET_FILE_DIR:synsat>/${_cfull_kissat_name}"
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
                 "${CMAKE_CURRENT_SOURCE_DIR}/../THIRD_PARTY_NOTICES.md"
-                "$<TARGET_FILE_DIR:synsat_cfull>/THIRD_PARTY_NOTICES.md"
+                "$<TARGET_FILE_DIR:synsat>/THIRD_PARTY_NOTICES.md"
         COMMENT "Packaging kissat beside synsat: ${_cfull_kissat_resolved} (sha256 ${_cfull_kissat_sha256}), MIT notices in THIRD_PARTY_NOTICES.md"
         VERBATIM)
     else()
-      add_custom_command(TARGET synsat_cfull POST_BUILD
+      add_custom_command(TARGET synsat POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
                 "${_cfull_kissat_resolved}"
-                "$<TARGET_FILE_DIR:synsat_cfull>/${_cfull_kissat_name}"
+                "$<TARGET_FILE_DIR:synsat>/${_cfull_kissat_name}"
         COMMENT "Packaging kissat beside synsat: ${_cfull_kissat_resolved} (sha256 ${_cfull_kissat_sha256})"
         VERBATIM)
     endif()
@@ -519,7 +509,7 @@ if(BUILD_TESTING)
   )
   add_test(NAME test_cf_memory_info COMMAND test_cf_memory_info)
   # Phase 3 external process primitives (transliterated from
-  # cdcl/external_process.{cpp,hpp}) plus the cf_resolve_helper_path
+  # the former external_process C++ module) plus the cf_resolve_helper_path
   # library move. cf_external_child is a tiny portable helper program
   # (echo/exit/sleep/big/grandchild modes) spawned by the test; the
   # test locates it through this compile definition.
@@ -546,7 +536,7 @@ if(BUILD_TESTING)
   # output parser). The fake helper child (mode via CF_FAKE_*_MODE
   # env) makes every case deterministic without a real satsuma/kissat
   # binary; the CLI spec (external_modes_cli.cmake) drives the same
-  # fake through synsat_cfull.
+  # fake through synsat.
   add_executable(cf_fake_helper_child tests/cf_fake_helper_child.c)
   set_target_properties(cf_fake_helper_child PROPERTIES
     INTERPROCEDURAL_OPTIMIZATION OFF
@@ -576,12 +566,12 @@ if(BUILD_TESTING)
   add_test(NAME test_cf_kissat_wrapper COMMAND test_cf_kissat_wrapper)
   set_tests_properties(test_cf_kissat_wrapper PROPERTIES TIMEOUT 120)
   # CLI spec for --symmetry/--dump-transformed-cnf/--kissat-wrapper
-  # against synsat_cfull + the fake helper. The LRUP checker sub-case
+  # against synsat + the fake helper. The LRUP checker sub-case
   # runs only in the root build (lrup_check lives in cfcert/).
   if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
     add_test(NAME test_cf_external_modes_cli
       COMMAND ${CMAKE_COMMAND}
-              -DEXE=$<TARGET_FILE:synsat_cfull>
+              -DEXE=$<TARGET_FILE:synsat>
               -DFAKE_HELPER=$<TARGET_FILE:cf_fake_helper_child>
               -DLRUP_CHECK=$<TARGET_FILE:lrup_check>
               -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}
@@ -589,7 +579,7 @@ if(BUILD_TESTING)
   else()
     add_test(NAME test_cf_external_modes_cli
       COMMAND ${CMAKE_COMMAND}
-              -DEXE=$<TARGET_FILE:synsat_cfull>
+              -DEXE=$<TARGET_FILE:synsat>
               -DFAKE_HELPER=$<TARGET_FILE:cf_fake_helper_child>
               -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}
               -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/external_modes_cli.cmake)
@@ -654,7 +644,7 @@ if(BUILD_TESTING)
   )
   add_test(NAME test_cf_xor_gauss COMMAND test_cf_xor_gauss)
   # Phase 9 LP-guide simplex + template extraction (intent ported
-  # from cdcl/lp_guide.{cpp,hpp}; upstream has no dedicated C++
+  # from the former lp_guide C++ module; upstream has no dedicated C++
   # test_lp_guide target -- hand optima, brute-force verdict
   # agreement under LP phases, env parse, caps).
   add_executable(test_cf_lp_guide tests/test_cf_lp_guide.c)
@@ -691,7 +681,7 @@ if(BUILD_TESTING)
   if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
     add_test(NAME test_cf_proof_cli
       COMMAND ${CMAKE_COMMAND}
-              -DEXE=$<TARGET_FILE:synsat_cfull>
+              -DEXE=$<TARGET_FILE:synsat>
               -DDRUP_CHECK=$<TARGET_FILE:drup_check>
               -DLRUP_CHECK=$<TARGET_FILE:lrup_check>
               -DPHP_CNF=${CMAKE_CURRENT_SOURCE_DIR}/../tests/data/lrat_isa/php65.cnf
@@ -700,7 +690,7 @@ if(BUILD_TESTING)
     set_tests_properties(test_cf_proof_cli PROPERTIES TIMEOUT 120)
   endif()
   # Phase 12 --check-proof dispatch unit test: same direct-TU +
-  # cf_xgchk_* renaming linkage as the synsat_cfull exe (above), so
+  # cf_xgchk_* renaming linkage as the synsat exe (above), so
   # the dispatch binds to cfull_lib's renamed cf_lrup.c copy and
   # its cf_farkas.c copy. Works in both build modes.
   add_executable(test_cf_check_proof
@@ -731,11 +721,11 @@ if(BUILD_TESTING)
   add_test(NAME test_cf_check_proof COMMAND test_cf_check_proof)
   # Phase 12 CLI spec: --check-proof standalone JSON verdicts +
   # --certified/--require-proof recording/fence/demote-free cases
-  # against synsat_cfull. Works in both build modes (the dispatch
+  # against synsat. Works in both build modes (the dispatch
   # TUs are compiled into the exe either way).
   add_test(NAME test_cf_check_proof_cli
     COMMAND ${CMAKE_COMMAND}
-            -DEXE=$<TARGET_FILE:synsat_cfull>
+            -DEXE=$<TARGET_FILE:synsat>
             -DPHP_CNF=${CMAKE_CURRENT_SOURCE_DIR}/../tests/data/lrat_isa/php65.cnf
             -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}
             -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_proof_cli.cmake)
@@ -790,7 +780,7 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME test_cf_cube_sharing_cli
       COMMAND ${CMAKE_COMMAND}
-              -DEXE=$<TARGET_FILE:synsat_cfull>
+              -DEXE=$<TARGET_FILE:synsat>
               -DCUBE_CHECK=$<TARGET_FILE:cube_certificate>
               ${_cf_cube_sharing_lrat_arg}
               -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}

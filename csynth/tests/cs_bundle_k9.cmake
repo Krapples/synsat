@@ -1,5 +1,5 @@
 # cs_bundle_k9.cmake - Phase 7 parity gate (plan 3.7), C executable:
-#   synsat_synth_c --n 4 --table-file parity4.table --start 9 --max 9
+#   synsat_synth --n 4 --table-file parity4.table --start 9 --max 9
 #     --no-cegar --cubes 0 --seed 0 --aiger-out <out>.aag
 # must report SAT steps 9 with variables 1205 / clauses 29398; the witness
 # and the .aag must evaluate to PARITY4 on all 16 rows (independent cmake

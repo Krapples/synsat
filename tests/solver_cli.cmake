@@ -615,7 +615,7 @@ if(NOT status STREQUAL "0" OR NOT output MATCHES "(^|\n)feature_transform=false(
 endif()
 endif()
 if(cli_section STREQUAL "" OR cli_section STREQUAL "verdict")
-# Typed-verdict provenance matrix (cdcl/main.cpp Verdict +
+# Typed-verdict provenance matrix (the former C++ main.cpp Verdict +
 # derive_trust_tier): for every flag combination below the verdict must
 # be solved (exit 10/20), --stats-json must carry trust_tier plus the
 # formula_id_original/formula_id_solved/transform_applied keys, and the
@@ -625,7 +625,7 @@ if(cli_section STREQUAL "" OR cli_section STREQUAL "verdict")
 # these tiny instances; transform_applied must be true exactly for the
 # sequential feature/binary cases (and, when satsuma is present beside
 # the solver, the --symmetry case checked separately below). The two
-# golden ids pin the canonical serialization in cdcl/formula_id.hpp
+# golden ids pin the canonical serialization (the former formula_id.hpp)
 # (computed independently with Python hashlib): the plain streaming
 # route, the competitive/cube materialized-vector routes, and the
 # transform routes must all agree on ids for the same formula.

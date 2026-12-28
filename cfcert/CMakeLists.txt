@@ -1,6 +1,6 @@
 # cfcert build: standalone (cmake -S cfcert -B build-cfcert) or via the
 # root build's add_subdirectory(cfcert) next to add_subdirectory(cfull)
-# under SYNSAT_CFULL (default ON). The project() call is standalone-only
+# unconditionally. The project() call is standalone-only
 # so inclusion from the root synsat project does not shadow
 # PROJECT_NAME/PROJECT_VERSION in this directory scope, mirroring
 # cfull/CMakeLists.txt.
@@ -32,7 +32,7 @@ endif()
 # directly instead (the cf_dimacs direct-source precedent), so it
 # never requires a full cfull_lib build. Either way exactly one
 # cfp_* definition reaches each final binary. IPO stays OFF, as for
-# synsat_certificates, so these objects are never thinLTO bitcode.
+# the former C++ certificates lib, so these objects are never thinLTO bitcode.
 add_library(cfcert_lib STATIC
   cf_cnf.c
   cf_util.c

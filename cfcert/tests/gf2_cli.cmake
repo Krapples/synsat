@@ -1,5 +1,5 @@
 # gf2_cli.cmake - CLI parity for gf2_dep_check against the C++
-# gf2_dep_check oracle (certificates/gf2_dep_check_main.cpp): exact
+# gf2_dep_check oracle (the former C++ gf2_dep_check_main.cpp): exact
 # JSON stdout (the GF2 JSON has no seconds field), exit codes keyed
 # on `ok` (0 ok / 1 fail / 2 usage).
 if(NOT EXE)

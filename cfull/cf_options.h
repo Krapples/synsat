@@ -53,6 +53,7 @@ typedef struct {
   uint64_t first_mode_phase_conflicts; /* 0: solver default 1000 (setter not called) */
   int rephase_kissat;                  /* Kissat B,W,I,B,W,O rephasing (P1b) */
   int clause_subsumption;              /* reject add_clause when subsumed (P3) */
+  int synthesis_branching;             /* --synthesis-branching (13A3-6a) */
   int binary_implication_simplification; /* solve-start binary simplification */
   uint64_t seed;                       /* 0: legacy unseeded path (P3 seeded) */
   uint64_t cold_restart_interval;      /* conflicts; 0 = off */
@@ -94,6 +95,7 @@ static inline CfOptions cf_options_library_default(void) {
   o.first_mode_phase_conflicts = 0;
   o.rephase_kissat = 0;
   o.clause_subsumption = 0;
+  o.synthesis_branching = 0;
   o.binary_implication_simplification = 0;
   o.seed = 0;
   o.cold_restart_interval = 0;

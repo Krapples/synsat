@@ -1,4 +1,4 @@
-# cs_multi_cli.cmake - synsat_synth_c --multi-output CLI checks
+# cs_multi_cli.cmake - synsat_synth --multi-output CLI checks
 # (Phase 8): pair-consuming sub-parser quirks, JSON field shapes and
 # order, exit-code contract (any status -> exit 0), trust tier, and
 # refusal messages mirrored from synthesis_cli.cpp run_multi_output.
@@ -114,41 +114,41 @@ expect_contains("multi quadratic flag fields" "${_o}"
 
 # --- Sub-parser quirks: --help is an option name there, exit 2 ---
 expect_fail2("multi help missing value"
-  "synsat_synth_c: missing value for --help\n"
+  "synsat_synth: missing value for --help\n"
   --multi-output --help)
 expect_fail2("multi help unsupported"
-  "synsat_synth_c: unsupported multi-output option: --help x\n"
+  "synsat_synth: unsupported multi-output option: --help x\n"
   --multi-output --help x)
 expect_fail2("multi bare"
-  "synsat_synth_c: --n must be between 0 and 6\n"
+  "synsat_synth: --n must be between 0 and 6\n"
   --multi-output)
 expect_fail2("multi missing value at end"
-  "synsat_synth_c: missing value for --n\n"
+  "synsat_synth: missing value for --n\n"
   --multi-output --n)
 expect_fail2("multi n out of range"
-  "synsat_synth_c: --n must be between 0 and 6\n"
+  "synsat_synth: --n must be between 0 and 6\n"
   --multi-output --n 7 --target 0 --max 1)
 
 # --- Proof/other-mode flags are unsupported multi-output options ---
 expect_fail2("multi proof refused"
-  "synsat_synth_c: unsupported multi-output option: --proof-prefix x\n"
+  "synsat_synth: unsupported multi-output option: --proof-prefix x\n"
   --multi-output --n 2 --target 6 --max 3 --proof-prefix x)
 expect_fail2("multi aiger refused"
-  "synsat_synth_c: unsupported multi-output option: --aiger-out x\n"
+  "synsat_synth: unsupported multi-output option: --aiger-out x\n"
   --multi-output --n 2 --target 6 --max 3 --aiger-out x)
 expect_fail2("multi component false refused"
-  "synsat_synth_c: unsupported multi-output option: --component-support-bound false\n"
+  "synsat_synth: unsupported multi-output option: --component-support-bound false\n"
   --multi-output --n 2 --target 6 --max 1 --component-support-bound false)
 expect_fail2("multi basis bogus refused"
-  "synsat_synth_c: unsupported multi-output option: --basis bogus\n"
+  "synsat_synth: unsupported multi-output option: --basis bogus\n"
   --multi-output --n 2 --target 6 --max 3 --basis bogus)
 expect_fail2("multi conflict-limit negative refused"
-  "synsat_synth_c: unsupported multi-output option: --conflict-limit -1\n"
+  "synsat_synth: unsupported multi-output option: --conflict-limit -1\n"
   --multi-output --n 2 --target 6 --max 1 --conflict-limit -1)
 # Cube splitting is single-output search only (synthesis_cli.cpp
 # run_multi_output accepts no --cubes option, Phase 11 synth slice).
 expect_fail2("multi cubes refused"
-  "synsat_synth_c: unsupported multi-output option: --cubes 4\n"
+  "synsat_synth: unsupported multi-output option: --cubes 4\n"
   --multi-output --n 2 --target 6 --max 1 --cubes 4)
 
 # --- Invalid targets/budget: exit 2 (en-dash message, ASCII-checked) ---
@@ -167,18 +167,18 @@ expect_invalid("multi negative max" --multi-output --n 2 --target 6 --max -1)
 
 # Hex parsing mirrors stoull (trailing garbage / overflow / no digits).
 expect_fail2("multi hex trailing garbage"
-  "synsat_synth_c: invalid hex integer: 6x\n"
+  "synsat_synth: invalid hex integer: 6x\n"
   --multi-output --n 2 --target 6x --max 1)
 # std::stoull/stoi what() strings are platform-specific (MSVC long
 # forms; libstdc++ just "stoull"/"stoi") - pin per platform.
 if(WIN32)
-  set(_stoull_invalid "synsat_synth_c: invalid stoull argument\n")
-  set(_stoull_range "synsat_synth_c: stoull argument out of range\n")
-  set(_stoi_invalid "synsat_synth_c: invalid stoi argument\n")
+  set(_stoull_invalid "synsat_synth: invalid stoull argument\n")
+  set(_stoull_range "synsat_synth: stoull argument out of range\n")
+  set(_stoi_invalid "synsat_synth: invalid stoi argument\n")
 else()
-  set(_stoull_invalid "synsat_synth_c: stoull\n")
-  set(_stoull_range "synsat_synth_c: stoull\n")
-  set(_stoi_invalid "synsat_synth_c: stoi\n")
+  set(_stoull_invalid "synsat_synth: stoull\n")
+  set(_stoull_range "synsat_synth: stoull\n")
+  set(_stoi_invalid "synsat_synth: stoi\n")
 endif()
 expect_fail2("multi hex no conversion" "${_stoull_invalid}"
   --multi-output --n 2 --target GG --max 1)
@@ -187,21 +187,21 @@ expect_fail2("multi hex overflow" "${_stoull_range}"
 expect_fail2("multi int no conversion" "${_stoi_invalid}"
   --multi-output --n x --target 6 --max 1)
 expect_fail2("multi hex care garbage"
-  "synsat_synth_c: invalid hex integer: 3/2\n"
+  "synsat_synth: invalid hex integer: 3/2\n"
   --multi-output --n 2 --target 6/3/2 --max 1)
 expect_fail2("multi int trailing garbage"
-  "synsat_synth_c: invalid integer: 2x\n"
+  "synsat_synth: invalid integer: 2x\n"
   --multi-output --n 2x --target 6 --max 1)
 
 # --- Main-parser positions: multi spellings are unknown options ---
 expect_fail2("late multi-output unknown"
-  "synsat_synth_c: unknown option: --multi-output\n"
+  "synsat_synth: unknown option: --multi-output\n"
   --n 2 --multi-output --target 6 --max 3)
 expect_fail2("main target unknown"
-  "synsat_synth_c: unknown option: --target\n"
+  "synsat_synth: unknown option: --target\n"
   --n 2 --target 6 --max 3)
 expect_fail2("main basis unknown"
-  "synsat_synth_c: unknown option: --basis\n"
+  "synsat_synth: unknown option: --basis\n"
   --basis counted-not)
 
 message(STATUS "cs_multi_cli: all cases passed")

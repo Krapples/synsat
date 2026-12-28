@@ -7,16 +7,14 @@ project(synsat_consumer LANGUAGES C CXX)
 find_package(synsat 0.10 CONFIG REQUIRED)
 message(STATUS "synsat_consumer: found synsat version ${synsat_VERSION}")
 
-add_executable(cpp_solver cpp_solver.cpp)
-target_compile_features(cpp_solver PRIVATE cxx_std_20)
-target_link_libraries(cpp_solver PRIVATE synsat::synsat_core)
+# 13A3: the C++ cpp_solver consumer is deleted with the C++ tree
+# (13A4 replaces it with a C cf_solver consumer).
 
 add_executable(c_api c_api.c)
 set_target_properties(c_api PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
 target_link_libraries(c_api PRIVATE synsat::synsat_core)
 
 enable_testing()
-add_test(NAME consumer_cpp_solver COMMAND cpp_solver)
 add_test(NAME consumer_c_api COMMAND c_api)
 
 # Header self-containment: one TU per installed header (public and

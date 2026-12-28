@@ -5752,6 +5752,7 @@ CfStatus cf_configure(CfSolver* s, const CfOptions* o) {
    * the sticky terminal error is set inside the rebuild, so the
    * not-yet-assigned blocking/shrinking fields are never observable
    * through a verdict.) */
+  cf_set_synthesis_branching(s, o->synthesis_branching != 0);
   if (!cf_set_clause_subsumption(s, o->clause_subsumption != 0)) return CF_OOM;
   cf_set_binary_implication_simplification(s, o->binary_implication_simplification != 0);
   s->blocking_literals = o->blocking_literals != 0;

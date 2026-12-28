@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.20)
 # GPU targets were archived out of this repo (../synsat-archive/attic/gpu,
 # sibling directory); no CUDA options remain in the default build.
 
-project(synsat VERSION 0.10.0 LANGUAGES C CXX)
+project(synsat VERSION 0.10.0 LANGUAGES C)
 
 # HM6 static MSVC runtime (/MT): PROTOTYPE-ONLY opt-in, default OFF.
 # Promotion to the MSVC-cl default was REJECTED by the owner-arranged
@@ -17,7 +17,7 @@ project(synsat VERSION 0.10.0 LANGUAGES C CXX)
 # unaffected (compiler-id guard below).
 option(SYNSAT_MSVC_STATIC_RUNTIME
   "Static MSVC runtime (/MT) for MSVC-cl builds (HM6 prototype-only opt-in; promotion rejected - see top of CMakeLists.txt)" OFF)
-if(MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL "MSVC" AND SYNSAT_MSVC_STATIC_RUNTIME
+if(MSVC AND CMAKE_C_COMPILER_ID STREQUAL "MSVC" AND SYNSAT_MSVC_STATIC_RUNTIME
    AND NOT DEFINED CMAKE_MSVC_RUNTIME_LIBRARY)
   set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded" CACHE STRING
     "MSVC runtime library (HM6 prototype-only opt-in via SYNSAT_MSVC_STATIC_RUNTIME; see top of CMakeLists.txt)")
@@ -46,29 +46,55 @@ configure_file(
 # Installed headers, flat under include/synsat/. See docs/LIBRARY_API.md
 # for the classification of every header; internal headers not listed
 # here are deliberately not installed.
+# 13A3 interim header lists (13A4 finalizes the export set): the C API
+# header is public; the C library headers are component headers.
+# csynth/cs_data.h stays internal (not installed).
 set(SYNSAT_PUBLIC_HEADER_FILES
-  "${CMAKE_CURRENT_SOURCE_DIR}/cdcl/synsat.hpp"
-  "${CMAKE_CURRENT_SOURCE_DIR}/certificates/lrup_proof.hpp"
-  "${CMAKE_CURRENT_SOURCE_DIR}/certificates/drup_check.hpp"
-  "${CMAKE_CURRENT_SOURCE_DIR}/certificates/lrup_check.hpp"
-  "${CMAKE_CURRENT_SOURCE_DIR}/certificates/lrup_binary.hpp"
-  "${CMAKE_CURRENT_SOURCE_DIR}/certificates/cube_certificate.hpp"
-  "${CMAKE_CURRENT_SOURCE_DIR}/certificates/farkas.hpp"
-  "${CMAKE_CURRENT_SOURCE_DIR}/certificates/gf2_dep_check.hpp"
-  "${CMAKE_CURRENT_SOURCE_DIR}/certificates/math_certificate.hpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/bindings/synsat_c_api.h")
 set(SYNSAT_COMPONENT_HEADER_FILES
-  "${CMAKE_CURRENT_SOURCE_DIR}/cdcl/competitive_search.hpp"
-  "${CMAKE_CURRENT_SOURCE_DIR}/cdcl/binary_factor.hpp"
-  "${CMAKE_CURRENT_SOURCE_DIR}/cdcl/cube_search.hpp"
-  "${CMAKE_CURRENT_SOURCE_DIR}/cdcl/xor_gauss.hpp"
-  "${CMAKE_CURRENT_SOURCE_DIR}/cdcl/lp_guide.hpp"
-  "${CMAKE_CURRENT_SOURCE_DIR}/synthesis/synthesis.hpp"
-  "${CMAKE_CURRENT_SOURCE_DIR}/synthesis/aiger_export.hpp"
-  "${CMAKE_CURRENT_SOURCE_DIR}/synthesis/complexity_bounds.hpp"
-  "${CMAKE_CURRENT_SOURCE_DIR}/synthesis/constructive.hpp"
-  "${CMAKE_CURRENT_SOURCE_DIR}/synthesis/multi_synthesis.hpp"
-  "${CMAKE_CURRENT_SOURCE_DIR}/certificates/math_certificate_store.hpp")
+  "${CMAKE_CURRENT_SOURCE_DIR}/cfull/cf_allocator.h"
+  "${CMAKE_CURRENT_SOURCE_DIR}/cfull/cf_binary_factor.h"
+  "${CMAKE_CURRENT_SOURCE_DIR}/cfull/cf_competitive.h"
+  "${CMAKE_CURRENT_SOURCE_DIR}/cfull/cf_cube_search.h"
+  "${CMAKE_CURRENT_SOURCE_DIR}/cfull/cf_decompress.h"
+  "${CMAKE_CURRENT_SOURCE_DIR}/cfull/cf_dimacs.h"
+  "${CMAKE_CURRENT_SOURCE_DIR}/cfull/cf_external.h"
+  "${CMAKE_CURRENT_SOURCE_DIR}/cfull/cf_feature_transform.h"
+  "${CMAKE_CURRENT_SOURCE_DIR}/cfull/cf_inprocess.h"
+  "${CMAKE_CURRENT_SOURCE_DIR}/cfull/cf_kissat_wrapper.h"
+  "${CMAKE_CURRENT_SOURCE_DIR}/cfull/cf_lp_guide.h"
+  "${CMAKE_CURRENT_SOURCE_DIR}/cfull/cf_memory_info.h"
+  "${CMAKE_CURRENT_SOURCE_DIR}/cfull/cf_mt64.h"
+  "${CMAKE_CURRENT_SOURCE_DIR}/cfull/cf_options.h"
+  "${CMAKE_CURRENT_SOURCE_DIR}/cfull/cf_propagate.h"
+  "${CMAKE_CURRENT_SOURCE_DIR}/cfull/cf_registry.h"
+  "${CMAKE_CURRENT_SOURCE_DIR}/cfull/cf_sha256.h"
+  "${CMAKE_CURRENT_SOURCE_DIR}/cfull/cf_solver.h"
+  "${CMAKE_CURRENT_SOURCE_DIR}/cfull/cf_stats.h"
+  "${CMAKE_CURRENT_SOURCE_DIR}/cfull/cf_symmetry.h"
+  "${CMAKE_CURRENT_SOURCE_DIR}/cfull/cf_tempfile.h"
+  "${CMAKE_CURRENT_SOURCE_DIR}/cfull/cf_thread.h"
+  "${CMAKE_CURRENT_SOURCE_DIR}/cfull/cf_vec.h"
+  "${CMAKE_CURRENT_SOURCE_DIR}/cfull/cf_xor_gauss.h"
+  "${CMAKE_CURRENT_SOURCE_DIR}/cfcert/cf_check_proof.h"
+  "${CMAKE_CURRENT_SOURCE_DIR}/cfcert/cf_cnf.h"
+  "${CMAKE_CURRENT_SOURCE_DIR}/cfcert/cf_cube.h"
+  "${CMAKE_CURRENT_SOURCE_DIR}/cfcert/cf_drup.h"
+  "${CMAKE_CURRENT_SOURCE_DIR}/cfcert/cf_farkas.h"
+  "${CMAKE_CURRENT_SOURCE_DIR}/cfcert/cf_gf2dep.h"
+  "${CMAKE_CURRENT_SOURCE_DIR}/cfcert/cf_lrat_glue.h"
+  "${CMAKE_CURRENT_SOURCE_DIR}/cfcert/cf_lrup.h"
+  "${CMAKE_CURRENT_SOURCE_DIR}/cfcert/cf_lrup_binary.h"
+  "${CMAKE_CURRENT_SOURCE_DIR}/cfcert/cf_lrup_log.h"
+  "${CMAKE_CURRENT_SOURCE_DIR}/cfcert/cf_math.h"
+  "${CMAKE_CURRENT_SOURCE_DIR}/cfcert/cf_util.h"
+  "${CMAKE_CURRENT_SOURCE_DIR}/csynth/cs_aiger.h"
+  "${CMAKE_CURRENT_SOURCE_DIR}/csynth/cs_bounds.h"
+  "${CMAKE_CURRENT_SOURCE_DIR}/csynth/cs_constructive.h"
+  "${CMAKE_CURRENT_SOURCE_DIR}/csynth/cs_math_store.h"
+  "${CMAKE_CURRENT_SOURCE_DIR}/csynth/cs_multi.h"
+  "${CMAKE_CURRENT_SOURCE_DIR}/csynth/cs_synth.h"
+  "${CMAKE_CURRENT_SOURCE_DIR}/csynth/cs_synthesis.h")
 
 # Git provenance for `synsat --version` (injected into the synsat target
 # below): the HEAD hash at configure time, or "unknown" when git is
@@ -91,10 +117,7 @@ endif()
 # Build:  cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 #         cmake --build build
 # Test:   ctest --test-dir build --output-on-failure
-set(CMAKE_CXX_STANDARD 20)
-set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_CXX_EXTENSIONS OFF)
-# The propagate hot core (cport/propagate.c, linked into synsat_core) is
+# The propagate hot core (cfull/cf_propagate.c) is
 # C17 on both supported toolchains: MSVC cl /std:c17 and clang-cl
 # /std:c17 (see build.ps1 -ClangCl).
 set(CMAKE_C_STANDARD 17)
@@ -106,14 +129,9 @@ endif()
 
 if(MSVC)
   add_compile_options(
-    $<$<COMPILE_LANGUAGE:CXX>:/permissive->
-    $<$<COMPILE_LANGUAGE:CXX>:/W3>
-    $<$<COMPILE_LANGUAGE:CXX>:/EHsc>
     $<$<COMPILE_LANGUAGE:C>:/W4>)
 else()
   add_compile_options(
-    $<$<COMPILE_LANGUAGE:CXX>:-Wall>
-    $<$<COMPILE_LANGUAGE:CXX>:-Wextra>
     $<$<COMPILE_LANGUAGE:C>:-Wall>
     $<$<COMPILE_LANGUAGE:C>:-Wextra>)
 endif()
@@ -124,7 +142,7 @@ endif()
 option(SYNSAT_IPO "Enable link-time optimization in Release builds" ON)
 if(SYNSAT_IPO)
   include(CheckIPOSupported)
-  check_ipo_supported(RESULT _synsat_ipo_supported OUTPUT _synsat_ipo_output LANGUAGES C CXX)
+  check_ipo_supported(RESULT _synsat_ipo_supported OUTPUT _synsat_ipo_output LANGUAGES C)
   if(_synsat_ipo_supported)
     set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
     set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELWITHDEBINFO ON)
@@ -133,152 +151,27 @@ if(SYNSAT_IPO)
   endif()
 endif()
 
-set(SYNSAT_INCLUDE_DIRS
-  ${CMAKE_CURRENT_SOURCE_DIR}/cdcl
-  ${CMAKE_CURRENT_SOURCE_DIR}/certificates
-  ${CMAKE_CURRENT_SOURCE_DIR}/synthesis
-  ${CMAKE_CURRENT_SOURCE_DIR}/bindings
-  ${CMAKE_CURRENT_SOURCE_DIR}/cport)
+# 13A3: the C++ core/certificates libraries are deleted; the C
+# libraries (cfull_lib/cfcert_lib/synth_c_lib) are defined by the
+# unconditional add_subdirectory(cfull/cfcert/csynth) below.
 
-# Proof-checker APIs (certificates/drup_check.hpp + lrup_check.hpp and their
-# support TUs), split out of synsat_core so `synsat --check-proof` and the
-# standalone checker executables link the checker library directly. The
-# *_main.cpp checker drivers stay separate executables below; no API TU mixes
-# a main() with the API. certificates/math_certificate_store.cpp deliberately
-# remains in synsat_core: it calls synthesis/complexity_bounds
-# (write_math_certificate), so moving it here would make the two libraries
-# circular. synsat_core links this library PUBLIC, preserving the previous
-# transitive link for every existing consumer.
-add_library(synsat_certificates STATIC
-  certificates/cube_certificate.cpp
-  certificates/drup_check.cpp
-  certificates/farkas.cpp
-  certificates/gf2_dep_check.cpp
-  certificates/lrup_binary.cpp
-  certificates/lrup_check.cpp
-  certificates/lrup_log.cpp
-  certificates/math_certificate.cpp)
-target_include_directories(synsat_certificates PUBLIC
-  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/cdcl>
-  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/certificates>
-  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/synthesis>
-  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/bindings>
-  $<BUILD_INTERFACE:${SYNSAT_GENERATED_INCLUDE_DIR}>
-  $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
-  $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/synsat>)
-target_compile_features(synsat_certificates PUBLIC cxx_std_20)
-add_library(synsat::synsat_certificates ALIAS synsat_certificates)
-set_target_properties(synsat_certificates PROPERTIES
-  VERSION ${PROJECT_VERSION}
-  SOVERSION ${PROJECT_VERSION_MAJOR}
-  INTERPROCEDURAL_OPTIMIZATION OFF
-  INTERPROCEDURAL_OPTIMIZATION_RELEASE OFF
-  INTERPROCEDURAL_OPTIMIZATION_RELWITHDEBINFO OFF)
-if(DEFINED CMAKE_POSITION_INDEPENDENT_CODE)
-  set_target_properties(synsat_certificates PROPERTIES
-    POSITION_INDEPENDENT_CODE ${CMAKE_POSITION_INDEPENDENT_CODE})
-endif()
-
-add_library(synsat_core STATIC
-  cdcl/binary_factor.cpp
-  cdcl/competitive_search.cpp
-  cdcl/cube_search.cpp
-  cdcl/decompress.cpp
-  cdcl/external_process.cpp
-  cdcl/memory_info.cpp
-  cdcl/synsat.cpp
-  cport/propagate.c
-  cdcl/temp_file.cpp
-  cdcl/xor_gauss.cpp
-  cdcl/inprocess.cpp
-  cdcl/lp_guide.cpp
-  certificates/math_certificate_store.cpp
-  synthesis/aiger_export.cpp
-  synthesis/complexity_bounds.cpp
-  synthesis/constructive.cpp
-  synthesis/multi_synthesis.cpp
-  synthesis/synthesis.cpp
-  bindings/synsat_c_api.cpp)
-target_include_directories(synsat_core PUBLIC
-  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/cdcl>
-  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/certificates>
-  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/synthesis>
-  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/bindings>
-  $<BUILD_INTERFACE:${SYNSAT_GENERATED_INCLUDE_DIR}>
-  $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
-  $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/synsat>)
-target_link_libraries(synsat_core PUBLIC synsat_certificates)
-target_compile_definitions(synsat_core PUBLIC SYNSAT_STATIC)
-target_compile_features(synsat_core PUBLIC cxx_std_20)
-target_include_directories(synsat_core PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/cport)
-target_compile_features(synsat_core PRIVATE c_std_17)
-# Watched-literal selection ablation for the C17 core: ON = both-loads
-# branchless form (default; the regression-gating study exonerated both
-# forms, within noise on the gated instances), OFF = HEAD's conditional
-# select-other form. Observably identical; counters/order unchanged.
-option(SYNSAT_CP_BRANCHLESS_WATCHED
-  "C17 propagate watched selection: both-loads branchless (ON) vs HEAD conditional (OFF)" ON)
-if(SYNSAT_CP_BRANCHLESS_WATCHED)
-  set(_synsat_cp_branchless 1)
-else()
-  set(_synsat_cp_branchless 0)
-endif()
-target_compile_definitions(synsat_core PRIVATE CP_BRANCHLESS_WATCHED=${_synsat_cp_branchless})
-# Scalar blocker-x4 ablation (Astra R2 item 1): ON = enabled.
-# cintablate T2 (Temp/opencode/cintablate/report.md): OFF default wins
-# gated (mrpp@5000 -2.82% pooled CI excl. 0, SDP erosion <=1%, Medium
-# sentinel pass); flipping the default back ON restores x4.
-option(SYNSAT_CP_BLOCKER_X4
-  "C17 propagate scalar blocker-x4 prefix inspection (ON/OFF)" OFF)
-if(SYNSAT_CP_BLOCKER_X4)
-  set(_synsat_cp_blocker_x4 1)
-else()
-  set(_synsat_cp_blocker_x4 0)
-endif()
-target_compile_definitions(synsat_core PRIVATE CP_BLOCKER_X4=${_synsat_cp_blocker_x4})
-add_library(synsat::synsat_core ALIAS synsat_core)
-# cintablate T1: IPO ON for synsat_core gated in Temp ablation
-# (mrpp@5000 -1.90% pooled CI excl. 0, SDP -1.58%, Medium pass).
-set_target_properties(synsat_core PROPERTIES
-  VERSION ${PROJECT_VERSION}
-  SOVERSION ${PROJECT_VERSION_MAJOR}
-  INTERPROCEDURAL_OPTIMIZATION ON
-  INTERPROCEDURAL_OPTIMIZATION_RELEASE ON
-  INTERPROCEDURAL_OPTIMIZATION_RELWITHDEBINFO ON)
-if(DEFINED CMAKE_POSITION_INDEPENDENT_CODE)
-  set_target_properties(synsat_core PROPERTIES
-    POSITION_INDEPENDENT_CODE ${CMAKE_POSITION_INDEPENDENT_CODE})
-endif()
-find_package(Threads REQUIRED)
-target_link_libraries(synsat_core PUBLIC Threads::Threads)
-
-# Optional native .xz input via liblzma (cdcl/decompress.cpp and, since
-# Phase 3 PLT / plan R5, cfull/cf_decompress.c in cfull_lib). Default
-# OFF: the default build stays dependency-free and behaviour-identical
-# (.xz detected and rejected with the remedy message). When ON,
-# liblzma is required at configure time (never a silent reject-only
-# build); supply e.g. vcpkg liblzma:x64-windows-static or the distro
-# liblzma-dev package. Both synsat_core (legacy C++ solver, kept until
-# the deletion phase) and cfull_lib (the default C synsat.exe) link
-# LibLZMA::LibLZMA and get the SYNSAT_HAVE_LIBLZMA define when ON; the
+# Optional native .xz input via liblzma (cfull/cf_decompress.c in
+# cfull_lib). Default OFF: the default build stays dependency-free and
+# behaviour-identical (.xz detected and rejected with the remedy
+# message). When ON, liblzma is required at configure time (never a
+# silent reject-only build); supply e.g. vcpkg liblzma:x64-windows-static
+# or the distro liblzma-dev package. cfull_lib links
+# LibLZMA::LibLZMA and gets the SYNSAT_HAVE_LIBLZMA define when ON; the
 # cfull_lib define/link lines live in cfull/CMakeLists.txt because the
 # cfull_lib target is only created by the add_subdirectory(cfull) below
 # (after this block), while find_package + the Windows DLL-bundling
-# probe + install rule stay here and serve both executables.
+# probe + install rule stay here.
 option(SYNSAT_WITH_XZ "Read .xz-compressed CNF natively via liblzma (default OFF; plain/gzip unaffected)" OFF)
-# cfull C solver (cfull/, synsat_cfull target + cfull_lib). Default ON.
-# The C solver IS synsat: by default it provides synsat.exe (see the
-# OUTPUT_NAME logic in cfull/CMakeLists.txt), and the legacy C++ solver
-# executable is opt-in only (SYNSAT_CPP_SOLVER below, built as
-# synsat_cpp). -DSYNSAT_CFULL=OFF removes the cfull targets; combined
-# with SYNSAT_CPP_SOLVER=OFF (the default) the build then produces no
-# synsat solver executable at all.
-option(SYNSAT_CFULL "Build the cfull C solver (provides synsat.exe by default; synsat_cfull when SYNSAT_CPP_SOLVER=ON)" ON)
-# Legacy C++ solver executable (cdcl/main.cpp -> target synsat, output
-# synsat_cpp). Default OFF: synsat.exe is the C implementation. When ON,
-# both solver executables are built (synsat_cpp.exe + synsat_cfull.exe)
-# and the C++-only CLI tests are registered against synsat_cpp.
-option(SYNSAT_CPP_SOLVER "Build legacy C++ synsat solver as synsat_cpp" OFF)
+# 13A3: the former CFULL/CPP_SOLVER options are deleted. The C solver
+# IS synsat (target synsat in cfull/, synsat.exe by default) and the
+# C++ solver is gone; add_subdirectory(cfull/cfcert/csynth) below is
+# unconditional. Passing either former option now has no effect
+# (unused cache variable).
 # Vendored Kissat 4.0.4 (third_party/kissat/, rel-4.0.4 @ 8af8e56 with
 # the 14-file MSVC patchset applied in-tree; see
 # third_party/kissat/README.md). Default OFF: the build is then
@@ -286,29 +179,10 @@ option(SYNSAT_CPP_SOLVER "Build legacy C++ synsat solver as synsat_cpp" OFF)
 # helper by discovery exactly as today. ON builds kissat_lib +
 # kissat_vendored and enables the in-process IPASIR main slice in
 # cf_kissat_wrapper.c (SYNSAT_HAVE_KISSAT_LIB); proof-emitting lanes
-# stay on the helper binary. Requires SYNSAT_CFULL=ON (the wrapper
-# slice lives in cfull).
+# stay on the helper binary.
 option(SYNSAT_KISSAT_VENDORED "Build vendored Kissat 4.0.4 lib+exe and enable the in-process IPASIR kissat-wrapper main slice (default OFF)" OFF)
-if(SYNSAT_KISSAT_VENDORED AND NOT SYNSAT_CFULL)
-  message(FATAL_ERROR
-    "SYNSAT_KISSAT_VENDORED requires SYNSAT_CFULL=ON: the vendored "
-    "Kissat library is consumed by cfull's cf_kissat_wrapper.c.")
-endif()
 if(SYNSAT_WITH_XZ)
   find_package(LibLZMA 5.2 REQUIRED)
-  target_compile_definitions(synsat_core PRIVATE SYNSAT_HAVE_LIBLZMA=1)
-  target_link_libraries(synsat_core PUBLIC LibLZMA::LibLZMA)
-  # MSVC + static liblzma: lzma.h defaults to dllimport unless
-  # LZMA_API_STATIC is defined, and FindLibLZMA's imported target never
-  # defines it (upstream config mode does, module mode does not) --
-  # without this the static link fails on __imp_lzma_* symbols. Skip
-  # only for a genuinely shared imported library.
-  if(WIN32)
-    get_target_property(_synsat_liblzma_type LibLZMA::LibLZMA TYPE)
-    if(NOT _synsat_liblzma_type STREQUAL "SHARED_LIBRARY")
-      target_compile_definitions(synsat_core PRIVATE LZMA_API_STATIC=1)
-    endif()
-  endif()
   message(STATUS "synsat: native .xz input enabled (LibLZMA ${LIBLZMA_VERSION})")
   # Windows shipping: a shared liblzma must be installed beside synsat.exe
   # or the loader fails on a machine without liblzma. The imported
@@ -422,22 +296,14 @@ endif()
 
 # Opt-in shared C API library for ctypes/Python consumers
 # (bindings/python/). Phase 10a: the C implementation
-# bindings/synsat_c_api.c over cfull_lib (the C++ synsat_c_api.cpp
-# copy inside synsat_core remains only for non-shared consumers until
-# the Phase 13 deletion), compiled with SYNSAT_BUILD_DLL (which
-# synsat_c_api.h ranks above SYNSAT_STATIC) so exactly the 30 C API
-# symbols are exported on Windows. cfull_lib is created later by
-# add_subdirectory(cfull) below; the forward target reference
-# resolves at generate time (same pattern as the cfcert_lib forward
-# reference for synsat_synth_c). Default OFF: the default build is
-# unchanged.
+# bindings/synsat_c_api.c over cfull_lib, compiled with
+# SYNSAT_BUILD_DLL (which synsat_c_api.h ranks above SYNSAT_STATIC)
+# so exactly the 30 C API symbols are exported on Windows. cfull_lib
+# is created later by add_subdirectory(cfull) below; the forward
+# target reference resolves at generate time. Default OFF: the
+# default build is unchanged.
 option(SYNSAT_BUILD_SHARED_C_API "Build synsat_c_api_shared, the shared-library build of bindings/synsat_c_api.c over cfull_lib (for bindings/python/)" OFF)
 if(SYNSAT_BUILD_SHARED_C_API)
-  if(NOT SYNSAT_CFULL)
-    message(FATAL_ERROR
-      "SYNSAT_BUILD_SHARED_C_API requires SYNSAT_CFULL=ON: synsat_c_api_shared "
-      "(bindings/synsat_c_api.c) links cfull_lib.")
-  endif()
   # cfull_lib is created by add_subdirectory(cfull) further below;
   # PIC must be decided before that target exists so its objects can
   # link into this shared library on Linux.
@@ -445,9 +311,7 @@ if(SYNSAT_BUILD_SHARED_C_API)
   add_library(synsat_c_api_shared SHARED bindings/synsat_c_api.c)
   add_library(synsat::synsat_c_api_shared ALIAS synsat_c_api_shared)
   target_include_directories(synsat_c_api_shared PUBLIC
-    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/cdcl>
-    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/certificates>
-    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/synthesis>
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/cfull>
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/bindings>
     $<BUILD_INTERFACE:${SYNSAT_GENERATED_INCLUDE_DIR}>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
@@ -460,49 +324,16 @@ if(SYNSAT_BUILD_SHARED_C_API)
     SOVERSION ${PROJECT_VERSION_MAJOR})
 endif()
 
-# Opt-in stricter warnings for synsat_core only; the default directory-wide
-# /W3 (MSVC) or -Wall -Wextra flags above are unchanged.
-option(SYNSAT_WERROR "Treat warnings as errors when building synsat_core" OFF)
-if(SYNSAT_WERROR)
-  target_compile_options(synsat_core PRIVATE
-    $<$<COMPILE_LANG_AND_ID:CXX,MSVC>:/W4>
-    $<$<COMPILE_LANG_AND_ID:CXX,MSVC>:/WX>
-    $<$<COMPILE_LANG_AND_ID:CXX,GNU,Clang,AppleClang>:-Werror>
-    $<$<COMPILE_LANG_AND_ID:CXX,GNU,Clang,AppleClang>:-Wpedantic>
-    $<$<COMPILE_LANG_AND_ID:C,MSVC>:/WX>
-    $<$<COMPILE_LANG_AND_ID:C,GNU,Clang,AppleClang>:-Werror>)
-endif()
-
-function(synsat_program name source)
-  add_executable(${name} ${source})
-  target_link_libraries(${name} PRIVATE synsat_core)
-endfunction()
+# 13A3: the former WERROR option is deleted (the C libraries already
+# build /W4 /WX or -Werror directory-wide in their own CMakeLists;
+# passing it now is a harmless unused cache variable until 13D
+# removes it from ci.yml), as is the synsat_program helper that
+# linked the deleted C++ core.
 
 if(SYNSAT_BUILD_CLI)
-# Legacy C++ solver executable, opt-in only (SYNSAT_CPP_SOLVER, default
-# OFF): target synsat with output name synsat_cpp, so the default
-# synsat.exe is the C solver from cfull/. The satsuma/kissat helper
-# packaging (Phase 10b) attaches POST_BUILD copy commands to the C exe
-# target synsat_cfull in cfull/CMakeLists.txt instead; all other CLI
-# programs (synsat_synth, checkers, tools) stay unconditional.
-if(SYNSAT_CPP_SOLVER)
-synsat_program(synsat cdcl/main.cpp)
-set_target_properties(synsat PROPERTIES OUTPUT_NAME synsat_cpp)
-target_compile_definitions(synsat PRIVATE
-  SYNSAT_PROJECT_VERSION=\"${PROJECT_VERSION}\"
-  SYNSAT_GIT_HASH=\"${SYNSAT_GIT_HASH}\"
-  SYNSAT_BUILD_TYPE=\"${CMAKE_BUILD_TYPE}\")
-# Explicit checker-library link for `synsat --check-proof`: already transitive
-# via synsat_core PUBLIC synsat_certificates, spelled out so the synsat
-# target's link graph does not depend on that transitivity.
-target_link_libraries(synsat PRIVATE synsat_certificates)
-
-endif()  # SYNSAT_CPP_SOLVER: synsat program above
-
-synsat_program(synsat_synth synthesis/synthesis_cli.cpp)
-synsat_program(enumerate_four tools/enumerate_four.cpp)
-synsat_program(enumerate_small tools/enumerate_small.cpp)
-synsat_program(enumerate_witnesses tools/enumerate_witnesses.cpp)
+# 13A3: the C++ solver/synthesizer/generator executables are deleted;
+# the C synsat/synsat_synth/enumerate_* targets come from
+# cfull/csynth below.
 
 # The Isabelle/HOL-verified LRUP checker (lammich/lrat_isa). Its exported
 # lrat_isa_export.ll is kept byte-for-byte unchanged and compiled by clang, so
@@ -510,10 +341,9 @@ synsat_program(enumerate_witnesses tools/enumerate_witnesses.cpp)
 #   -DSYNSAT_BUILD_LRAT_ISA=ON -DSYNSAT_LRAT_ISA_CLANG=<path to clang.exe>
 # Phase 12: the wrapper is now the C17 glue in cfcert/cf_lrat_glue.c
 # (mmap CNF, fread_from_proof callback, --cube-lrup via the cfcert cube
-# flattener), linked against cfcert_lib instead of the C++ synsat_core.
-# The retained export copy used here lives in cfcert/lrat_isa/; the
-# certificates/lrat_isa/ copy stays untouched until the Phase 13
-# deletion. This block is the only lrat_isa executable target in the
+# flattener), linked against cfcert_lib.
+# The retained export copy used here lives in cfcert/lrat_isa/.
+# This block is the only lrat_isa executable target in the
 # root build (cfcert/CMakeLists.txt mirrors it for standalone cfcert
 # builds only).
 option(SYNSAT_BUILD_LRAT_ISA
@@ -525,12 +355,6 @@ if(SYNSAT_BUILD_LRAT_ISA)
   endif()
   if(WIN32 AND NOT MSVC)
     message(FATAL_ERROR "the Windows lrat_isa target requires the MSVC ABI")
-  endif()
-  if(NOT SYNSAT_CFULL)
-    message(FATAL_ERROR
-      "lrat_isa C glue requires SYNSAT_CFULL=ON (it links cfcert_lib, "
-      "added under SYNSAT_CFULL below; the C++ wrapper it replaces took "
-      "synsat_core instead)")
   endif()
   if(NOT SYNSAT_LRAT_ISA_CLANG)
     find_program(SYNSAT_LRAT_ISA_CLANG_AUTO NAMES clang clang.exe)
@@ -564,7 +388,7 @@ if(SYNSAT_BUILD_LRAT_ISA)
   # cfull/cf_tempfile.c is compiled in directly (the cube-mode
   # exclusive temp proof), as cfcert's math-store test does. The
   # cfcert_lib link is a forward reference: add_subdirectory(cfcert)
-  # below creates cfcert_lib under SYNSAT_CFULL.
+  # below creates cfcert_lib.
   add_executable(lrat_isa
     cfcert/cf_lrat_glue.c
     cfcert/lrat_isa/lib_isabelle_llvm.c
@@ -585,32 +409,32 @@ if(SYNSAT_BUILD_LRAT_ISA)
 endif()
 endif()  # SYNSAT_BUILD_CLI
 
-if(SYNSAT_CFULL)
-  if(SYNSAT_KISSAT_VENDORED)
-    add_subdirectory(third_party/kissat)
-  endif()
-  add_subdirectory(cfull)
-  if(SYNSAT_KISSAT_VENDORED)
-    # After add_subdirectory(cfull): synsat_cfull exists. The IPASIR
-    # slice itself lives in cf_kissat_wrapper.c inside cfull_lib, so
-    # the definition + link must reach cfull_lib as well (its static
-    # consumers, synsat_cfull and the cfull tests, link kissat_lib
-    # transitively); synsat_cfull carries the definition + direct
-    # link too so a cf_main.c call site can use it.
-    target_compile_definitions(synsat_cfull PRIVATE SYNSAT_HAVE_KISSAT_LIB=1)
-    target_link_libraries(synsat_cfull PRIVATE kissat_lib)
-    target_compile_definitions(cfull_lib PRIVATE SYNSAT_HAVE_KISSAT_LIB=1)
-    target_link_libraries(cfull_lib PRIVATE kissat_lib)
-  endif()
-  add_subdirectory(cfcert)
-  add_subdirectory(csynth)
+# 13A3: the C directories are added unconditionally (the former
+# CFULL option is deleted).
+if(SYNSAT_KISSAT_VENDORED)
+  add_subdirectory(third_party/kissat)
 endif()
+add_subdirectory(cfull)
+if(SYNSAT_KISSAT_VENDORED)
+  # After add_subdirectory(cfull): synsat exists. The IPASIR
+  # slice itself lives in cf_kissat_wrapper.c inside cfull_lib, so
+  # the definition + link must reach cfull_lib as well (its static
+  # consumers, synsat and the cfull tests, link kissat_lib
+  # transitively); synsat carries the definition + direct
+  # link too so a cf_main.c call site can use it.
+  target_compile_definitions(synsat PRIVATE SYNSAT_HAVE_KISSAT_LIB=1)
+  target_link_libraries(synsat PRIVATE kissat_lib)
+  target_compile_definitions(cfull_lib PRIVATE SYNSAT_HAVE_KISSAT_LIB=1)
+  target_link_libraries(cfull_lib PRIVATE kissat_lib)
+endif()
+add_subdirectory(cfcert)
+add_subdirectory(csynth)
 
 # Phase 10b: the satsuma/kissat helper-packaging blocks that used to
-# attach POST_BUILD copies to the legacy C++ synsat target now live in
-# cfull/CMakeLists.txt beside the synsat_cfull target they copy to
+# attach POST_BUILD copies to the former C++ synsat target now live in
+# cfull/CMakeLists.txt beside the synsat target they copy to
 # (add_custom_command(TARGET ...) must run in the target's own
-# directory; synsat_cfull is created by add_subdirectory(cfull), so a
+# directory; synsat is created by add_subdirectory(cfull), so a
 # root-scope attach is a configure error). The cache variables
 # (SYNSAT_SATSUMA_EXE/SYNSAT_KISSAT_EXE), auto-discovery, warnings and
 # copy destinations are unchanged.
@@ -658,19 +482,8 @@ if(SYNSAT_BUILD_CLI)
 # the monolith), so each cap is set above even that former whole-script
 # time -- 180 s generally, 300 s for _gf2 -- giving every subtest
 # comfortably more than its expected ASan section time.
-# Solver target for the CLI-script subtests the C solver passes
-# (conflicts, phases; verified empirically against the C synsat.exe):
-# the cfull target when built, else the C++ synsat target. The other
-# solver_cli subtests exercise C++-only features (competitive lanes,
-# proof emission, --diagnose, kissat wrapper, specialists/Farkas/GF2
-# retain) and are gated on SYNSAT_CPP_SOLVER below, each with its
-# first observed C-solver failure reason in the swap report.
-if(SYNSAT_CFULL)
-  set(_synsat_cli_solver_target synsat_cfull)
-elseif(SYNSAT_CPP_SOLVER)
-  set(_synsat_cli_solver_target synsat)
-endif()
-if(SYNSAT_CPP_SOLVER)
+# 13A3 ungating: every solver_cli section now runs against the C
+# solver target synsat (scripts unchanged; they take SOLVER/LRUP_CHECK).
 add_test(NAME test_solver_cli_basic
   COMMAND ${CMAKE_COMMAND} -DSOLVER=$<TARGET_FILE:synsat>
           -DLRUP_CHECK=$<TARGET_FILE:lrup_check>
@@ -699,24 +512,20 @@ add_test(NAME test_solver_cli_lanes
           -DSUBTEST=lanes
           -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/solver_cli.cmake)
 set_tests_properties(test_solver_cli_lanes PROPERTIES TIMEOUT 180 LABELS synsat)
-endif()  # SYNSAT_CPP_SOLVER: basic/fence/verdict/lanes above are C++-only
-if(_synsat_cli_solver_target)
 add_test(NAME test_solver_cli_conflicts
-  COMMAND ${CMAKE_COMMAND} -DSOLVER=$<TARGET_FILE:${_synsat_cli_solver_target}>
+  COMMAND ${CMAKE_COMMAND} -DSOLVER=$<TARGET_FILE:synsat>
           -DLRUP_CHECK=$<TARGET_FILE:lrup_check>
           -DSYNSAT_WITH_XZ=${SYNSAT_WITH_XZ}
           -DSUBTEST=conflicts
           -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/solver_cli.cmake)
 set_tests_properties(test_solver_cli_conflicts PROPERTIES TIMEOUT 180 LABELS synsat)
 add_test(NAME test_solver_cli_phases
-  COMMAND ${CMAKE_COMMAND} -DSOLVER=$<TARGET_FILE:${_synsat_cli_solver_target}>
+  COMMAND ${CMAKE_COMMAND} -DSOLVER=$<TARGET_FILE:synsat>
           -DLRUP_CHECK=$<TARGET_FILE:lrup_check>
           -DSYNSAT_WITH_XZ=${SYNSAT_WITH_XZ}
           -DSUBTEST=phases
           -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/solver_cli.cmake)
 set_tests_properties(test_solver_cli_phases PROPERTIES TIMEOUT 180 LABELS synsat)
-endif()  # _synsat_cli_solver_target: conflicts/phases run against the C solver
-if(SYNSAT_CPP_SOLVER)
 add_test(NAME test_solver_cli_kwrapper
   COMMAND ${CMAKE_COMMAND} -DSOLVER=$<TARGET_FILE:synsat>
           -DLRUP_CHECK=$<TARGET_FILE:lrup_check>
@@ -752,129 +561,73 @@ add_test(NAME test_solver_cli_dense
           -DSUBTEST=dense
           -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/solver_cli.cmake)
 set_tests_properties(test_solver_cli_dense PROPERTIES TIMEOUT 180 LABELS synsat)
-endif()  # SYNSAT_CPP_SOLVER: kwrapper/diagnose/retain/gf2/dense above are C++-only
-add_test(NAME test_synthesis_cli
-  COMMAND ${CMAKE_COMMAND} -DSYNTH=$<TARGET_FILE:synsat_synth>
-          -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/synthesis_cli.cmake)
-set_tests_properties(test_synthesis_cli PROPERTIES TIMEOUT 120 LABELS synsat)
-# Replayable PARITY4 bundle: bound 8 (math-cert checked), SAT witness at the
-# optimum 9, LRUP-checked UNSAT at 8, tamper controls. See
-# examples/synthesis_bundle/README.md.
-#
-# Split into per-section subtests (rec4) so an ASan Debug timeout is
-# attributable to one workload instead of the whole bundle. Same assertions
-# as the former single test_synthesis_bundle, partitioned only
-# (SUBTEST selection in tests/synthesis_bundle.cmake; unset runs all):
-#   _bound = sections 1+1b (bound-only + math certificate)
-#   _k9    = sections 2+2b (optimum SAT witness + AAG, incl. tamper controls)
-#   _k8    = section 3     (optimum-1 UNSAT + LRUP checks, incl. corrupt control)
-# Each subtest uses its own work directory, so they are parallel-safe.
-# TIMEOUTs sized from local VS2026 Release timings (bound 0.1 s, k9 6.2 s,
-# k8 3.7 s; the k9 search dominates its subtest) with >30x headroom for ASan Debug,
-# where the unoptimized k9 SAT search is the slowest subtest and may
-# legitimately exceed the former 120 s whole-bundle timeout.
-add_test(NAME test_synthesis_bundle_bound
-  COMMAND ${CMAKE_COMMAND} -DSYNTH=$<TARGET_FILE:synsat_synth>
-          -DLRUP_CHECK=$<TARGET_FILE:lrup_check>
-          -DMATH_CHECK=$<TARGET_FILE:math_certificate>
-          -DINSTANCE=${CMAKE_CURRENT_SOURCE_DIR}/examples/synthesis_bundle/parity4.table
-          -DSUBTEST=bound
-          -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/synthesis_bundle.cmake)
-set_tests_properties(test_synthesis_bundle_bound PROPERTIES TIMEOUT 60 LABELS synsat)
-add_test(NAME test_synthesis_bundle_k9
-  COMMAND ${CMAKE_COMMAND} -DSYNTH=$<TARGET_FILE:synsat_synth>
-          -DLRUP_CHECK=$<TARGET_FILE:lrup_check>
-          -DMATH_CHECK=$<TARGET_FILE:math_certificate>
-          -DINSTANCE=${CMAKE_CURRENT_SOURCE_DIR}/examples/synthesis_bundle/parity4.table
-          -DSUBTEST=k9
-          -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/synthesis_bundle.cmake)
-set_tests_properties(test_synthesis_bundle_k9 PROPERTIES TIMEOUT 300 LABELS synsat)
-add_test(NAME test_synthesis_bundle_k8
-  COMMAND ${CMAKE_COMMAND} -DSYNTH=$<TARGET_FILE:synsat_synth>
-          -DLRUP_CHECK=$<TARGET_FILE:lrup_check>
-          -DMATH_CHECK=$<TARGET_FILE:math_certificate>
-          -DINSTANCE=${CMAKE_CURRENT_SOURCE_DIR}/examples/synthesis_bundle/parity4.table
-          -DSUBTEST=k8
-          -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/synthesis_bundle.cmake)
-set_tests_properties(test_synthesis_bundle_k8 PROPERTIES TIMEOUT 180 LABELS synsat)
-# Detector prologue drives --competitive/--specialists lanes (C++-only).
-if(SYNSAT_CPP_SOLVER)
+# 13A3: the root test_synthesis_cli / test_synthesis_bundle_*
+# registrations are retired; the csynth cs_* equivalents
+# (cs_cli/cs_synthesis_cli/test_synthesis_bundle_k9/k8 against
+# the C synsat_synth) are the surviving suites.
 add_test(NAME test_detector_prologue
   COMMAND ${CMAKE_COMMAND} -DSOLVER=$<TARGET_FILE:synsat>
           -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/detector_prologue.cmake)
 set_tests_properties(test_detector_prologue PROPERTIES TIMEOUT 120 LABELS synsat)
-endif()  # SYNSAT_CPP_SOLVER: detector prologue is C++-only
 endif()  # SYNSAT_BUILD_CLI: CLI-script tests above need the executables
 find_package(Python3 COMPONENTS Interpreter QUIET)
-# test_differential_audit and test_proof_trust_corpus drive the solver
-# through C++-only features (--inprocess/--competitive/--cubes, proof
-# emission --proof/--lrup/--lrup-binary, Farkas retain, --check-proof),
-# so they are gated on SYNSAT_CPP_SOLVER. Both scripts locate the solver
+# test_differential_audit and test_proof_trust_corpus locate the solver
 # by the hardcoded file name "synsat" (+ checker exes) inside the given
-# directory; with SYNSAT_CPP_SOLVER=ON the C++ solver's output name is
-# synsat_cpp, so a staging directory presents it under the expected name
-# (copies of synsat + checker executables) for these two tests only.
-if(Python3_Interpreter_FOUND AND SYNSAT_BUILD_CLI AND SYNSAT_CPP_SOLVER)
+# directory; a staging directory presents the C solver/checkers under
+# those names for these two tests (13A3: unconditional synsat_test_bin,
+# Python3-gated only).
+if(Python3_Interpreter_FOUND)
   if(WIN32)
-    set(_synsat_cpp_exe_suffix ".exe")
+    set(_synsat_test_exe_suffix ".exe")
   else()
-    set(_synsat_cpp_exe_suffix "")
+    set(_synsat_test_exe_suffix "")
   endif()
-  set(_synsat_cpp_test_dir "${CMAKE_CURRENT_BINARY_DIR}/cpp_solver_bin")
-  set(_synsat_cpp_staged_outputs "")
-  set(_synsat_cpp_staged_copies "")
-  foreach(_synsat_cpp_staged synsat->synsat lrup_check cube_certificate
+  set(_synsat_test_dir "${CMAKE_CURRENT_BINARY_DIR}/solver_test_bin")
+  set(_synsat_test_staged_outputs "")
+  set(_synsat_test_staged_copies "")
+  foreach(_synsat_test_staged synsat lrup_check cube_certificate
           drup_check farkas_check gf2_dep_check)
-    if(_synsat_cpp_staged MATCHES "^([^>]+)->(.+)$")
-      set(_synsat_cpp_src_tgt "${CMAKE_MATCH_1}")
-      set(_synsat_cpp_dst_name "${CMAKE_MATCH_2}")
-    else()
-      set(_synsat_cpp_src_tgt "${_synsat_cpp_staged}")
-      set(_synsat_cpp_dst_name "${_synsat_cpp_staged}")
-    endif()
-    list(APPEND _synsat_cpp_staged_outputs
-      "${_synsat_cpp_test_dir}/${_synsat_cpp_dst_name}${_synsat_cpp_exe_suffix}")
-    list(APPEND _synsat_cpp_staged_copies
+    list(APPEND _synsat_test_staged_outputs
+      "${_synsat_test_dir}/${_synsat_test_staged}${_synsat_test_exe_suffix}")
+    list(APPEND _synsat_test_staged_copies
       COMMAND ${CMAKE_COMMAND} -E copy_if_different
-              $<TARGET_FILE:${_synsat_cpp_src_tgt}>
-              "${_synsat_cpp_test_dir}/${_synsat_cpp_dst_name}${_synsat_cpp_exe_suffix}")
+              $<TARGET_FILE:${_synsat_test_staged}>
+              "${_synsat_test_dir}/${_synsat_test_staged}${_synsat_test_exe_suffix}")
   endforeach()
   if(SYNSAT_BUILD_LRAT_ISA)
-    list(APPEND _synsat_cpp_staged_outputs
-      "${_synsat_cpp_test_dir}/lrat_isa${_synsat_cpp_exe_suffix}")
-    list(APPEND _synsat_cpp_staged_copies
+    list(APPEND _synsat_test_staged_outputs
+      "${_synsat_test_dir}/lrat_isa${_synsat_test_exe_suffix}")
+    list(APPEND _synsat_test_staged_copies
       COMMAND ${CMAKE_COMMAND} -E copy_if_different
               $<TARGET_FILE:lrat_isa>
-              "${_synsat_cpp_test_dir}/lrat_isa${_synsat_cpp_exe_suffix}")
+              "${_synsat_test_dir}/lrat_isa${_synsat_test_exe_suffix}")
   endif()
   add_custom_command(
-    OUTPUT ${_synsat_cpp_staged_outputs}
-    COMMAND ${CMAKE_COMMAND} -E make_directory "${_synsat_cpp_test_dir}"
-    ${_synsat_cpp_staged_copies}
+    OUTPUT ${_synsat_test_staged_outputs}
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${_synsat_test_dir}"
+    ${_synsat_test_staged_copies}
     DEPENDS synsat lrup_check cube_certificate drup_check farkas_check
             gf2_dep_check
-    COMMENT "Staging C++ solver as synsat for dir-based python tests"
+    COMMENT "Staging C solver/checkers as synsat for dir-based python tests"
     VERBATIM)
-  add_custom_target(synsat_cpp_test_bin ALL DEPENDS ${_synsat_cpp_staged_outputs})
+  add_custom_target(synsat_test_bin ALL DEPENDS ${_synsat_test_staged_outputs})
   add_test(NAME test_differential_audit
     COMMAND "${Python3_EXECUTABLE}" ${CMAKE_CURRENT_SOURCE_DIR}/tests/differential_audit.py
-            ${_synsat_cpp_test_dir})
+            ${_synsat_test_dir})
   set_tests_properties(test_differential_audit PROPERTIES TIMEOUT 300 LABELS synsat)
   add_test(NAME test_proof_trust_corpus
     COMMAND "${Python3_EXECUTABLE}" ${CMAKE_CURRENT_SOURCE_DIR}/tests/proof_trust_corpus.py
-            ${_synsat_cpp_test_dir})
+            ${_synsat_test_dir})
   set_tests_properties(test_proof_trust_corpus PROPERTIES TIMEOUT 120 LABELS synsat)
-  # Parity bindings (bindings/python/): ctypes vs. the CLI binary. Only
-  # when the shared library is built; otherwise run test_parity.py manually.
-  # Path-based (--cli $<TARGET_FILE:...>), so it uses the C++ solver
-  # target directly; gated with the block above on SYNSAT_CPP_SOLVER.
-  if(SYNSAT_BUILD_SHARED_C_API)
-    add_test(NAME test_python_parity
-      COMMAND "${Python3_EXECUTABLE}" ${CMAKE_CURRENT_SOURCE_DIR}/bindings/python/test_parity.py
-              --lib $<TARGET_FILE:synsat_c_api_shared>
-              --cli $<TARGET_FILE:synsat>)
-    set_tests_properties(test_python_parity PROPERTIES TIMEOUT 120 LABELS synsat)
-  endif()
+endif()
+# Parity bindings (bindings/python/): ctypes vs. the CLI binary. Only
+# when the shared library is built; otherwise run test_parity.py manually.
+if(Python3_Interpreter_FOUND AND SYNSAT_BUILD_SHARED_C_API)
+  add_test(NAME test_python_parity
+    COMMAND "${Python3_EXECUTABLE}" ${CMAKE_CURRENT_SOURCE_DIR}/bindings/python/test_parity.py
+            --lib $<TARGET_FILE:synsat_c_api_shared>
+            --cli $<TARGET_FILE:synsat>)
+  set_tests_properties(test_python_parity PROPERTIES TIMEOUT 120 LABELS synsat)
 endif()
 if(Python3_Interpreter_FOUND)
   add_test(NAME test_flag_parity
@@ -888,69 +641,18 @@ if(Python3_Interpreter_FOUND)
     COMMAND "${Python3_EXECUTABLE}" ${CMAKE_CURRENT_SOURCE_DIR}/tools/gen_surfaces.py
             --root ${CMAKE_CURRENT_SOURCE_DIR} --check)
   set_tests_properties(test_gen_surfaces PROPERTIES TIMEOUT 60 LABELS synsat)
-  if(_synsat_cli_solver_target)
+  if(TARGET synsat)
     add_test(NAME test_counter_budgets
       COMMAND "${Python3_EXECUTABLE}" ${CMAKE_CURRENT_SOURCE_DIR}/tools/counter_budgets.py
-              --exe $<TARGET_FILE:${_synsat_cli_solver_target}>
+              --exe $<TARGET_FILE:synsat>
               --budgets ${CMAKE_CURRENT_SOURCE_DIR}/tools/counter_budgets.json
               --repeat 2 --timeout 30)
     set_tests_properties(test_counter_budgets PROPERTIES TIMEOUT 60 LABELS synsat)
   endif()
 endif()
-foreach(test
-    test_aiger_export
-    test_cube_lrup_flatten test_drup_backward test_lrup_binary test_math_certificate
-    test_multi_synthesis test_solver_options test_witness_library
-    test_incremental_solver test_proof_inputs test_c_api test_xor_gauss_proof
-    test_drup_deadline test_drup_rat
-    test_binary_factor test_feature_transform test_stats_add test_decompress
-    test_farkas test_gf2_dep_check
-    test_synsat_options test_synthesis_options)
-  synsat_program(${test} tests/${test}.cpp)
-  add_test(NAME ${test} COMMAND ${test})
-  set_tests_properties(${test} PROPERTIES TIMEOUT 120 LABELS synsat)
-endforeach()
-if(SYNSAT_WITH_XZ)
-  target_compile_definitions(test_decompress PRIVATE SYNSAT_HAVE_LIBLZMA=1)
-  # test_decompress.cpp includes <lzma.h> itself: same MSVC static-liblzma
-  # dllimport-default fix as synsat_core above.
-  if(WIN32 AND NOT _synsat_liblzma_type STREQUAL "SHARED_LIBRARY")
-    target_compile_definitions(test_decompress PRIVATE LZMA_API_STATIC=1)
-  endif()
-endif()
-
-# This test forces every clause into one hash bucket, so the DRUP checker is
-# compiled separately with the test-only define.
-add_executable(test_drup_hash_collision
-  tests/test_drup_hash_collision.cpp
-  certificates/drup_check.cpp
-  certificates/lrup_check.cpp
-  certificates/lrup_log.cpp
-  certificates/lrup_binary.cpp
-  cdcl/synsat.cpp
-  cport/propagate.c
-  cdcl/inprocess.cpp)
-target_include_directories(test_drup_hash_collision PRIVATE ${SYNSAT_INCLUDE_DIRS})
-target_compile_definitions(test_drup_hash_collision PRIVATE SYNSAT_TEST_CONSTANT_DRUP_HASH)
-target_compile_definitions(test_drup_hash_collision PRIVATE CP_BRANCHLESS_WATCHED=${_synsat_cp_branchless})
-target_compile_definitions(test_drup_hash_collision PRIVATE CP_BLOCKER_X4=${_synsat_cp_blocker_x4})
-target_compile_features(test_drup_hash_collision PRIVATE c_std_17)
-add_test(NAME test_drup_hash_collision COMMAND test_drup_hash_collision)
-set_tests_properties(test_drup_hash_collision PROPERTIES TIMEOUT 120 LABELS synsat)
-
-# C17 propagate-core scenario tests (standalone malloc setup, no
-# synsat_core link): the oracle scenarios (437 checks) and the extra
-# paths (160 checks) for cport/propagate.c.
-foreach(cport_test test_propagate test_extra test_integration)
-  add_executable(${cport_test} cport/propagate.c cport/${cport_test}.c)
-  target_include_directories(${cport_test} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/cport)
-  target_compile_definitions(${cport_test} PRIVATE CP_BRANCHLESS_WATCHED=${_synsat_cp_branchless})
-  target_compile_definitions(${cport_test} PRIVATE CP_BLOCKER_X4=${_synsat_cp_blocker_x4})
-  target_compile_features(${cport_test} PRIVATE c_std_17)
-  add_test(NAME ${cport_test} COMMAND ${cport_test})
-  set_tests_properties(${cport_test} PROPERTIES TIMEOUT 120 LABELS synsat)
-endforeach()
-
+# 13A3: the C++ test registrations are deleted (the 22-test foreach,
+# the bespoke hash-collision test, and the cport scenario tests;
+# C replacements live in cfull/cfcert/csynth test suites).
 if(SYNSAT_BUILD_LRAT_ISA AND SYNSAT_BUILD_CLI)
   set(_lrat_isa_data "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/lrat_isa")
   add_test(NAME lrat_isa_valid
@@ -965,24 +667,19 @@ if(SYNSAT_BUILD_LRAT_ISA AND SYNSAT_BUILD_CLI)
   add_test(NAME lrat_isa_rejects_corrupt_cube_package
     COMMAND lrat_isa --cube-lrup "${_lrat_isa_data}/cubes-invalid-hint.cube-lrup")
   set_tests_properties(lrat_isa_rejects_corrupt_cube_package PROPERTIES WILL_FAIL TRUE TIMEOUT 120 LABELS synsat)
-  # Solver-proof roundtrips need C++ proof emission (LRUP / --shrink):
-  # gated on SYNSAT_CPP_SOLVER (the synth cube-package test below is not).
-  if(SYNSAT_CPP_SOLVER)
+  # Solver-proof roundtrips vs the C synsat (13A3 ungated).
   add_test(NAME lrat_isa_checks_solver_proof
     COMMAND ${CMAKE_COMMAND} -DSOLVER=$<TARGET_FILE:synsat> -DCHECKER=$<TARGET_FILE:lrat_isa>
             -DCNF=${_lrat_isa_data}/php65.cnf
             -DPROOF=${CMAKE_CURRENT_BINARY_DIR}/php65.lratb
             -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/lrat_isa_roundtrip.cmake)
   set_tests_properties(lrat_isa_checks_solver_proof PROPERTIES TIMEOUT 120 LABELS synsat)
-  endif()
-  # A cube split's binary package (adaptive splitting may certify a gate deeper).
+  # 13A3: checker-only vs the 13.0 frozen binary cube package (the
+  # live-emission assertion is removed; accepted gap in the plan).
   add_test(NAME lrat_isa_checks_binary_cube_package
-    COMMAND ${CMAKE_COMMAND} -DSYNTH=$<TARGET_FILE:synsat_synth> -DCHECKER=$<TARGET_FILE:lrat_isa>
-            -DPREFIX=${CMAKE_CURRENT_BINARY_DIR}/xor3cubes
-            -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/lrat_isa_cube_roundtrip.cmake)
-  set_tests_properties(lrat_isa_checks_binary_cube_package PROPERTIES TIMEOUT 120 LABELS synsat)
+    COMMAND lrat_isa --cube-lrup "${_lrat_isa_data}/xor3.k5.cube-lrupb")
+  set_tests_properties(lrat_isa_checks_binary_cube_package PROPERTIES PASS_REGULAR_EXPRESSION "s VERIFIED UNSAT" TIMEOUT 120 LABELS synsat)
   # All-UIP shrinking (opt-in) rewrites learned clauses; its proof must still check.
-  if(SYNSAT_CPP_SOLVER)
   add_test(NAME lrat_isa_checks_shrunk_proof
     COMMAND ${CMAKE_COMMAND} -DSOLVER=$<TARGET_FILE:synsat> -DCHECKER=$<TARGET_FILE:lrat_isa>
             -DSOLVER_ARGS=--shrink
@@ -990,68 +687,13 @@ if(SYNSAT_BUILD_LRAT_ISA AND SYNSAT_BUILD_CLI)
             -DPROOF=${CMAKE_CURRENT_BINARY_DIR}/php65.shrink.lratb
             -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/lrat_isa_roundtrip.cmake)
   set_tests_properties(lrat_isa_checks_shrunk_proof PROPERTIES TIMEOUT 120 LABELS synsat)
-  endif()  # SYNSAT_CPP_SOLVER
 endif()  # SYNSAT_BUILD_LRAT_ISA AND SYNSAT_BUILD_CLI
 endif()  # BUILD_TESTING
 
-# --- Wave-40 Q4: opt-in C API examples (default OFF) ---
-option(SYNSAT_BUILD_EXAMPLES "Build the synsat_c_api examples in examples/" OFF)
-if(SYNSAT_BUILD_EXAMPLES)
-  # Stage the installed header layout (include/synsat/*.hpp) in the build
-  # tree so example sources use <synsat/...> exactly as installed-package
-  # consumers do. Copies are custom-command outputs (always fresh).
-  set(_synsat_example_include_dir "${CMAKE_CURRENT_BINARY_DIR}/synsat_example_include")
-  set(_synsat_example_staged_headers "")
-  foreach(_synsat_hdr IN LISTS SYNSAT_PUBLIC_HEADER_FILES SYNSAT_COMPONENT_HEADER_FILES)
-    get_filename_component(_synsat_hdr_name "${_synsat_hdr}" NAME)
-    set(_synsat_staged "${_synsat_example_include_dir}/synsat/${_synsat_hdr_name}")
-    list(APPEND _synsat_example_staged_headers "${_synsat_staged}")
-    add_custom_command(
-      OUTPUT "${_synsat_staged}"
-      COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${_synsat_hdr}" "${_synsat_staged}"
-      DEPENDS "${_synsat_hdr}"
-      COMMENT "Staging <synsat/${_synsat_hdr_name}> for examples"
-      VERBATIM)
-  endforeach()
-  add_custom_target(synsat_example_headers DEPENDS ${_synsat_example_staged_headers})
-  synsat_program(synsat_example_basic examples/basic_solve.cpp)
-  synsat_program(synsat_example_incremental examples/incremental.cpp)
-  synsat_program(synsat_example_cpp_solver examples/cpp_solver.cpp)
-  foreach(synsat_example synsat_example_basic synsat_example_incremental synsat_example_cpp_solver)
-    target_include_directories(${synsat_example} BEFORE PRIVATE "${_synsat_example_include_dir}")
-    add_dependencies(${synsat_example} synsat_example_headers)
-  endforeach()
-  if(BUILD_TESTING)
-    foreach(synsat_example synsat_example_basic synsat_example_incremental synsat_example_cpp_solver)
-      add_test(NAME ${synsat_example}_run COMMAND ${synsat_example})
-      set_tests_properties(${synsat_example}_run PROPERTIES TIMEOUT 60 LABELS synsat)
-    endforeach()
-  endif()
-endif()
-# --- End wave-40 Q4 examples block ---
+# 13A3: the opt-in C++ examples and parser-fuzz blocks are deleted
+# with their sources (C examples/fuzz conversion is 13B territory;
+# the fuzz block drops per the plan fallback).
 
-# --- Parser fuzz harness (default OFF) ---
-# Standalone mutational fuzzer for the hostile-input parsers (DIMACS,
-# gzip/inflate, DRUP, LRUP text, binary LRUP). libFuzzer is unavailable
-# under MSVC, so tools/fuzz/synsat_fuzz.cpp implements a deterministic
-# seeded harness with no external dependencies; the same source builds
-# under ASan/UBSan on Linux. The ctest smoke tests below run a fixed-seed
-# short pass per target and must complete without crashing.
-option(SYNSAT_BUILD_FUZZ "Build the standalone parser fuzz harness (tools/fuzz/)" OFF)
-if(SYNSAT_BUILD_FUZZ)
-  synsat_program(synsat_fuzz tools/fuzz/synsat_fuzz.cpp)
-  if(BUILD_TESTING)
-  foreach(fuzz_target dimacs gzip drup lrup lrup-binary)
-    add_test(NAME fuzz_${fuzz_target}_smoke
-      COMMAND synsat_fuzz ${fuzz_target} 305419896 2000)
-    set_tests_properties(fuzz_${fuzz_target}_smoke PROPERTIES
-      TIMEOUT 60 LABELS "synsat;fuzz")
-  endforeach()
-  endif()
-endif()
-# --- End parser fuzz harness block ---
-
-# ---------------------------------------------------------------------------
 # Installation and packaging (wave-40 QoL)
 #
 # `cmake --install <build> --prefix <prefix>` installs the libraries
@@ -1067,26 +709,33 @@ endif()
 # additionally to the conventional bash-completion/zsh site-functions
 # directories on non-Windows.
 # (GNUInstallDirs is included near the top, before the library targets.)
-set(_synsat_export_targets synsat_core synsat_certificates)
+# 13A3 interim export (13A4 installs the new C library export set):
+# the deleted C++ libraries are gone; only the opt-in shared C API
+# library is exported until 13A4.
+set(_synsat_export_targets "")
 if(SYNSAT_BUILD_SHARED_C_API)
   list(APPEND _synsat_export_targets synsat_c_api_shared)
 endif()
+if(_synsat_export_targets)
 install(TARGETS ${_synsat_export_targets}
   EXPORT synsatTargets
   ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
   LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
   RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
   INCLUDES DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+endif()
 
 install(FILES ${SYNSAT_PUBLIC_HEADER_FILES} ${SYNSAT_COMPONENT_HEADER_FILES}
   DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/synsat)
 install(FILES "${SYNSAT_GENERATED_INCLUDE_DIR}/synsat/version.hpp"
   DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/synsat)
 
+if(_synsat_export_targets)
 install(EXPORT synsatTargets
   FILE synsatTargets.cmake
   NAMESPACE synsat::
   DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/synsat)
+endif()
 
 configure_package_config_file(
   "${CMAKE_CURRENT_SOURCE_DIR}/cmake/synsatConfig.cmake.in"
@@ -1105,18 +754,10 @@ install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE"
   DESTINATION ${CMAKE_INSTALL_DATADIR}/doc/synsat)
 
 if(SYNSAT_BUILD_CLI)
-# Solver executable(s) installed are exactly the ones built: synsat_cpp
-# only when SYNSAT_CPP_SOLVER=ON, synsat (the C solver's output name, or
-# synsat_cfull when the C++ solver is also built) only when
-# SYNSAT_CFULL=ON; with both OFF no solver executable is installed.
-set(_synsat_install_exes synsat_synth drup_check farkas_check gf2_dep_check lrup_check lrup_binary
+# 13A3: canonical C executable install list (the C targets are now
+# unconditional, fixing the former CFULL=OFF CLI install residual).
+set(_synsat_install_exes synsat synsat_synth drup_check farkas_check gf2_dep_check lrup_check lrup_binary
         cube_certificate math_certificate)
-if(SYNSAT_CPP_SOLVER)
-  list(APPEND _synsat_install_exes synsat)
-endif()
-if(SYNSAT_CFULL)
-  list(APPEND _synsat_install_exes synsat_cfull)
-endif()
 install(TARGETS ${_synsat_install_exes}
   RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 # Bundle a shared liblzma runtime beside synsat.exe (same destination);

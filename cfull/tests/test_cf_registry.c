@@ -11,7 +11,7 @@
  * 100-column wrap, the three stage-1 flags absent from --help text).
  * Byte-identity of --help against the C++ solver is verified outside
  * CTest (captured oracle diff; see the Phase 2b report). The extra
- * c_status field pins cf_main.c's accepted/deferred split (92/1). */
+ * c_status field pins cf_main.c's accepted/deferred split (93/0). */
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -161,8 +161,8 @@ static void test_name_inventory(void) {
           "registry names differ from the parser inventory at %zu: %s vs %s",
           i, got[i], kExpectedNames[i]);
   /* cf_main.c accepted/deferred split pinned by the registry status. */
-  CHECK(accepted == 92, "accepted count %d != 92", accepted);
-  CHECK(deferred == 1, "deferred count %d != 1", deferred);
+  CHECK(accepted == 93, "accepted count %d != 93", accepted);
+  CHECK(deferred == 0, "deferred count %d != 0", deferred);
   CHECK(cf_registry_find("--inprocess") != NULL &&
             cf_registry_find("--inprocess")->status == CF_OPT_ACCEPTED,
         "--inprocess accepted (Phase 9)");

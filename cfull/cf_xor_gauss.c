@@ -18,7 +18,7 @@
  * compiled with every exported symbol renamed (cf_xgchk_*; see
  * COMPILE_DEFINITIONS in cfull/CMakeLists.txt) so its copy here can
  * never collide with csynth's directly-compiled cf_lrup.c copy in
- * the root synsat_synth_c binary, which links cfull_lib. The
+ * the root synsat_synth binary, which links cfull_lib. The
  * producer elimination (dense bitset) is cfull-side code below and
  * shares nothing with the sparse cf_gf2dep checker (cert R5).
  *

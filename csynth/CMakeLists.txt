@@ -1,6 +1,6 @@
 # csynth build: standalone (cmake -S csynth -B build-csynth) or via the
 # root build's add_subdirectory(csynth) next to add_subdirectory(cfull)/
-# add_subdirectory(cfcert) under SYNSAT_CFULL. The project() call is
+# add_subdirectory(cfcert). The project() call is
 # standalone-only so inclusion from the root synsat project does not
 # shadow PROJECT_NAME/PROJECT_VERSION, mirroring cfcert/cfull.
 cmake_minimum_required(VERSION 3.20)
@@ -130,21 +130,18 @@ if(NOT MSVC)
   target_link_libraries(synth_c_lib PUBLIC m)
 endif()
 
-# Transition executable for the solver-free CLI subset.
-add_executable(synsat_synth_c cs_main.c)
-target_link_libraries(synsat_synth_c PRIVATE synth_c_lib)
-set_target_properties(synsat_synth_c PROPERTIES
-  OUTPUT_NAME synsat_synth_c
+# Synthesis executable (13A3: the C port is now synsat_synth).
+add_executable(synsat_synth cs_main.c)
+target_link_libraries(synsat_synth PRIVATE synth_c_lib)
+set_target_properties(synsat_synth PROPERTIES
   INTERPROCEDURAL_OPTIMIZATION OFF
 )
 
-# C ports of the three self-contained generator tools (tools/
-# enumerate_*.cpp). Output names carry the _c suffix during transition
-# so the C++ generator targets keep theirs.
+# C ports of the three self-contained generator tools (13A3: canonical
+# enumerate_* names).
 foreach(_csynth_gen small four witnesses)
-  add_executable(enumerate_${_csynth_gen}_c cs_enumerate_${_csynth_gen}.c)
-  set_target_properties(enumerate_${_csynth_gen}_c PROPERTIES
-    OUTPUT_NAME enumerate_${_csynth_gen}_c
+  add_executable(enumerate_${_csynth_gen} cs_enumerate_${_csynth_gen}.c)
+  set_target_properties(enumerate_${_csynth_gen} PROPERTIES
     INTERPROCEDURAL_OPTIMIZATION OFF
   )
 endforeach()
@@ -168,7 +165,7 @@ if(BUILD_TESTING)
 
   add_test(NAME test_cs_cli
     COMMAND ${CMAKE_COMMAND}
-            -DEXE=$<TARGET_FILE:synsat_synth_c>
+            -DEXE=$<TARGET_FILE:synsat_synth>
             -DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/..
             -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/cs_cli.cmake)
   set_tests_properties(test_cs_cli PROPERTIES TIMEOUT 300)
@@ -177,19 +174,19 @@ if(BUILD_TESTING)
   # tools' stdout (SHA-256 constants recorded from the C++ oracle).
   add_test(NAME test_cs_enumerate_small
     COMMAND ${CMAKE_COMMAND}
-            -DEXE=$<TARGET_FILE:enumerate_small_c>
+            -DEXE=$<TARGET_FILE:enumerate_small>
             -DEXPECTED_SHA256=2fa3c54b3a5b290390949012ba697ba9a189363602c00087433e7c7cf513fcce
             -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/cs_generator_check.cmake)
   set_tests_properties(test_cs_enumerate_small PROPERTIES TIMEOUT 120)
   add_test(NAME test_cs_enumerate_four
     COMMAND ${CMAKE_COMMAND}
-            -DEXE=$<TARGET_FILE:enumerate_four_c>
+            -DEXE=$<TARGET_FILE:enumerate_four>
             -DEXPECTED_SHA256=a3f097200cca63c37e0259ae271e96a556f952025c280c22549b09673d7b6fdc
             -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/cs_generator_check.cmake)
   set_tests_properties(test_cs_enumerate_four PROPERTIES TIMEOUT 300)
   add_test(NAME test_cs_enumerate_witnesses
     COMMAND ${CMAKE_COMMAND}
-            -DEXE=$<TARGET_FILE:enumerate_witnesses_c>
+            -DEXE=$<TARGET_FILE:enumerate_witnesses>
             -DEXPECTED_SHA256=f97a3b5514ca34a5c6b1a19d554c519e1a23eb0e32027616be5bfc469fe296af
             -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/cs_generator_check.cmake)
   set_tests_properties(test_cs_enumerate_witnesses PROPERTIES TIMEOUT 300)
@@ -216,7 +213,7 @@ if(BUILD_TESTING)
   # for all three statuses, stoull/stoi refusal messages.
   add_test(NAME test_cs_multi_cli
     COMMAND ${CMAKE_COMMAND}
-            -DEXE=$<TARGET_FILE:synsat_synth_c>
+            -DEXE=$<TARGET_FILE:synsat_synth>
             -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/cs_multi_cli.cmake)
   set_tests_properties(test_cs_multi_cli PROPERTIES TIMEOUT 300)
 
@@ -224,19 +221,18 @@ if(BUILD_TESTING)
   # subset; proof/zoo/parallel sections are refusal checks here).
   add_test(NAME test_cs_synthesis_cli
     COMMAND ${CMAKE_COMMAND}
-            -DEXE=$<TARGET_FILE:synsat_synth_c>
+            -DEXE=$<TARGET_FILE:synsat_synth>
             -DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/..
             -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/cs_synthesis_cli.cmake)
   set_tests_properties(test_cs_synthesis_cli PROPERTIES TIMEOUT 300)
 
-  # SYN-12B --help byte-parity: synsat_synth_c --help/-h stderr compared
-  # byte-for-byte against tests/help_golden.txt (fresh C++ oracle text),
-  # normalizing only the synsat_synth_c/synsat_synth progname token
-  # (and CRLF->LF); also pins --multi-output --help rejection and the
-  # C-only --version divergence.
+  # SYN-12B --help byte-parity: synsat_synth --help/-h stderr compared
+  # byte-for-byte against tests/help_golden.txt (former C++ oracle
+  # text; 13A3 unified the progname token), modulo CRLF->LF; also
+  # pins --multi-output --help rejection and --version.
   add_test(NAME test_cs_synthesis_help
     COMMAND ${CMAKE_COMMAND}
-            -DEXE=$<TARGET_FILE:synsat_synth_c>
+            -DEXE=$<TARGET_FILE:synsat_synth>
             -DHELP_GOLDEN=${CMAKE_CURRENT_SOURCE_DIR}/tests/help_golden.txt
             -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/cs_help_cli.cmake)
   set_tests_properties(test_cs_synthesis_help PROPERTIES TIMEOUT 120)
@@ -246,7 +242,7 @@ if(BUILD_TESTING)
   # final-round CNF SHA-256 pin (clause-exact encoding identity).
   add_test(NAME test_synthesis_bundle_k9
     COMMAND ${CMAKE_COMMAND}
-            -DEXE=$<TARGET_FILE:synsat_synth_c>
+            -DEXE=$<TARGET_FILE:synsat_synth>
             -DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/..
             -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/cs_bundle_k9.cmake)
   set_tests_properties(test_synthesis_bundle_k9 PROPERTIES TIMEOUT 600)
@@ -262,7 +258,7 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME test_synthesis_bundle_k8
       COMMAND ${CMAKE_COMMAND}
-              -DEXE=$<TARGET_FILE:synsat_synth_c>
+              -DEXE=$<TARGET_FILE:synsat_synth>
               -DLRUP_CHECK=$<TARGET_FILE:lrup_check>
               ${_cs_bundle_k8_drup_check}
               -DBUILD_TYPE=${CMAKE_BUILD_TYPE}

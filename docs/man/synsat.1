@@ -15,18 +15,11 @@ the default
 .B synsat
 executable in a current build is the native C solver (\fBcfull/\fR).
 This page documents that program. Of the 93 names in its option
-registry (cfull/cf_registry.h), 92 are accepted and implemented;
-the remaining 1 are listed under UNSUPPORTED FLAGS below and
+registry (cfull/cf_registry.h), 93 are accepted and implemented;
+the remaining 0 are listed under UNSUPPORTED FLAGS below and
 exit 2 with the message \fBunsupported in cfull prototype:\fR \fIflag\fR.
 The \fB\-\-help\fR text lists all 93 names unmarked; this page is
 the record of which names the built executable actually accepts.
-An opt\-in C++ solver can still be built as
-.BR synsat_cpp
-(\fBSYNSAT_CPP_SOLVER=ON\fR, or \fBbuild.ps1 \-CppSolver\fR); it
-implements the full option set, including the deferred flags
-above. Its \fB\-\-help\fR, \fB\-\-version\fR, and \fB\-\-print\-config\fR
-output match this program's byte\-for\-byte at the same
-configure\-time commit.
 .PP
 .B synsat
 reads a DIMACS CNF formula (from \fIFILE.cnf\fR, or standard
@@ -303,6 +296,9 @@ Enable learned\-clause shrinking.
 .B \-\-no-shrink
 Disable learned\-clause shrinking.
 .TP
+.B \-\-synthesis-branching
+Enable synthesis branching (role-multiplier decision scoring). Accepted since 13A3 (formerly deferred, exit 2).
+.TP
 .B \-\-clause-subsumption
 Enable clause subsumption.
 .TP
@@ -331,16 +327,13 @@ Enable binary strengthening with implication\-entry scan budget N per conflict (
 Print the synsat version, git hash and build type (form: synsat version 0.10.0 git HASH build TYPE, with the hash and type from configure time) and exit 0.
 .TP
 .B \-\-help
-Print usage and exit 0. The usage text lists every registry flag name, including the deferred flags in UNSUPPORTED FLAGS below, which appear unmarked there but exit 2 in this build; this page records which names are actually accepted.
+Print usage and exit 0. The usage text lists every registry flag name; this page records which names are actually accepted (13A3: all 93 are accepted).
 .SH "UNSUPPORTED FLAGS"
 .PP
 The flags in this section are in the option registry and in
 \fB\-\-help\fR, but this build does not implement them: each exits 2
 with \fBunsupported in cfull prototype:\fR \fIflag\fR. It is grouped
 by the phase that owns the implementation.
-.TP
-.B \-\-synthesis-branching
-Enable synthesis branching. Deferred in this program (exit 2); the synthesis program synsat_synth_c accepts it.
 .SH "TRUST TIERS"
 .PP
 Every run reports a trust tier in \fB\-\-stats\-json\fR

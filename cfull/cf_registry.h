@@ -1089,7 +1089,7 @@ static const CfOption cf_registry_table[CF_REGISTRY_COUNT] = {
         30,
         "",
         "",
-        -1, CF_OPT_DEFERRED},
+        -1, CF_OPT_ACCEPTED},
     {
         "--clause-subsumption", CF_ARG_NONE,
         "",

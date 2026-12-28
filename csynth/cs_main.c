@@ -1,5 +1,5 @@
-/* cs_main.c - synsat_synth_c transition executable: the C port of the
- * synsat_synth CLI (SYN-1 solver-free subset + SYN-2A Phase 7
+/* cs_main.c - synsat_synth executable: the C port of the former
+ * C++ synsat_synth CLI (SYN-1 solver-free subset + SYN-2A Phase 7
  * single-thread search + SYN-3 single-solver proof wiring).
  *
  * Implemented: --bound-only, --construct-only, --aiger-out, --witness-cache,
@@ -58,14 +58,13 @@
  * threaded cube/portfolio slices (synthesis_cli.cpp:1074-1210), so it
  * is not thread-independent and is deferred, not imitated (SYN-12A
  * report). The stderr prefix names this executable
- * (synsat_synth_c), and --table-file rows are decimal-only (the C++
+ * (synsat_synth), and --table-file rows are decimal-only (the C++
  * implementation's behavior, despite its docs).
  *
- * --help/-h (SYN-12B): byte-parity with the C++ tool from the
- * 118-entry table below; the only difference is the program-name
- * token (synsat_synth_c vs synsat_synth). --version is a C-only
- * addition (synsat_synth_c version 0.10.0, exit 0) that the C++
- * tool rejects as an unknown option (exit 2).
+ * --help/-h (SYN-12B): byte-parity with the former C++ tool from the
+ * 118-entry table below (13A3: progname token is now synsat_synth
+ * on both sides). --version prints synsat_synth version 0.10.0,
+ * exit 0.
  */
 #include "cs_aiger.h"
 #include "cs_bounds.h"
@@ -109,7 +108,7 @@ static FILE *cs_fopen(const char *path, const char *mode) {
 #endif
 }
 
-static const char *kProg = "synsat_synth_c";
+static const char *kProg = "synsat_synth";
 
 /* --help assembly (SYN-12B): transliteration of the C++ stage-2
  * option registry in synthesis/synthesis_options.hpp
@@ -124,9 +123,8 @@ static const char *kProg = "synsat_synth_c";
  * aiger-note sections. Flags not yet implemented in this C
  * build (parallel/zoo/auto/native-cardinality/inprocess and
  * the like) still appear here exactly as in C++; they refuse
- * at parse time (see the file header). The only intentional
- * difference from the C++ text is the program-name token
- * (kProg, synsat_synth_c vs synsat_synth), twice. */
+ * at parse time (see the file header). The program-name token
+ * (kProg) is synsat_synth, matching the former C++ text. */
 typedef enum {
   CS_HELP_SCOPE_MAIN = 0,
   CS_HELP_SCOPE_MULTI,
@@ -1922,7 +1920,7 @@ int main(int argc, char **argv) {
       print_usage(stderr);
       return 0;
     } else if (strcmp(arg, "--version") == 0) {
-      printf("synsat_synth_c version 0.10.0\n");
+      printf("synsat_synth version 0.10.0\n");
       return 0;
     } else if (strcmp(arg, "--n") == 0) {
       int v;

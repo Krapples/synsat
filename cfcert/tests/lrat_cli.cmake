@@ -1,6 +1,6 @@
 # lrat_cli.cmake - CLI parity for the lrat_isa C glue (cfcert/
 # cf_lrat_glue.c) against the C++ wrapper oracle
-# (certificates/lrat_isa/main.cpp): exact stdout/stderr shapes and
+# (the former C++ lrat_isa main.cpp): exact stdout/stderr shapes and
 # exit codes (0 verified, 1 rejected/open/parse error, 2 usage).
 # Goldens come from tests/data/lrat_isa; the truncated/corrupt proof
 # fixtures in tests/data are derived from valid.lratb (first two

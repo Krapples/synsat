@@ -1,5 +1,5 @@
 # farkas_cli.cmake - CLI parity for farkas_check against the C++
-# farkas_check oracle (certificates/farkas_main.cpp): exact JSON
+# farkas_check oracle (the former C++ farkas_main.cpp): exact JSON
 # stdout (modulo the seconds field), stderr prefixes and exit codes
 # (0 verified / 1 abstain-or-reject / 2 usage-or-open error), plus
 # cert-out byte equality with the frozen C++-producer goldens.

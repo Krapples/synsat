@@ -5,7 +5,7 @@
  * Placement (plan R4, decided once here): the store lives in csynth/
  * (synth_c_lib) and links the cfcert checker (cfcert_lib in the root
  * build, cf_math.c compiled directly in a standalone csynth build),
- * mirroring the C++ layout where the store sat in synsat_core next to
+ * mirroring the C++ layout where the store sat in the former C++ core next to
  * the synthesis generator and linked synsat_certificates. The checker
  * (cfcert/) therefore stays generator-free and standalone; see the
  * Phase 4 math report for the full rationale.

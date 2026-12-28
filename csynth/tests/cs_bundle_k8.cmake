@@ -1,5 +1,5 @@
 # cs_bundle_k8.cmake - SYN-3 bundle k8 parity gate (plan 3.12):
-# synsat_synth_c --start 8 --max 8 --no-cegar --cubes 0 --seed 0
+# synsat_synth --start 8 --max 8 --no-cegar --cubes 0 --seed 0
 # --lrup-prefix unsat8 --check-proofs -> UNSAT, proof_checked:true,
 # variables 995 / clauses 21559, encoding CNF SHA-256 pin (Release),
 # standalone CF lrup_check on unsat8.k8.cnf + unsat8.k8.lrat exit 0

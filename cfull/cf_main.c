@@ -56,7 +56,7 @@
 #undef CfDrupStep
 #include "cf_lrup.h" /* cf_check_lrup{,_binary} (renamed cf_xgchk_* in exe) */
 
-/* Injected by CMake for --version (synsat_cfull target only, mirroring
+/* Injected by CMake for --version (the synsat target only, mirroring
  * cdcl/main.cpp); fallbacks keep cf_main.c buildable standalone. */
 #ifndef SYNSAT_PROJECT_VERSION
 #define SYNSAT_PROJECT_VERSION "unknown"
@@ -570,7 +570,8 @@ static int cf_transform_repair_solve(const char* repair_label,
                                   CfProgress* progress, double time_limit,
                                   uint64_t started_ns, int* result_out,
                                   CfIntVec* assignment_out,
-                                  bool* satisfied_out) {
+                                  bool* satisfied_out,
+                                  bool synthesis_branching) {
   int rc = 0;
   CfSolver* repair = NULL;
   unsigned char* present = NULL;
@@ -610,6 +611,7 @@ static int cf_transform_repair_solve(const char* repair_label,
   }
   {
     CfOptions repair_options = cf_options_library_default();
+    repair_options.synthesis_branching = synthesis_branching ? 1 : 0;
     if (cf_configure(repair, &repair_options) != CF_OK ||
         repair->terminal_error) {
       rc = 1;
@@ -1346,7 +1348,8 @@ static void cf_print_config(const char* input_path, const CfOptions* opt,
   printf("bump_reasons=%s\n", cf_bool_str(opt->reason_bumping != 0));
   printf("clause_shrinking=%s\n", cf_bool_str(opt->clause_shrinking != 0));
   printf("shrink=%s\n", cf_bool_str(opt->clause_shrinking != 0));
-  printf("synthesis_branching=false\n");
+  printf("synthesis_branching=%s\n",
+         cf_bool_str(opt->synthesis_branching != 0));
   printf("clause_subsumption=%s\n", cf_bool_str(opt->clause_subsumption != 0));
   printf("binary_implication_simplification=%s\n",
          cf_bool_str(opt->binary_implication_simplification != 0));
@@ -1981,6 +1984,8 @@ int main(int argc, char** argv) {
       opt.rephase_kissat = 0;
     } else if (strcmp(arg, "--clause-subsumption") == 0) {
       opt.clause_subsumption = 1;
+    } else if (strcmp(arg, "--synthesis-branching") == 0) {
+      opt.synthesis_branching = 1;
     } else if (strcmp(arg, "--binary-implication-simplification") == 0) {
       opt.binary_implication_simplification = 1;
     } else if (strcmp(arg, "--seed") == 0) {
@@ -5589,7 +5594,8 @@ int main(int argc, char** argv) {
             "symmetry", &sym_original_formula, &sym_solved_formula, sym_decl,
             sym_used, &transform_assignment,
             progress_enabled ? &progress : NULL, time_limit, started_ns,
-            &repaired_result, &repair_assignment, &repair_satisfied);
+            &repaired_result, &repair_assignment, &repair_satisfied,
+            opt.synthesis_branching != 0);
         if (repair_rc == 1) {
           CfIntVec_free(&repair_assignment);
           sym_failed = true;
@@ -5662,7 +5668,8 @@ int main(int argc, char** argv) {
           "binary-factor", &transform_original, NULL, declared_variables,
           transform_original_maxvar,
           &transform_assignment, progress_enabled ? &progress : NULL, time_limit,
-          started_ns, &repaired_result, &repair_assignment, &repair_satisfied);
+          started_ns, &repaired_result, &repair_assignment, &repair_satisfied,
+            opt.synthesis_branching != 0);
       if (repair_rc == 1) {
         CfIntVec_free(&repair_assignment);
         fprintf(stderr, "synsat: out of memory\n");
@@ -5734,7 +5741,8 @@ int main(int argc, char** argv) {
           "feature-transform", &transform_original, NULL, declared_variables,
           transform_original_maxvar,
           &transform_assignment, progress_enabled ? &progress : NULL, time_limit,
-          started_ns, &repaired_result, &repair_assignment, &repair_satisfied);
+          started_ns, &repaired_result, &repair_assignment, &repair_satisfied,
+            opt.synthesis_branching != 0);
       if (repair_rc == 1) {
         CfIntVec_free(&repair_assignment);
         fprintf(stderr, "synsat: out of memory\n");

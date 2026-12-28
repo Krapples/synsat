@@ -1,5 +1,5 @@
 # math_cli.cmake - CLI parity for math_certificate against the C++
-# math_certificate oracle (certificates/math_certificate_main.cpp):
+# math_certificate oracle (the former C++ math_certificate_main.cpp):
 # exact JSON stdout and exit codes (0 verified, 1 invalid, 2 usage/open).
 if(NOT EXE)
   message(FATAL_ERROR "EXE not set")

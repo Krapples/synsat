@@ -15,7 +15,7 @@ Outputs (all LF, written as bytes; paths relative to --root):
 
   * completions/synsat.bash/.zsh/.ps1            solver (byte-identical
     to the previously hand-maintained files);
-  * completions/synsat_synth_c.bash/.zsh/.ps1   synsat_synth_c (new);
+  * completions/synsat_synth.bash/.zsh/.ps1   synsat_synth (new);
   * docs/man/synsat.1, docs/man/synsat_synth.1  man pages (the solver
     page's prose templates are pinned to the landed page; see below).
 
@@ -216,16 +216,16 @@ SOLVER_BODY = {
 "--binary-strengthen-lbd": "Enable binary strengthening skipping clauses with lbd above N (unlimited by default).",
 "--binary-strengthen-budget": "Enable binary strengthening with implication\\-entry scan budget N per conflict (unlimited by default).",
 "--version": "Print the synsat version, git hash and build type (form: synsat version 0.10.0 git HASH build TYPE, with the hash and type from configure time) and exit 0.",
-"--help": "Print usage and exit 0. The usage text lists every registry flag name, including the deferred flags in UNSUPPORTED FLAGS below, which appear unmarked there but exit 2 in this build; this page records which names are actually accepted.",
+"--help": "Print usage and exit 0. The usage text lists every registry flag name; this page records which names are actually accepted (13A3: all 93 are accepted).",
 '--certified': 'Require a proof\\-backed emitted verdict. Internal proof recording is enabled even when no proof file is requested (no artifact is written then); the sequential \\fB\\-\\-symmetry\\fR/\\fB\\-\\-feature\\-transform\\fR/\\fB\\-\\-binary\\-factor\\fR transforms are fenced off with a \\fBc certified:\\fR notice and the original CNF is proof\\-solved instead, \\fB\\-\\-xor\\-gauss\\fR self\\-checked builders run as under \\fB\\-\\-lrup\\fR, and an UNSAT verdict without a proof\\-backed tier is demoted to UNKNOWN (exit 0). Also spelled \\fB\\-\\-require\\-proof\\fR. Under \\fB\\-\\-certified\\fR a competitive UNSAT winner is discarded and re\\-solved sequentially with proof recording (SAT winners are used as\\-is); \\fB\\-\\-cubes\\fR without \\fB\\-\\-cube\\-lrup\\fR is fenced off under \\fB\\-\\-certified\\fR (\\fBc certified:\\fR notice; sequential proof\\-recording solve instead), while \\fB\\-\\-cube\\-lrup\\fR provides the checkable cube certificate.',
 '--require-proof': 'Alias spelling of \\fB\\-\\-certified\\fR (reporting only): an UNSAT verdict is emitted only with a proof\\-backed tier, otherwise UNKNOWN/exit 0; SAT with \\fB\\-\\-no\\-model\\fR stays unverified exit 10.',
 '--check-proof': 'Verify a proof against a CNF (\\fBsynsat \\-\\-check\\-proof\\fR \\fICNF PROOF\\fR): sniffs DRUP text, LRUP text, LRUP binary, and Farkas v1/v2\\-staged certificates and prints a one\\-line JSON verdict to stdout, exiting 0 when verified and 1 when rejected (2 on usage/io error). No solving happens in this mode; combining it with \\fB\\-\\-diagnose\\fR is refused (exit 2).',
+"--synthesis-branching": "Enable synthesis branching (role-multiplier decision scoring). Accepted since 13A3 (formerly deferred, exit 2).",
 }
 
-SOLVER_DEFERRED = {
-# solver-side synthesis branching (accepted by synsat_synth_c)
-"--synthesis-branching": "Enable synthesis branching. Deferred in this program (exit 2); the synthesis program synsat_synth_c accepts it.",
-}
+# 13A3-6a: --synthesis-branching flipped DEFERRED -> ACCEPTED in
+# cf_registry.h; no deferred solver flags remain.
+SOLVER_DEFERRED = {}
 
 def gen_solver(entries):
     accepted = {n: a for n, _k, a, _h, _d, s in entries if s == "ACCEPTED"}
@@ -266,13 +266,6 @@ def gen_solver(entries):
           "exit 2 with the message \\fBunsupported in cfull prototype:\\fR \\fIflag\\fR.",
           f"The \\fB\\-\\-help\\fR text lists all {len(entries)} names unmarked; this page is",
           "the record of which names the built executable actually accepts.",
-          "An opt\\-in C++ solver can still be built as",
-          ".BR synsat_cpp",
-          "(\\fBSYNSAT_CPP_SOLVER=ON\\fR, or \\fBbuild.ps1 \\-CppSolver\\fR); it",
-          "implements the full option set, including the deferred flags",
-          "above. Its \\fB\\-\\-help\\fR, \\fB\\-\\-version\\fR, and \\fB\\-\\-print\\-config\\fR",
-          "output match this program's byte\\-for\\-byte at the same",
-          "configure\\-time commit.",
           ".PP",
           ".B synsat",
           "reads a DIMACS CNF formula (from \\fIFILE.cnf\\fR, or standard",
@@ -477,7 +470,7 @@ SYNTH_OVERRIDES = {
 "--cubes": "Cube workers per budget (0 = off; the internal default when the flag is absent is auto (\\-1), which runs sequentially in this build; negative values exit 2). A positive N runs the static last\\-gate fanin\\-pair cube split at \\fB\\-\\-cube\\-depth\\fR, solved concurrently by min(N, hardware concurrency, cube count) workers, one reused encoding per worker. UNSAT cubes_solved counts in the budget JSON are exact; SAT\\-path cube counts and solver statistics are schedule\\-dependent (verdicts and witness validity are not). With \\fB\\-\\-cubes > 0\\fR, proof output of any kind (\\fB\\-\\-proof\\-prefix\\fR, \\fB\\-\\-lrup\\-prefix\\fR, \\fB\\-\\-lrup\\-binary\\-prefix\\fR, \\fB\\-\\-cube\\-lrup\\fR, \\fB\\-\\-check\\-proofs\\fR, \\fB\\-\\-check\\-joined\\-drup\\fR, \\fB\\-\\-math\\-certificate\\fR, \\fB\\-\\-math\\-certificate\\-db\\fR) and \\fB\\-\\-trace\\-cnf\\fR are refused (exit 2; cube proof packages are Phase 11b).",
 "--cube-depth": "Cube split depth in gates (d >= 1; default 2; values below 1 exit 2). The depth is clamped to the budget and lowered until the cube count fits the 2^18 certificate cap; a depth\\-1 count above the cap exits 2 (\\fBcube split: depth\\-1 cube count exceeds the limit\\fR). Used only with \\fB\\-\\-cubes > 0\\fR.",
 "--trace-cnf": "Trace CEGAR CNFs under this output prefix (default: none). It does not combine with \\fB\\-\\-auto\\fR (refused in this build) or with \\fB\\-\\-cubes > 0\\fR (exit 2: \\fBthe cube split does not record the CEGAR CNF trace\\fR).",
-"--help": "Print usage to stderr and exit 0 (also spelled \\-h). Accepted only by the main parser; after \\fB\\-\\-multi\\-output\\fR it is not a recognized flag and is rejected (exit 2). The usage text is byte\\-identical to the C++ tool's modulo the program\\-name token (synsat_synth_c here, synsat_synth there).",
+"--help": "Print usage to stderr and exit 0 (also spelled \\-h). Accepted only by the main parser; after \\fB\\-\\-multi\\-output\\fR it is not a recognized flag and is rejected (exit 2).",
 "--n": "Number of inputs (main: 0..6, or 0..16 with \\fB\\-\\-table\\-file\\fR; multi\\-output: 0..6). Default: required. Accepted by both the main and multi\\-output parsers.",
 "--tt": "Truth table as HEX bits (bit t is the target value at assignment row t; input i is bit i of t). Default: required (or \\fB\\-\\-table\\-file\\fR). Bits outside the 2^n rows are rejected.",
 "--care": "Care mask as HEX bits for \\fB\\-\\-tt\\fR rows (default: all rows (full mask)). Bits outside the 2^n rows are rejected.",
@@ -509,36 +502,31 @@ def gen_synth(table):
     refused_all = set(SYNTH_REFUSED) | set(SYNTH_REFUSED_VALUE)
     implemented = [n for n in names if n not in refused_all]
     L = []
-    L += ['.TH SYNSAT_SYNTH_C 1 "2026" "synsat_synth_c 0.10.0" "User Commands"',
+    L += ['.TH SYNSAT_SYNTH 1 "2026" "synsat_synth 0.10.0" "User Commands"',
           ".SH NAME",
-          "synsat_synth_c \\- exact AIG circuit synthesis from a truth table",
+          "synsat_synth \\- exact AIG circuit synthesis from a truth table",
           ".SH SYNOPSIS",
-          ".B synsat_synth_c",
+          ".B synsat_synth",
           "[\\fIOPTIONS\\fR]",
           ".br",
-          ".B synsat_synth_c \\-\\-help",
+          ".B synsat_synth \\-\\-help",
           ".br",
-          ".B synsat_synth_c \\-\\-version",
+          ".B synsat_synth \\-\\-version",
           ".SH DESCRIPTION",
           ".PP",
           ".B Note on which program this page describes:",
-          "the default build installs the C transition executable",
-          ".B synsat_synth_c",
-          "(csynth/), and this page documents that program. The page file",
-          "keeps its historical name, synsat_synth.1, until the Phase 13",
-          "cutover renames synsat_synth_c to synsat_synth. The opt\\-in C++",
-          "tool synsat_synth implements the full option registry;",
-          "synsat_synth_c implements the single\\-thread search plus the",
+          "the build installs the C executable",
+          ".B synsat_synth",
+          "(csynth/; 13A3 renamed the transition executable from its",
+          "former _c-suffixed name), and this page documents that program.",
+          "It implements the single\\-thread search plus the",
           "static cube split documented under OPTIONS below and refuses",
           "the remaining parallel/auto/census",
           "flags listed under NOT IMPLEMENTED IN THIS BUILD with exit 2.",
-          "Its \\fB\\-\\-help\\fR text is byte\\-identical to the C++ tool's modulo",
-          "the program\\-name token (synsat_synth_c here, synsat_synth",
-          "there). One deliberate divergence: \\fB\\-\\-version\\fR exists only in",
-          "this build (prints \\fBsynsat_synth_c version 0.10.0\\fR on stdout,",
-          "exit 0); the C++ tool rejects it as an unknown option (exit 2).",
+          "\\fB\\-\\-version\\fR prints \\fBsynsat_synth version 0.10.0\\fR on",
+          "stdout, exit 0.",
           ".PP",
-          "The synsat_synth_c program searches for a small circuit",
+          "The synsat_synth program searches for a small circuit",
           "implementing a specified Boolean function. In its main,",
           "single\\-output mode it tries increasing gate budgets from a",
           "proved lower bound \\-\\-start up to \\-\\-max, and reports the first",
@@ -551,7 +539,7 @@ def gen_synth(table):
           "\"gates\", where gate i is [truth_table, fanin0, fanin1] over node",
           "numbers: inputs are nodes 0 to n\\-1 and gate i drives node n+i.",
           "Run",
-          ".B synsat_synth_c \\-\\-help",
+          ".B synsat_synth \\-\\-help",
           "for the full, authoritative usage. Its two synopsis lines are the",
           "forms below, assembled from the option registry in",
           "csynth/cs_main.c (kHelpTable, 118 entries); the main\\-mode",
@@ -559,7 +547,7 @@ def gen_synth(table):
           "multi\\-output\\-only options.",
           ".PP",
           ".B Synopsis (main, single-output):",
-          ".B synsat_synth_c",
+          ".B synsat_synth",
           "\\-\\-n N (\\-\\-tt HEX [\\-\\-care HEX] | \\-\\-table\\-file PATH) \\-\\-start LB \\-\\-max",
           "K [\\-\\-no\\-cegar] [\\-\\-initial\\-rows N] [\\-\\-seed N] [\\-\\-cegar\\-order",
           "random|first|diverse|information\\-gain] [\\-\\-reuse\\-cegar\\-rows]",
@@ -605,7 +593,7 @@ def gen_synth(table):
           "PATH | \\-\\-lrup\\-binary\\-prefix PATH] [\\-\\-aiger\\-out FILE]",
           "[\\-\\-proof\\-timing] [\\-\\-check\\-joined\\-drup] [\\-\\-synthesis\\-branching]",
           ".br",
-          ".B synsat_synth_c",
+          ".B synsat_synth",
           "\\-\\-multi\\-output \\-\\-n N \\-\\-target HEX[/CARE] [\\-\\-target HEX[/CARE] ...]",
           "\\-\\-max K [\\-\\-basis free\\-complement|counted\\-not]",
           "[\\-\\-component\\-support\\-bound true] [\\-\\-quadratic\\-profile\\-bound true]",
@@ -666,13 +654,13 @@ def gen_synth(table):
     # --version: C-only, not in the 118-entry table (documented exception).
     L += [".TP",
           ".B \\-\\-version",
-          "Print \\fBsynsat_synth_c version 0.10.0\\fR on stdout and exit 0. C\\-only addition: this flag is not in the 118\\-entry registry and the C++ synsat_synth tool rejects it as an unknown option (exit 2). Kept as a documented divergence."]
+          "Print \\fBsynsat_synth version 0.10.0\\fR on stdout and exit 0. This flag is not in the 118\\-entry registry."]
     L += [".SH \"NOT IMPLEMENTED IN THIS BUILD\"",
           ".PP",
           "The flags in this section are in the 118\\-entry registry and in",
           "\\fB\\-\\-help\\fR, but this build refuses them cleanly (exit 2, never",
           "silently accepted\\-and\\-ignored) with the stderr message",
-          "\\fBsynsat_synth_c: FLAG is not implemented in this build (PHASE)\\fR.",
+          "\\fBsynsat_synth: FLAG is not implemented in this build (PHASE)\\fR.",
           "They are grouped by the owning phase. The census/SOB",
           "environment knobs SYNSAT_DECISION_CENSUS and SYNSAT_SOB_ARM are",
           "likewise refused when enabled (see Trust tiers above).",
@@ -686,7 +674,7 @@ def gen_synth(table):
             L += [".TP"] + entry_head(n, amap[n]) + [SYNTH_REFUSED_VALUE[n]]
     L += [".SH \"EXIT STATUS\"",
           ".PP",
-          "Exit status for synsat_synth_c is as follows. 0: \\-\\-help/\\-h or",
+          "Exit status for synsat_synth is as follows. 0: \\-\\-help/\\-h or",
           "\\-\\-version printed; a \\-\\-bound\\-only run completed; a",
           "\\-\\-construct\\-only run found a witness; a main search finished",
           "SAT or UNSAT_WITHIN_RANGE; or a multi\\-output run completed (any",
@@ -705,19 +693,19 @@ def gen_synth(table):
           "starting bound 8) end to end. From a clean working directory",
           "containing parity4.table from that bundle, the starting bound",
           "alone is:",
-          ".B synsat_synth_c \\-\\-n 4 \\-\\-table\\-file parity4.table \\-\\-bound\\-only",
+          ".B synsat_synth \\-\\-n 4 \\-\\-table\\-file parity4.table \\-\\-bound\\-only",
           "which prints a JSON line with \"lower_bound\":8 and",
           "\"archived_bounds_enabled\":false. The same bound as an",
           "independently checked mathematical certificate is obtained by:",
-          ".B synsat_synth_c \\-\\-n 4 \\-\\-table\\-file parity4.table \\-\\-bound\\-only \\-\\-math\\-certificate parity4.mathcert",
+          ".B synsat_synth \\-\\-n 4 \\-\\-table\\-file parity4.table \\-\\-bound\\-only \\-\\-math\\-certificate parity4.mathcert",
           "and then checking the written file with:",
           ".B math_certificate parity4.mathcert",
           "The optimum witness at nine gates (single worker, non\\-CEGAR",
           "encoding, as pinned by the bundle test) is:",
-          ".B synsat_synth_c \\-\\-n 4 \\-\\-table\\-file parity4.table \\-\\-start 9 \\-\\-max 9 \\-\\-no\\-cegar \\-\\-cubes 0 \\-\\-seed 0 \\-\\-aiger\\-out parity4.aag",
+          ".B synsat_synth \\-\\-n 4 \\-\\-table\\-file parity4.table \\-\\-start 9 \\-\\-max 9 \\-\\-no\\-cegar \\-\\-cubes 0 \\-\\-seed 0 \\-\\-aiger\\-out parity4.aag",
           "and the refutation at eight gates, with the LRUP proof written",
           "under the prefix and checked in\\-process, is:",
-          ".B synsat_synth_c \\-\\-n 4 \\-\\-table\\-file parity4.table \\-\\-start 8 \\-\\-max 8 \\-\\-no\\-cegar \\-\\-cubes 0 \\-\\-seed 0 \\-\\-lrup\\-prefix unsat8 \\-\\-check\\-proofs",
+          ".B synsat_synth \\-\\-n 4 \\-\\-table\\-file parity4.table \\-\\-start 8 \\-\\-max 8 \\-\\-no\\-cegar \\-\\-cubes 0 \\-\\-seed 0 \\-\\-lrup\\-prefix unsat8 \\-\\-check\\-proofs",
           "The eight\\-gate proof can then be independently re\\-checked with:",
           ".B lrup_check unsat8.k8.cnf unsat8.k8.lrat",
           "(exit 0 when the refutation is verified).",
@@ -743,17 +731,17 @@ def check_coverage(page_text: str, registry_names, extra_allowed=()):
 # ---- completion template constants (extracted from the
 # landed completions by the assembly step; validated at
 # runtime against the registries) ----
-SOLVER_BASH_HEAD_BEFORE_COUNTS = ['# synsat(1) completion for bash.', '#', '# Flag list mechanically extracted from cdcl/synsat_options.hpp (kept in', '# sync by tests/check_flag_parity.py):']
+SOLVER_BASH_HEAD_BEFORE_COUNTS = ['# synsat(1) completion for bash.', '#', '# Flag list mechanically extracted from cfull/cf_registry.h (kept in', '# sync by tests/check_flag_parity.py):']
 SOLVER_BASH_HEAD_AFTER_COUNTS = ['# --file/--out-file are arguments of the external satsuma tool, not synsat,', '# and are deliberately absent. --check-proof is a boolean mode flag whose', '# CNF and PROOF arguments are positional files (`synsat --check-proof CNF', '# PROOF`).', '# PowerShell: dot-source completions/synsat.ps1 (Register-ArgumentCompleter).', '_synsat() {', '    local cur prev', '    cur="${COMP_WORDS[COMP_CWORD]}"', '    if [[ $COMP_CWORD -gt 0 ]]; then', '        prev="${COMP_WORDS[COMP_CWORD-1]}"', '    else', '        prev=""', '    fi']
 SOLVER_BASH_MID = ['    # Value completion for the previous word (skipped when completing a new', '    # flag, so e.g. `--check-proof --...` still offers flags).', '    if [[ "$cur" != -* ]]; then', '        case "$prev" in']
 SOLVER_BASH_TAIL = ['        esac', '    fi', '    if [[ "$cur" == -* ]]; then', '        COMPREPLY=( $(compgen -W "$flags" -- "$cur") )', '        return', '    fi', '    # Positional argument: the DIMACS input file.', '    COMPREPLY=( $(compgen -f -- "$cur") )', '}', 'complete -F _synsat synsat']
 SOLVER_BASH_FILE_ORDER = ['--proof', '--lrup', '--lrup-binary', '--cube-lrup', '--satsuma', '--dump-transformed-cnf', '--check-proof', '--initial-phases', '--kissat']
 SOLVER_NUMERIC_ORDER = ['--binary-factor-bound', '--binary-strengthen-budget', '--competitive-threads', '--binary-strengthen-lbd', '--binary-strengthen-size', '--cold-restart-interval', '--cube-depth', '--cube-lookahead', '--cube-memory', '--cube-split-seconds', '--cubes', '--eliminate-per-round', '--inprocess-interval', '--reduce-increment', '--reduce-interval', '--seed', '--symmetry-limit', '--time-limit', '--binary-factor-gate', '--conflicts']
-SOLVER_ZSH_HEAD_BEFORE_COUNTS = ['#compdef synsat', '# synsat(1) completion for zsh.', '#', '# Flag list mechanically extracted from cdcl/synsat_options.hpp (kept in', '# sync by tests/check_flag_parity.py):']
+SOLVER_ZSH_HEAD_BEFORE_COUNTS = ['#compdef synsat', '# synsat(1) completion for zsh.', '#', '# Flag list mechanically extracted from cfull/cf_registry.h (kept in', '# sync by tests/check_flag_parity.py):']
 SOLVER_ZSH_HEAD_AFTER_COUNTS = ['# --file/--out-file are arguments of the external satsuma tool, not synsat,', '# and are deliberately absent. --stats=json is an alias of --stats-json.', '# --check-proof is a boolean mode flag whose CNF and PROOF arguments are', '# positional files (`synsat --check-proof CNF PROOF`).', '# PowerShell: dot-source completions/synsat.ps1 (Register-ArgumentCompleter).', '_synsat() {', '  local -a opts', '  opts=(']
 SOLVER_ZSH_TAIL = ['    \'*:input file:_files -g "*.cnf"\'', '  )', '  _arguments -C $opts', '}', '_synsat "$@"']
 SOLVER_ZSH_DESCS = {'--binary-factor': 'unverified binary-clause factorization preprocessing', '--binary-factor-bound': 'apply binary factorization only above this reduction bound', '--binary-factor-gate': 'Admit binary-factor only if binary-clause reduction is >= PCT percent or it introduces >= 100 aux vars (0 = off)', '--binary-implication-simplification': 'binary implication simplification', '--binary-strengthen': 'enable binary strengthening (full pass)', '--binary-strengthen-budget': 'binary strengthening scan budget', '--binary-strengthen-glucose': 'binary strengthening with Glucose limits', '--binary-strengthen-lbd': 'binary strengthening max LBD', '--binary-strengthen-size': 'binary strengthening max clause size', '--blocking-literals': 'enable blocking literals (the default)', '--bump-reasons': 'bump reasons on conflict', '--certified': 'Require a proof-backed emitted verdict (fences off unverified lanes; competitive UNSAT is re-solved with proof recording)', '--check-proof': 'verify a DRUP/LRUP proof (with positional CNF and PROOF files)', '--clause-subsumption': 'clause subsumption strengthening', '--cold-restart-interval': 'cold restart interval (requires --seed > 0)', '--competitive': 'run all competitive strategies (--specialists --iterative-symmetry --preprocess-race --sharing-portfolio)', '--competitive-threads': 'cap competitive lane threads (0=auto)', '--conflicts': 'Plain CDCL conflict limit (0 = unlimited)', '--cube-depth': 'max cube depth (1..40)', '--cube-inprocess': 'cube workers inprocess too', '--cube-lookahead': 'cube lookahead candidates (1..1024)', '--cube-lrup': 'binary cube LRUP output file (needs --cubes)', '--cube-memory': 'cube memory budget in GB for the whole process', '--cube-split-seconds': 'cube splitting budget in seconds', '--cubes': 'cube-and-conquer worker threads', '--diagnose': 'load input and print scout report (enc histogram, fingerprint, AMO/XOR/Farkas counts) to stdout and exit 0 without solving', '--dump-transformed-cnf': 'write the transformed CNF (for --symmetry/--feature-transform/--binary-factor)', '--eliminate': 'enable variable elimination inprocessing', '--eliminate-per-round': 'variables eliminated per inprocessing round', '--feature-transform': 'unverified pair-feature preprocessing', '--help': 'print usage and exit', '--initial-phases': 'Seed per-variable saved phases from a strict Kissat-model file (plain CDCL only)', '--initial-polarity': 'initial variable polarity', '--inprocess': 'enable probe, vivify, subsume and eliminate inprocessing', '--inprocess-anytime': 'anytime inprocessing', '--inprocess-interval': 'inprocessing interval', '--iterative-symmetry': 'iterative symmetry breaking strategy', '--kissat': 'Path to the external kissat helper (competitive lanes, --kissat-wrapper)', '--kissat-wrapper': 'Sequential one-core kissat wrapper mode', '--lrup': 'LRUP proof output file', '--lrup-binary': 'binary LRUP proof output file', '--modes': 'mode switching (the default)', '--modes-stable': 'mode switching, stable only', '--modes-vmtf': 'mode switching, focused VMTF', '--modes-vsids': 'mode switching, VSIDS', '--no-arena-order': 'disable arena ordering', '--no-binary-strengthen': 'disable binary strengthening (the default)', '--no-blocking-literals': 'disable blocking literals', '--no-cube-root': 'all cube workers take cubes (no root worker)', '--no-cube-share': 'disable cube clause sharing', '--no-eliminate': 'disable variable elimination', '--no-model': 'suppress model (v-line) output on SAT', '--no-modes': 'disable mode switching', '--no-probe': 'disable probing', '--no-progress': 'Disable progress updates', '--no-rephase-kissat': 'Use legacy rephasing (B,O,B,I)', '--no-shrink': 'disable clause shrinking', '--no-substitute': 'disable substitution', '--no-subsume': 'disable subsumption inprocessing', '--no-vivify': 'disable vivification', '--phase-timing': 'enable per-phase ns timers in --stats-json (plain CDCL only; default off)', '--preprocess-race': 'preprocessing race strategy', '--print-config': 'print effective key=value configuration to stdout and exit 0', '--probe': 'enable probing inprocessing', '--progress': 'Force periodic progress updates on stderr', '--proof': 'DRUP proof output file', '--reduce': 'clause database reduction policy', '--reduce-increment': 'reduction increment', '--reduce-interval': 'reduction interval', '--rephase-kissat': 'Use Kissat-style rephasing inside mode switching', '--require-proof': 'alias of --certified: UNSAT only with a proof-backed tier, else UNKNOWN/exit 0', '--restart': 'restart policy', '--reuse-trail': 'reuse trail on restart', '--router-shadow': 'Log the router fingerprint tier label (observability only)', '--satsuma': 'path to the satsuma executable', '--seed': 'random seed', '--sharing-portfolio': 'sharing portfolio strategy', '--shrink': 'enable all-UIP clause shrinking', '--specialists': 'specialist portfolio strategy', '--stall-inprocess': 'stall-triggered inprocessing', '--stats': 'print solver statistics', '--stats-json': 'emit one JSON stats line to stderr with --stats (also --stats=json)', '--strategy': 'Select search strategy (auto = competitive race plus router shadow label)', '--substitute': 'enable substitution inprocessing', '--subsume': 'enable subsumption inprocessing', '--symmetry': 'unverified symmetry breaking with satsuma', '--symmetry-limit': 'symmetry breaking time limit in seconds', '--synthesis-branching': 'synthesis branching', '--time-limit': 'time limit in seconds', '--version': 'print version and exit', '--vivify': 'enable vivification inprocessing', '--vmtf': 'enable VMTF', '--xor-gauss': 'unverified OR-pair XOR/Gauss preprocessing'}
-SOLVER_PS1_HEAD_BEFORE_COUNTS = ['# synsat(1) completion for PowerShell.', '#', '# PowerShell has no auto-discovered completion-file directory, so this', '# script registers an argument completer when dot-sourced, e.g.:', '#   . .\\completions\\synsat.ps1', '# (add that line to $PROFILE to make it permanent).', '#', '# Flag list mechanically extracted from cdcl/synsat_options.hpp (kept in', '# sync by tests/check_flag_parity.py):']
+SOLVER_PS1_HEAD_BEFORE_COUNTS = ['# synsat(1) completion for PowerShell.', '#', '# PowerShell has no auto-discovered completion-file directory, so this', '# script registers an argument completer when dot-sourced, e.g.:', '#   . .\\completions\\synsat.ps1', '# (add that line to $PROFILE to make it permanent).', '#', '# Flag list mechanically extracted from cfull/cf_registry.h (kept in', '# sync by tests/check_flag_parity.py):']
 SOLVER_PS1_HEAD_AFTER_COUNTS = ['# The --file/--out-file spellings are arguments of the external satsuma', '# tool, not synsat, and are deliberately absent. --check-proof is a', '# boolean mode flag whose CNF and PROOF arguments are positional files.', '# Value handling mirrors completions/synsat.bash and synsat.zsh: enum', '# values are completed for --reduce/--restart/--initial-polarity/', '# --strategy, files for the eight file-valued flags and for the', '# positional DIMACS input, and nothing for numeric-valued flags.', 'if (Get-Command Register-ArgumentCompleter -ErrorAction SilentlyContinue) {', "    Register-ArgumentCompleter -CommandName 'synsat' -ScriptBlock {", '        param($wordToComplete, $commandAst, $cursorPosition)', '']
 SOLVER_PS1_FLAG_BREAK_AFTER = ['--binary-factor-gate', '--binary-strengthen', '--binary-strengthen-glucose', '--binary-strengthen-size', '--certified', '--cold-restart-interval', '--conflicts', '--cube-lookahead', '--cubes', '--eliminate', '--help', '--inprocess', '--inprocess-interval', '--lrup', '--modes-vmtf', '--no-binary-strengthen', '--no-cube-share', '--no-probe', '--no-shrink', '--no-vivify', '--progress', '--reduce-interval', '--router-shadow', '--shrink', '--stats-json', '--subsume', '--synthesis-branching']
 SOLVER_PS1_REST = ['        function Get-SynsatFileCompletion {', '            param([string]$Prefix)', "            $leaf = ''", "            $typedDir = ''", "            $dir = '.'", '            if ($Prefix) {', "                $sepIndex = [Math]::Max($Prefix.LastIndexOf('\\'), $Prefix.LastIndexOf('/'))", '                if ($sepIndex -ge 0) {', '                    $typedDir = $Prefix.Substring(0, $sepIndex + 1)', '                    $leaf = $Prefix.Substring($sepIndex + 1)', '                    $dir = $typedDir', '                } else {', '                    $leaf = $Prefix', '                }', '            }', '            Get-ChildItem -LiteralPath $dir -Force -ErrorAction SilentlyContinue |', '                Sort-Object Name |', '                Where-Object {', '                    -not $leaf -or', '                    $_.Name.StartsWith($leaf, [System.StringComparison]::OrdinalIgnoreCase)', '                } |', '                ForEach-Object {', '                    $text = $typedDir + $_.Name', '                    $listItem = $_.Name', '                    if ($_.PSIsContainer) {', '                        $text += [System.IO.Path]::DirectorySeparatorChar', '                        $listItem += [System.IO.Path]::DirectorySeparatorChar', '                    }', '                    [System.Management.Automation.CompletionResult]::new(', '                        $text, $listItem,', '                        [System.Management.Automation.CompletionResultType]::ParameterValue,', '                        $text)', '                }', '        }', '', '        # The token before the word being completed, if any. Elements at', '        # or after the cursor belong to the word itself (or later input).', '        $prev = $null', '        $beforeCursor = @()', '        foreach ($element in $commandAst.CommandElements) {', '            if ($element.Extent.StartOffset -ge $cursorPosition) { break }', '            $beforeCursor += $element', '        }', '        if ($beforeCursor.Count -ge 1) {', '            $prevIndex = $beforeCursor.Count - 1', '            if ($wordToComplete) { $prevIndex -= 1 }', '            if ($prevIndex -ge 1) {', '                $prev = $beforeCursor[$prevIndex].Extent.Text', '            }', '        }', '', '        # Completing a new flag (mirrors bash: flags win even when the', '        # previous word takes a value, e.g. `--check-proof --...`).', "        if ($wordToComplete -like '-*') {", '            $flags |', '                Where-Object {', '                    $_.StartsWith($wordToComplete, [System.StringComparison]::OrdinalIgnoreCase)', '                } |', '                ForEach-Object {', '                    [System.Management.Automation.CompletionResult]::new(', '                        $_, $_,', '                        [System.Management.Automation.CompletionResultType]::ParameterName,', '                        $_)', '                }', '            return', '        }', '', '        if ($prev -and $enumValues.ContainsKey($prev)) {', '            $enumValues[$prev] |', '                Where-Object {', '                    $_.StartsWith($wordToComplete, [System.StringComparison]::OrdinalIgnoreCase)', '                } |', '                ForEach-Object {', '                    [System.Management.Automation.CompletionResult]::new(', '                        $_, $_,', '                        [System.Management.Automation.CompletionResultType]::ParameterValue,', '                        $_)', '                }', '            return', '        }', '', '        if ($prev -and $numericFlags -contains $prev) {', '            # Numeric value: nothing to complete. Echo the current word', '            # (a space when it is empty) because PowerShell discards an', '            # empty result and then falls back to file completion, which', '            # would offer filenames as numeric values.', "            $echo = ' '", '            if ($wordToComplete) { $echo = $wordToComplete }', '            [System.Management.Automation.CompletionResult]::new(', '                $echo, $echo,', '                [System.Management.Automation.CompletionResultType]::ParameterValue,', '                $echo)', '            return', '        }', '', '        # File-valued flag, or the positional DIMACS input file.', '        Get-SynsatFileCompletion -Prefix $wordToComplete', '    }', '}']
@@ -1028,7 +1016,7 @@ def gen_synth_bash(table: list, sets: dict) -> str:
     by_name = {e[0]: e for e in table}
     mode_name = sets["mode"][0]
     L = []
-    L += ["# synsat_synth_c(1) completion for bash.",
+    L += ["# synsat_synth(1) completion for bash.",
           "#",
           "# Generated by tools/gen_surfaces.py from csynth/cs_main.c",
           f"# (kHelpTable, {n} entries). Do not edit by hand; run",
@@ -1043,9 +1031,9 @@ def gen_synth_bash(table: list, sets: dict) -> str:
           "# --help is not accepted there). Enum values complete for",
           "# enum flags, files for file-valued flags, and nothing for",
           "# other valued flags.",
-          "# PowerShell: dot-source completions/synsat_synth_c.ps1",
+          "# PowerShell: dot-source completions/synsat_synth.ps1",
           "# (Register-ArgumentCompleter).",
-          "_synsat_synth_c() {",
+          "_synsat_synth() {",
           "    local cur prev first",
           '    cur="${COMP_WORDS[COMP_CWORD]}"',
           "    if [[ $COMP_CWORD -gt 0 ]]; then",
@@ -1118,7 +1106,7 @@ def gen_synth_bash(table: list, sets: dict) -> str:
           "    # of a preceding valued flag (handled above).",
           "    return",
           "}",
-          "complete -F _synsat_synth_c synsat_synth_c"]
+          "complete -F _synsat_synth synsat_synth"]
     return "\n".join(L) + "\n"
 
 
@@ -1134,8 +1122,8 @@ def gen_synth_zsh(table: list, sets: dict) -> str:
     by_name = {e[0]: e for e in table}
     mode_name = sets["mode"][0]
     L = []
-    L += ["#compdef synsat_synth_c",
-          "# synsat_synth_c(1) completion for zsh.",
+    L += ["#compdef synsat_synth",
+          "# synsat_synth(1) completion for zsh.",
           "#",
           "# Generated by tools/gen_surfaces.py from csynth/cs_main.c",
           f"# (kHelpTable, {n} entries). Do not edit by hand; run",
@@ -1145,7 +1133,7 @@ def gen_synth_zsh(table: list, sets: dict) -> str:
           "# single quotes escaped. After --multi-output (argv[1] only)",
           "# only the multi-output flag set is offered, mirroring",
           "# cs_main.c; there is no positional argument.",
-          "_synsat_synth_c() {",
+          "_synsat_synth() {",
           "  local -a opts",
           f"  if (( CURRENT > 2 )) && [[ $words[2] == {mode_name} ]]; then",
           "    opts=("]
@@ -1169,18 +1157,18 @@ def gen_synth_zsh(table: list, sets: dict) -> str:
           "  fi",
           "  _arguments -C $opts",
           "}",
-          '_synsat_synth_c "$@"']
+          '_synsat_synth "$@"']
     return "\n".join(L) + "\n"
 
 
 def gen_synth_ps1(table: list, sets: dict) -> str:
     n, n_value, n_none = _synth_counts(table)
     L = []
-    L += ["# synsat_synth_c(1) completion for PowerShell.",
+    L += ["# synsat_synth(1) completion for PowerShell.",
           "#",
           "# PowerShell has no auto-discovered completion-file directory, so this",
           "# script registers an argument completer when dot-sourced, e.g.:",
-          "#   . .\\completions\\synsat_synth_c.ps1",
+          "#   . .\\completions\\synsat_synth.ps1",
           "# (add that line to $PROFILE to make it permanent).",
           "#",
           "# Generated by tools/gen_surfaces.py from csynth/cs_main.c",
@@ -1196,7 +1184,7 @@ def gen_synth_ps1(table: list, sets: dict) -> str:
           "# enum flags, files for file-valued flags, and nothing for",
           "# other valued flags.",
           "if (Get-Command Register-ArgumentCompleter -ErrorAction SilentlyContinue) {",
-          "    Register-ArgumentCompleter -CommandName 'synsat_synth_c' -ScriptBlock {",
+          "    Register-ArgumentCompleter -CommandName 'synsat_synth' -ScriptBlock {",
           "        param($wordToComplete, $commandAst, $cursorPosition)",
           "",
           "        $mainFlags = @("]
@@ -1282,9 +1270,9 @@ def generate_all(root: Path):
     sets, derrs = derive_synth_sets(table, synth_src)
     errors += derrs
     if not derrs:
-        outputs["completions/synsat_synth_c.bash"] = gen_synth_bash(table, sets)
-        outputs["completions/synsat_synth_c.zsh"] = gen_synth_zsh(table, sets)
-        outputs["completions/synsat_synth_c.ps1"] = gen_synth_ps1(table, sets)
+        outputs["completions/synsat_synth.bash"] = gen_synth_bash(table, sets)
+        outputs["completions/synsat_synth.zsh"] = gen_synth_zsh(table, sets)
+        outputs["completions/synsat_synth.ps1"] = gen_synth_ps1(table, sets)
         info.append(f"synth completions: main={len(sets['main'])} "
                     f"multi={len(sets['multi'])} mode={sets['mode']} "
                     f"version-extra={sets['version']}")
