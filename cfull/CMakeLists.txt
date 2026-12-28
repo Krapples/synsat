@@ -54,6 +54,7 @@ add_library(cfull_lib STATIC
   cf_binary_factor.c
   cf_feature_transform.c
   cf_xor_gauss.c
+  cf_lp_guide.c
   cf_dimacs.c
   cf_sha256.c
   cf_decompress.c
@@ -84,6 +85,12 @@ add_library(cfull_lib STATIC
   # the root synsat_synth_c binary, which links cfull_lib.
   ../cfcert/cf_lrup.c
   ../cfcert/cf_gf2dep.c
+  # Phase 9 diagnose Farkas scout (same direct-source precedent):
+  # cf_detect_partition_farkas under its own names; cf_xor_gauss.c
+  # provides the cf_cnf_* link symbols it needs (cf_cnf.c itself
+  # cannot join cfull_lib - duplicate cfp_* globals). No binary
+  # co-links cfull_lib + cfcert_lib (see the csynth SYN-3 note).
+  ../cfcert/cf_farkas.c
 )
 set_source_files_properties(../cfcert/cf_lrup.c PROPERTIES
   COMPILE_DEFINITIONS "cf_cancel_flag_init=cf_xgchk_cancel_flag_init;cf_cancel_set=cf_xgchk_cancel_set;cf_cancel_is_set=cf_xgchk_cancel_is_set;cf_now_ms=cf_xgchk_now_ms;cf_deadline_from_now_ms=cf_xgchk_deadline_from_now_ms;cf_deadline_poll=cf_xgchk_deadline_poll;cf_lrup_clause_id=cf_xgchk_lrup_clause_id;cf_lrup_result_init=cf_xgchk_lrup_result_init;cf_check_lrup=cf_xgchk_check_lrup;cf_check_lrup_binary=cf_xgchk_check_lrup_binary;cf_check_lrup_steps=cf_xgchk_check_lrup_steps;cf_check_lrup_steps_source=cf_xgchk_check_lrup_steps_source")
@@ -274,6 +281,26 @@ if(BUILD_TESTING)
     INTERPROCEDURAL_OPTIMIZATION OFF
   )
   add_test(NAME test_cf_xor_gauss COMMAND test_cf_xor_gauss)
+  # Phase 9 LP-guide simplex + template extraction (intent ported
+  # from cdcl/lp_guide.{cpp,hpp}; upstream has no dedicated C++
+  # test_lp_guide target -- hand optima, brute-force verdict
+  # agreement under LP phases, env parse, caps).
+  add_executable(test_cf_lp_guide tests/test_cf_lp_guide.c)
+  target_link_libraries(test_cf_lp_guide PRIVATE cfull_lib)
+  set_target_properties(test_cf_lp_guide PROPERTIES
+    INTERPROCEDURAL_OPTIMIZATION OFF
+  )
+  add_test(NAME test_cf_lp_guide COMMAND test_cf_lp_guide)
+  # Phase 9 --diagnose scout computations (router fingerprint,
+  # tier rules, AMO greedy cover, Farkas scout) as unit oracles;
+  # the byte-exact CLI stdout battery vs synsat_cpp is external
+  # gate evidence (see the Phase 9 diaglp report).
+  add_executable(test_cf_diagnose tests/test_cf_diagnose.c)
+  target_link_libraries(test_cf_diagnose PRIVATE cfull_lib)
+  set_target_properties(test_cf_diagnose PROPERTIES
+    INTERPROCEDURAL_OPTIMIZATION OFF
+  )
+  add_test(NAME test_cf_diagnose COMMAND test_cf_diagnose)
   # CLI proof gate against the CF checker executables. Root build only:
   # drup_check_cf/lrup_check_cf are defined by cfcert/, added after
   # cfull/ in the root build (generator expressions resolve then);

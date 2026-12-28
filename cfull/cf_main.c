@@ -36,6 +36,7 @@
 #include "cf_registry.h"
 #include "cf_binary_factor.h"
 #include "cf_feature_transform.h"
+#include "cf_lp_guide.h"
 #include "cf_xor_gauss.h"
 
 /* Injected by CMake for --version (synsat_cfull target only, mirroring
@@ -92,6 +93,11 @@ typedef struct {
   CfSolver* solver;
   CfFormulaIdBuilder builder;
   uint64_t enc_clauses, enc_lits, enc_len1, enc_len2, enc_len3, enc_len4_7, enc_len8plus, enc_maxlen;
+  /* LP-guide clause retention (plain sequential branch only):
+   * non-NULL iff SYNSAT_LP_GUIDE=1; lp_oom distinguishes a
+   * retention allocation failure from a DIMACS parse failure. */
+  CfCnfFormula* lp_cnf;
+  bool lp_oom;
 } CfParseCtx;
 
 static bool cf_on_header(void* ctx, int32_t declared) {
@@ -126,6 +132,10 @@ static bool cf_on_clause(void* ctx, const int32_t* clause, size_t n) {
   else if (n >= 4 && n <= 7) p->enc_len4_7++;
   else if (n >= 8) p->enc_len8plus++;
   if (n > p->enc_maxlen) p->enc_maxlen = n;
+  if (p->lp_cnf != NULL && !cf_cnf_formula_push(p->lp_cnf, clause, n)) {
+    p->lp_oom = true;
+    return false;
+  }
   int r = cf_add_clause(p->solver, clause, n);
   if (r == -1 || r == -2) return false;
   if (p->solver->terminal_error) return false;
@@ -640,6 +650,210 @@ done:
   return rc;
 }
 
+/* json_escape (main.cpp:144-168) for the diagnose input display. */
+static char* cf_diag_json_escape(const char* text) {
+  static const char hex[] = "0123456789abcdef";
+  size_t len = strlen(text);
+  char* out = (char*)malloc(len * 6 + 1);
+  char* w;
+  const unsigned char* p;
+  if (out == NULL) return NULL;
+  w = out;
+  for (p = (const unsigned char*)text; *p != '\0'; p++) {
+    unsigned char ch = *p;
+    switch (ch) {
+      case '"': *w++ = '\\'; *w++ = '"'; break;
+      case '\\': *w++ = '\\'; *w++ = '\\'; break;
+      case '\b': *w++ = '\\'; *w++ = 'b'; break;
+      case '\f': *w++ = '\\'; *w++ = 'f'; break;
+      case '\n': *w++ = '\\'; *w++ = 'n'; break;
+      case '\r': *w++ = '\\'; *w++ = 'r'; break;
+      default:
+        if (ch < 0x20) {
+          *w++ = '\\';
+          *w++ = 'u';
+          *w++ = '0';
+          *w++ = '0';
+          *w++ = hex[ch >> 4];
+          *w++ = hex[ch & 0x0f];
+        } else {
+          *w++ = (char)ch;
+        }
+        break;
+    }
+  }
+  *w = '\0';
+  return out;
+}
+
+/* --diagnose scout (main.cpp run_diagnose:1371-1497): load the
+ * input (plain/gzip/xz by magic bytes, exactly like the solver
+ * path; stdin when no positional path is given), run NO solving,
+ * print the deterministic report to stdout and exit 0. Detector
+ * order matches upstream: router fingerprint, xor-gauss analyze
+ * (no deadline, no derived equations), Farkas partition detect
+ * (default caps), AMO greedy scout. --stats-json is reported as
+ * ignored/absent and otherwise has no effect. Allocation failure
+ * exits 2 with the CLI out-of-memory line (upstream throws through
+ * its top-level catch). */
+static int cf_run_diagnose(const char* input_path, bool stats_json_requested) {
+  CfCnfFormula formula;
+  CfCnfInput cnf_input;
+  FILE* input = stdin;
+  int32_t declared_variables = 0;
+  int load_rc;
+  uint64_t enc_clauses = 0, enc_lits = 0, enc_len1 = 0, enc_len2 = 0,
+           enc_len3 = 0, enc_len4_7 = 0, enc_len8plus = 0, enc_maxlen = 0;
+  CfDiagFingerprint fp;
+  CfXorGaussResult xg;
+  CfDiagFarkasScout fk;
+  CfDiagAmoScout amo;
+  bool prim_inc;
+  CfDiagTier tier;
+  char* escaped = NULL;
+  char* quoted = NULL;
+  const char* input_display = "stdin";
+  char reason_token[264];
+  size_t ci;
+
+  cf_cnf_formula_init(&formula);
+  memset(&cnf_input, 0, sizeof(cnf_input));
+  if (input_path != NULL) {
+    char input_error[4096];
+    if (!cf_open_cnf_input(input_path, &cnf_input, input_error,
+                           sizeof(input_error))) {
+      fprintf(stderr, "%s\n", input_error);
+      return 2;
+    }
+    input = cnf_input.file;
+  }
+  load_rc = cf_cnf_load_dimacs(input, &formula, &declared_variables);
+  if (input_path != NULL) cf_close_cnf_input(&cnf_input);
+  if (load_rc == CF_CNF_LOAD_OOM) {
+    cf_cnf_formula_free(&formula);
+    fprintf(stderr, "synsat: out of memory\n");
+    return 2;
+  }
+  if (load_rc != CF_CNF_LOAD_OK) {
+    cf_cnf_formula_free(&formula);
+    fprintf(stderr, "c diagnose: cannot parse DIMACS input %s\n",
+            input_path != NULL ? input_path : "from stdin");
+    return 2;
+  }
+  if (declared_variables > CF_KMAX_DENSE_VAR) {
+    fprintf(stderr,
+            "c dense-cap: declared variables %" PRId32
+            " exceeds the dense-variable cap %d (1<<24); dense storage/model "
+            "emission capped at %d, verdict/exit semantics unchanged\n",
+            declared_variables, CF_KMAX_DENSE_VAR, CF_KMAX_DENSE_VAR);
+  }
+  for (ci = 0; ci < formula.len; ci++) {
+    size_t len = formula.clauses[ci].len;
+    ++enc_clauses;
+    enc_lits += len;
+    if (len == 1) ++enc_len1;
+    else if (len == 2) ++enc_len2;
+    else if (len == 3) ++enc_len3;
+    else if (len >= 4 && len <= 7) ++enc_len4_7;
+    else if (len >= 8) ++enc_len8plus;
+    if (len > enc_maxlen) enc_maxlen = len;
+  }
+  memset(&fp, 0, sizeof(fp));
+  cf_xor_gauss_result_init(&xg);
+  memset(&fk, 0, sizeof(fk));
+  memset(&amo, 0, sizeof(amo));
+  if (!cf_diag_compute_fingerprint(&formula, declared_variables, &fp) ||
+      !cf_analyze_xor_gauss(&formula, 0, 6, 200000, 0, NULL, &xg) ||
+      !cf_diag_farkas_scout(&formula, &fk) ||
+      !cf_diag_amo_scout(&formula, &amo)) {
+    cf_xor_gauss_result_free(&xg);
+    cf_cnf_formula_free(&formula);
+    fprintf(stderr, "synsat: out of memory\n");
+    return 2;
+  }
+  prim_inc = fp.gf2_inconsistent || xg.prim_inconsistent;
+  tier = cf_diag_eval_tier(&fp, prim_inc, false);
+  if (input_path != NULL) {
+    input_display = input_path;
+    if (strchr(input_path, ' ') != NULL) {
+      escaped = cf_diag_json_escape(input_path);
+      if (escaped != NULL) {
+        quoted = (char*)malloc(strlen(escaped) + 3);
+        if (quoted != NULL) {
+          snprintf(quoted, strlen(escaped) + 3, "\"%s\"", escaped);
+          input_display = quoted;
+        }
+      }
+    }
+  }
+  {
+    const char* src = fk.reason[0] != '\0' ? fk.reason : "-";
+    size_t t;
+    for (t = 0; src[t] != '\0' && t + 1 < sizeof(reason_token); t++) {
+      char c = src[t];
+      reason_token[t] = (c == ' ' || c == '\t' || c == '\n' || c == '\r')
+                            ? '_'
+                            : c;
+    }
+    reason_token[t] = '\0';
+  }
+  printf("c diagnose input=%s stats_json=%s solving=none verdict=none\n",
+         input_display, stats_json_requested ? "ignored" : "absent");
+  printf("c diagnose enc_vars=%" PRId32 " enc_clauses=%" PRIu64
+         " enc_lits=%" PRIu64 " enc_len1=%" PRIu64 " enc_len2=%" PRIu64
+         " enc_len3=%" PRIu64 " enc_len4_7=%" PRIu64 " enc_len8plus=%" PRIu64
+         " enc_maxlen=%" PRIu64 " enc_frac_binary=%.6f\n",
+         declared_variables, enc_clauses, enc_lits, enc_len1, enc_len2,
+         enc_len3, enc_len4_7, enc_len8plus, enc_maxlen,
+         enc_clauses > 0 ? (double)enc_len2 / (double)enc_clauses : 0.0);
+  printf("c diagnose fp_vars=%" PRIu64 " fp_clauses=%" PRIu64
+         " fp_lits=%" PRIu64 " fp_avglen=%.6f fp_fracbin=%.6f fp_xor2=%" PRIu64
+         " fp_xor3=%" PRIu64 " fp_occmax=%" PRIu64 " fp_occmed=%" PRIu64
+         " fp_dom_len=%" PRIu64 " fp_dom_frac=%.6f fp_pairmax=%" PRIu64
+         " fp_paircapped=%d fp_small=%d fp_gf2_inconsistent=%d"
+         " fp_gf2_capped=%d method=router_fingerprint_replicated\n",
+         fp.vars, fp.clauses, fp.lits, fp.avglen, fp.fracbin, fp.xor2,
+         fp.xor3, fp.occmax, fp.occmed, fp.dom_len, fp.dom_frac, fp.pairmax,
+         fp.paircapped ? 1 : 0, fp.is_small ? 1 : 0,
+         fp.gf2_inconsistent ? 1 : 0, fp.gf2_capped ? 1 : 0);
+  printf("c diagnose router_strategy rule=%s tier=%s reason=%s"
+         " prim_inconsistent=%d prim_source=census_or_xor_scout"
+         " proof_requested=0\n",
+         tier.rule, tier.tier, tier.reason, prim_inc ? 1 : 0);
+  printf("c diagnose suggested: synsat --competitive <input> "
+         "(see README: Choosing a mode)\n");
+  printf("c diagnose amo_scout method=greedy_binary_clique_cover"
+         " groups_ge3=%" PRIu64 " groups_ge2=%" PRIu64 " max_size=%" PRIu64
+         " literals=%" PRIu64 " edges=%" PRIu64 " capped=%d abstain=%s"
+         " label=scout_no_verdict\n",
+         amo.groups_ge3, amo.groups_ge2, amo.max_size, amo.literals,
+         amo.edges, amo.capped ? 1 : 0, amo.abstain);
+  printf("c diagnose xor_scout prim_blocks=%zu prim_vars=%zu prim_rank=%zu"
+         " prim_inconsistent=%d super_blocks=%zu super_vars=%zu"
+         " super_rank=%zu inconsistent=%d"
+         " abstain_cap_visits_prim=%zu abstain_cap_visits_win=%zu"
+         " abstain_matrix_cap=%zu label=detector_only_no_verdict\n",
+         xg.prim_blocks, xg.prim_vars, xg.prim_rank,
+         xg.prim_inconsistent ? 1 : 0, xg.blocks, xg.super_vars, xg.rank,
+         xg.inconsistent ? 1 : 0, xg.ge_abstain_cap_visits_prim,
+         xg.ge_abstain_cap_visits_win, xg.ge_abstain_matrix_cap);
+  printf("c diagnose farkas_scout outcome=%s reason=%s"
+         " primary_groups=%" PRIu64 " primary_literals=%" PRIu64
+         " alo_groups=%" PRIu64 " amo_groups=%" PRIu64 " rhs_diff=%" PRId64
+         " bk_truncated=%d label=scout_detector_only_no_verdict_claim\n",
+         fk.refuted ? "refuted_candidate" : "abstain", reason_token,
+         fk.primary_groups, fk.primary_literals, fk.alo_groups,
+         fk.amo_groups, fk.rhs_diff, fk.bk_truncated ? 1 : 0);
+  printf("c diagnose symmetry: not probed (use --competitive satsuma lane)\n");
+  printf("c diagnose end exit=0\n");
+  fflush(stdout);
+  free(escaped);
+  free(quoted);
+  cf_xor_gauss_result_free(&xg);
+  cf_cnf_formula_free(&formula);
+  return 0;
+}
+
 static const char* cf_bool_str(bool value) { return value ? "true" : "false"; }
 static const char* cf_onoff_str(bool value) { return value ? "on" : "off"; }
 
@@ -656,7 +870,7 @@ static void cf_print_config(const char* input_path, const CfOptions* opt,
                             bool lrup_binary, bool feature_transform_preview,
                             bool binary_factor_preview, bool xor_gauss,
                             long long binary_factor_bound,
-                            double binary_factor_gate) {
+                            double binary_factor_gate, bool diagnose_mode) {
   const char* reduce_name =
       opt->reduce_policy == CF_RED_LBD          ? "lbd"
       : opt->reduce_policy == CF_RED_SIZE       ? "size"
@@ -816,7 +1030,7 @@ static void cf_print_config(const char* input_path, const CfOptions* opt,
   printf("progress_source=%s\n", progress_source);
   printf("dump_transformed_cnf=\n");
   printf("check_proof=false\n");
-  printf("diagnose=false\n");
+  printf("diagnose=%s\n", cf_bool_str(diagnose_mode));
   free(seed_raw);
 }
 
@@ -1089,6 +1303,9 @@ int main(int argc, char** argv) {
   const char* initial_phases_path = NULL;
   const char* strategy_arg = NULL;
   bool print_config = false;
+  bool diagnose = false; /* --diagnose scout (Phase 9) */
+  bool check_proof_seen = false; /* --check-proof recorded at parse
+                                    time; see dispatch below */
   const char* proof_path = NULL; /* --proof FILE (DRUP text) */
   const char* lrup_path = NULL;  /* --lrup/--lrup-binary FILE */
   bool lrup_binary = false;
@@ -1228,6 +1445,15 @@ int main(int argc, char** argv) {
       binary_factor_gate = gate_value;
     } else if (strcmp(arg, "--print-config") == 0) {
       print_config = true;
+    } else if (strcmp(arg, "--diagnose") == 0) {
+      diagnose = true;
+    } else if (strcmp(arg, "--check-proof") == 0) {
+      /* Recorded without acting, so the post-parse dispatch can
+       * reproduce main.cpp's --diagnose refusal message; a
+       * standalone --check-proof keeps the deferred exit-2 there
+       * (the checker dispatch itself is Phase 12). This branch
+       * precedes cf_is_deferred_flag in the chain. */
+      check_proof_seen = true;
     } else if (strcmp(arg, "--stats") == 0) {
       print_stats = true;
     } else if (strcmp(arg, "--stats-json") == 0 || strcmp(arg, "--stats=json") == 0) {
@@ -1382,6 +1608,29 @@ int main(int argc, char** argv) {
     }
   }
 
+  /* --diagnose dispatch (main.cpp:1892-1898), immediately after
+   * parsing and before every other wiring step (plain-CDCL
+   * requirements, --initial-phases reading, --print-config, proof
+   * conflicts/fencing, strategy lanes): the scout ignores all
+   * solving flags. --check-proof is the one refused combination
+   * with its own message; standalone --check-proof stays the
+   * deferred exit-2. Deferred families (--competitive*, --cubes*,
+   * --cube-*, --inprocess*, --kissat*, --symmetry, ...) already
+   * exited 2 during parsing above, so combining them with
+   * --diagnose keeps that documented Phase 5/9-class exit-2 here
+   * instead of upstream's scout-and-ignore. */
+  if (diagnose) {
+    if (check_proof_seen) {
+      fprintf(stderr, "--diagnose cannot be combined with --check-proof\n");
+      return 2;
+    }
+    return cf_run_diagnose(input_path, print_stats_json);
+  }
+  if (check_proof_seen) {
+    fprintf(stderr, "unsupported in cfull prototype: --check-proof\n");
+    return 2;
+  }
+
   /* Plain-CDCL requirements (main.cpp:2103-2113), checked on the raw
    * pre-fence binary_factor/feature_transform flags before the phases
    * file is read or --print-config runs: --conflicts and
@@ -1429,7 +1678,7 @@ int main(int argc, char** argv) {
                     print_stats_json, no_model, progress_override, strategy_arg, argv[0],
                     proof_path, lrup_path, lrup_binary, feature_transform_preview,
                     binary_factor_preview, xor_gauss, binary_factor_bound,
-                    binary_factor_gate);
+                    binary_factor_gate, diagnose);
     free(initial_phases);
     return 0;
   }
@@ -1698,6 +1947,26 @@ int main(int argc, char** argv) {
   cf_xor_gauss_super_proof_result_init(&xor_super_result);
   cf_gf2_tierc_result_init(&xor_tierc_result);
   memset(&transform_assignment, 0, sizeof(transform_assignment));
+
+  /* LP guidance (main.cpp:3254,4439-4503): env-gated exactly as
+   * upstream (SYNSAT_LP_GUIDE == "1", no CLI flag), plain
+   * sequential branch only -- the transform/cube/competitive
+   * branches never collect clauses for it or report it. The
+   * symmetry_applied collection skip is vacuous here:
+   * --symmetry is deferred exit-2 in cfull, so symmetry never
+   * applies on this path. Scalars mirror main.cpp's lp_guide_*
+   * locals for the stderr line and the --stats lp_guide_stats
+   * line. */
+  const bool lp_guide_enabled = cf_env_equals("SYNSAT_LP_GUIDE", "1");
+  CfCnfFormula lp_cnf_materialized;
+  bool plain_sequential_branch = false;
+  bool lp_guide_attempted = false;
+  double lp_guide_seconds = 0.0;
+  size_t lp_guide_vars = 0, lp_guide_template_rows = 0,
+         lp_guide_fractional = 0, lp_guide_phases_applied = 0;
+  char lp_guide_status[24] = "";
+  char lp_guide_reason[256] = "";
+  cf_cnf_formula_init(&lp_cnf_materialized);
 
   CfParseCtx parse_ctx;
   memset(&parse_ctx, 0, sizeof(parse_ctx));
@@ -2090,11 +2359,13 @@ int main(int argc, char** argv) {
       }
     }
   } else {
+    plain_sequential_branch = true;
+    parse_ctx.lp_cnf = lp_guide_enabled ? &lp_cnf_materialized : NULL;
     parsed = cf_read_dimacs(input, &declared_variables, &callbacks);
   }
   if (input_path != NULL) cf_close_cnf_input(&cnf_input);
   if (!parsed) {
-    if (transform_load_oom)
+    if (transform_load_oom || parse_ctx.lp_oom)
       fprintf(stderr, "synsat: out of memory\n");
     else
       fprintf(stderr, "invalid or incomplete DIMACS CNF input\n");
@@ -2111,6 +2382,7 @@ int main(int argc, char** argv) {
       watchdog_started = false;
     }
 #endif
+    cf_cnf_formula_free(&lp_cnf_materialized);
     cf_transform_state_free(&transform_original, &binary_result,
                               &transform_assignment, &feature_result, &xor_result,
                                &xor_prim_result, &xor_super_result,
@@ -2139,6 +2411,7 @@ int main(int argc, char** argv) {
       watchdog_started = false;
     }
 #endif
+    cf_cnf_formula_free(&lp_cnf_materialized);
     cf_transform_state_free(&transform_original, &binary_result,
                               &transform_assignment, &feature_result, &xor_result,
                                &xor_prim_result, &xor_super_result,
@@ -2155,6 +2428,60 @@ int main(int argc, char** argv) {
     }
     fprintf(stderr, "c initial-phases=%s vars=%zu pos=%zu neg=%zu declared=%d\n",
             initial_phases_path, initial_phases_len, pos, neg, declared_variables);
+  }
+
+  /* LP guidance (main.cpp:4477-4503): plain sequential branch
+   * only, after the E7 check and the initial-phases summary, only
+   * when the env gate is on. CLI initial phases abstain it
+   * (reason cli_initial_phases_present, all counters zero);
+   * symmetry_applied abstention is unreachable here (deferred).
+   * On engaged, the LP phases become the solver's pending initial
+   * phases; every other outcome solves unguided. The stderr line
+   * uses upstream's default %g double formatting. An allocation
+   * failure sets transform_oom (the common OOM exit below, no
+   * lp_guide line -- upstream throws bad_alloc there). */
+  if (plain_sequential_branch && lp_guide_enabled) {
+    lp_guide_attempted = true;
+    if (initial_phases_len > 0) {
+      snprintf(lp_guide_status, sizeof(lp_guide_status), "abstain");
+      snprintf(lp_guide_reason, sizeof(lp_guide_reason),
+               "cli_initial_phases_present");
+    } else {
+      CfLpGuideResult lp_result;
+      CfLpGuideLimits lp_limits = cf_lp_guide_limits_default();
+      bool lp_ok;
+      cf_lp_guide_result_init(&lp_result);
+      lp_ok = cf_compute_lp_guidance(&lp_cnf_materialized, &lp_limits,
+                                     &lp_result);
+      if (!lp_ok) {
+        transform_oom = true;
+      } else {
+        lp_guide_seconds = lp_result.seconds;
+        lp_guide_vars = lp_result.vars;
+        lp_guide_template_rows = lp_result.template_rows;
+        lp_guide_fractional = lp_result.fractional_count;
+        lp_guide_phases_applied = lp_result.phases_applied;
+        snprintf(lp_guide_status, sizeof(lp_guide_status), "%s",
+                 lp_result.status);
+        snprintf(lp_guide_reason, sizeof(lp_guide_reason), "%s",
+                 lp_result.reason);
+        if (lp_result.engaged &&
+            cf_set_initial_phases(solver, lp_result.phases.data,
+                                  lp_result.phases.len) != CF_OK)
+          transform_oom = true;
+      }
+      cf_lp_guide_result_free(&lp_result);
+    }
+    if (!transform_oom) {
+      fprintf(stderr,
+              "c lp_guide status=%s reason=%s lp_seconds=%g vars=%zu"
+              " template_rows=%zu fractional_count=%zu phases_applied=%zu\n",
+              lp_guide_status, lp_guide_reason, lp_guide_seconds,
+              lp_guide_vars, lp_guide_template_rows, lp_guide_fractional,
+              lp_guide_phases_applied);
+    }
+    cf_cnf_formula_free(&lp_cnf_materialized);
+    parse_ctx.lp_cnf = NULL;
   }
 
   uint64_t search_started_ns = cf_now_ns();
@@ -2582,6 +2909,13 @@ int main(int argc, char** argv) {
             s->garbage_collections, s->clauses_relocated, s->watcher_clause_remaps,
             s->binary_clause_remaps, s->long_clause_literal_scans,
             s->learned_lbd_updates, s->subsumed_clauses, s->binary_clauses_simplified);
+    if (lp_guide_attempted)
+      fprintf(stderr,
+              "c lp_guide_stats status=%s reason=%s lp_seconds=%g vars=%zu"
+              " template_rows=%zu fractional_count=%zu phases_applied=%zu\n",
+              lp_guide_status, lp_guide_reason, lp_guide_seconds,
+              lp_guide_vars, lp_guide_template_rows, lp_guide_fractional,
+              lp_guide_phases_applied);
     fprintf(stderr, "c modes switches %" PRIu64 " stable_conflicts %" PRIu64
                     " rephases %" PRIu64 " restarts %" PRIu64 "\n",
             s->mode_switches, s->stable_conflicts, s->rephases, s->restarts);

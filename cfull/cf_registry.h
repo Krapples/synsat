@@ -9,11 +9,12 @@
  * mechanically from the C++ registry; the hand-written parser
  * in cf_main.c remains authoritative for parsing, and the
  * extra c_status field records cf_main.c's current
- * accepted/deferred split (56 accepted incl. --strategy for
+ * accepted/deferred split (57 accepted incl. --strategy for
  * the values "cdcl"/"binary-factor"/"feature-transform"/"xor-gauss"
  * only, --proof/--lrup/--lrup-binary since Phase 5 and
  * --binary-factor flags, --feature-transform and --xor-gauss since
- * Phase 9, 37 deferred exit-2). "--stats=json"
+ * Phase 9, --diagnose since Phase 9, 36 deferred exit-2).
+ * "--stats=json"
  * is an alias spelling of --stats-json, not a separate entry
  * (same convention as the C++ table).
  *
@@ -369,7 +370,7 @@ static const CfOption cf_registry_table[CF_REGISTRY_COUNT] = {
         "rprint tier label and read-only detector scout counts -- AMO greedy clique c" 
         "over, XOR prim/super blocks, Farkas partition -- to stdout and exit 0 withou" 
         "t solving; symmetry is not probed; --stats-json is ignored in this mode)",
-        14, CF_OPT_DEFERRED},
+        14, CF_OPT_ACCEPTED},
     {
         "--no-model", CF_ARG_NONE,
         "",
