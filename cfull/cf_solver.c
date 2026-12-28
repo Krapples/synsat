@@ -2327,7 +2327,16 @@ static bool cf_bump_analyzed(CfSolver* s, const CfIntVec* learned) {
         int32_t variable = cf_abs_lit(literals[k]) - 1;
         if (s->seen.data[variable] || s->info[variable].level == 0) continue;
         s->seen.data[variable] = 1;
-        if (!CfIntVec_push(bumped, variable)) return false;
+        if (!CfIntVec_push(bumped, variable)) {
+          /* Roll back seen marks (mirrors the success-path clear below)
+           * and set the sticky terminal error: an allocation failure in
+           * analyze must not surface as a plain false with clean state
+           * for a later retry. */
+          for (size_t bi = 0; bi < bumped->len; bi++) s->seen.data[bumped->data[bi]] = 0;
+          s->callback_oom = true;
+          s->terminal_error = true;
+          return false;
+        }
       }
     }
     for (size_t i = 0; i < bumped->len; i++) s->seen.data[bumped->data[i]] = 0;
@@ -2346,7 +2355,14 @@ static bool cf_literal_redundant(CfSolver* s, int32_t root, uint32_t abstract_le
   uint32_t removable = s->minimize_epoch + 1;
   s->minimize_stack.len = 0;
   s->minimize_visited.len = 0;
-  if (!CfIntVec_push(&s->minimize_stack, root)) return false;
+  if (!CfIntVec_push(&s->minimize_stack, root)) {
+    /* OOM is not "not redundant": set the sticky terminal error so the
+     * caller aborts minimization (fired => no verdict). No marks were
+     * stamped yet (visited is empty). */
+    s->callback_oom = true;
+    s->terminal_error = true;
+    return false;
+  }
   while (s->minimize_stack.len > 0) {
     if (*scans_left == 0) {
       for (size_t i = 0; i < s->minimize_visited.len; i++)
@@ -2385,8 +2401,22 @@ static bool cf_literal_redundant(CfSolver* s, int32_t root, uint32_t abstract_le
         return false;
       }
       s->minimize_visit.data[d] = removable;
-      if (!CfIntVec_push(&s->minimize_visited, dependency)) return false;
-      if (!CfIntVec_push(&s->minimize_stack, dependency)) return false;
+      if (!CfIntVec_push(&s->minimize_visited, dependency) ||
+          !CfIntVec_push(&s->minimize_stack, dependency)) {
+        /* Allocation failure mid-exploration: roll back every epoch mark
+         * (the just-stamped dependency may not be in minimize_visited if
+         * that push failed, so clear it explicitly) and set the sticky
+         * terminal error. Returning a plain false here would be read as
+         * "not redundant" by cf_minimize_learned_clause, and the stale
+         * removable mark could let a later literal in the same clause
+         * skip an unexplored subtree. */
+        for (size_t j = 0; j < s->minimize_visited.len; j++)
+          s->minimize_visit.data[s->minimize_visited.data[j]] = 0;
+        s->minimize_visit.data[d] = 0;
+        s->callback_oom = true;
+        s->terminal_error = true;
+        return false;
+      }
     }
   }
   return true;
@@ -2518,9 +2548,24 @@ static bool cf_minimize_learned_clause(CfSolver* s, CfIntVec* learned) {
   uint64_t scans_left = budget;
   size_t write = 1;
   size_t orig_len = learned->len;
+  /* Set when an allocation fails mid-minimization (cf_literal_redundant
+   * or the minimize_removed push): the sticky terminal error is already
+   * set, remaining literals are copied verbatim (preserving the
+   * membership-cleanup epilogue below), and false propagates to
+   * cf_analyze -> CF_PROP_OOM so no verdict is emitted. Without this,
+   * a redundant-check OOM reads as ordinary "keep literal". */
+  bool oom = false;
   if (cheap_first) {
     /* snapshot bucketed by reason size ascending (stable within bucket) */
-    if (!cf_intvec_resize(&s->minimize_order, orig_len - 1)) { cf_timer_end(&timing); return false; }
+    if (!cf_intvec_resize(&s->minimize_order, orig_len - 1)) {
+      /* Membership was stamped above; clear it before bailing out. */
+      for (size_t i = 0; i < learned->len; i++)
+        s->minimize_membership.data[cf_abs_lit(learned->data[i]) - 1] = 0;
+      s->callback_oom = true;
+      s->terminal_error = true;
+      cf_timer_end(&timing);
+      return false;
+    }
     size_t offsets[9] = {0};
     for (size_t i = 1; i < orig_len; i++) {
       int32_t lit = learned->data[i];
@@ -2549,14 +2594,22 @@ static bool cf_minimize_learned_clause(CfSolver* s, CfIntVec* learned) {
     }
     for (size_t i = 0; i < s->minimize_order.len; i++) {
       int32_t lit = s->minimize_order.data[i];
-      if (scans_left == 0) { learned->data[write++] = lit; continue; }
+      if (oom || scans_left == 0) { learned->data[write++] = lit; continue; }
       int32_t variable = cf_abs_lit(lit) - 1;
       int32_t reason = s->info[variable].reason;
       if (reason >= 0 && !s->clauses[reason].deleted &&
           cf_literal_redundant(s, variable, abstract_levels, level_stamp, exact_levels, &scans_left)) {
-        if (!CfIntVec_push(&s->minimize_removed, variable)) { result = false; break; }
-        s->stats.learned_literals_removed++;
+        if (!CfIntVec_push(&s->minimize_removed, variable)) {
+          result = false;
+          oom = true;
+          s->callback_oom = true;
+          s->terminal_error = true;
+          learned->data[write++] = lit;
+        } else {
+          s->stats.learned_literals_removed++;
+        }
       } else {
+        if (s->terminal_error) { result = false; oom = true; }
         learned->data[write++] = lit;
       }
     }
@@ -2565,14 +2618,22 @@ static bool cf_minimize_learned_clause(CfSolver* s, CfIntVec* learned) {
      * index reads because write <= read always */
     for (size_t i = 1; i < orig_len; i++) {
       int32_t lit = learned->data[i];
-      if (scans_left == 0) { learned->data[write++] = lit; continue; }
+      if (oom || scans_left == 0) { learned->data[write++] = lit; continue; }
       int32_t variable = cf_abs_lit(lit) - 1;
       int32_t reason = s->info[variable].reason;
       if (reason >= 0 && !s->clauses[reason].deleted &&
           cf_literal_redundant(s, variable, abstract_levels, level_stamp, exact_levels, &scans_left)) {
-        if (!CfIntVec_push(&s->minimize_removed, variable)) { result = false; break; }
-        s->stats.learned_literals_removed++;
+        if (!CfIntVec_push(&s->minimize_removed, variable)) {
+          result = false;
+          oom = true;
+          s->callback_oom = true;
+          s->terminal_error = true;
+          learned->data[write++] = lit;
+        } else {
+          s->stats.learned_literals_removed++;
+        }
       } else {
+        if (s->terminal_error) { result = false; oom = true; }
         learned->data[write++] = lit;
       }
     }
@@ -2597,7 +2658,11 @@ static bool cf_strengthen_learned_clause_binary(CfSolver* s, CfIntVec* learned) 
     for (size_t i = 0; i < learned->len; i++) {
       int level = s->info[cf_abs_lit(learned->data[i]) - 1].level;
       if (level <= 0) continue;
-      if (!cf_level_seen_ensure(s, level)) return false;
+      if (!cf_level_seen_ensure(s, level)) {
+        s->callback_oom = true;
+        s->terminal_error = true;
+        return false;
+      }
       if (s->level_seen.data[level] == s->level_stamp) continue;
       s->level_seen.data[level] = s->level_stamp;
       if (++glue > limits->max_lbd) return true;
@@ -2665,21 +2730,43 @@ static bool cf_shrink_learned_clause(CfSolver* s, CfIntVec* learned) {
     for (size_t i = 0; i < s->minimize_removed.len; i++) {
       int32_t variable = s->minimize_removed.data[i];
       s->shrink_mark.data[variable] = kInClause;
-      if (!CfIntVec_push(&s->shrink_variables, variable)) return false;
+      if (!CfIntVec_push(&s->shrink_variables, variable)) {
+        s->callback_oom = true;
+        s->terminal_error = true;
+        goto shrink_done;
+      }
     }
   }
   for (size_t i = 1; i < learned->len; i++) {
     int32_t variable = cf_abs_lit(learned->data[i]) - 1;
     s->shrink_mark.data[variable] = kInClause;
-    if (!CfIntVec_push(&s->shrink_variables, variable)) return false;
-    if (!CfIntVec_push(&s->shrink_level_vals, s->info[variable].level)) return false;
-    if (!CfIntVec_push(&s->shrink_level_idx, (int32_t)i)) return false;
+    if (!CfIntVec_push(&s->shrink_variables, variable)) {
+      s->callback_oom = true;
+      s->terminal_error = true;
+      goto shrink_done;
+    }
+    if (!CfIntVec_push(&s->shrink_level_vals, s->info[variable].level)) {
+      s->callback_oom = true;
+      s->terminal_error = true;
+      goto shrink_done;
+    }
+    if (!CfIntVec_push(&s->shrink_level_idx, (int32_t)i)) {
+      s->callback_oom = true;
+      s->terminal_error = true;
+      goto shrink_done;
+    }
   }
   size_t nlev = s->shrink_level_vals.len;
   if (nlev > 1) {
     int32_t* tv = (int32_t*)cfp_malloc(nlev * sizeof(int32_t));
     int32_t* ti = (int32_t*)cfp_malloc(nlev * sizeof(int32_t));
-    if (!tv || !ti) { free(tv); free(ti); return false; }
+    if (!tv || !ti) {
+      free(tv);
+      free(ti);
+      s->callback_oom = true;
+      s->terminal_error = true;
+      goto shrink_done;
+    }
     cf_shrink_sort_pairs(s->shrink_level_vals.data, s->shrink_level_idx.data, tv, ti, 0, nlev);
     free(tv); free(ti);
   }
@@ -2695,7 +2782,11 @@ static bool cf_shrink_learned_clause(CfSolver* s, CfIntVec* learned) {
       for (size_t j = begin; j < end; j++) {
         int32_t variable = cf_abs_lit(learned->data[s->shrink_level_idx.data[j]]) - 1;
         s->shrink_mark.data[variable] |= kOpen;
-        if (!CfIntVec_push(&s->shrink_marked, variable)) return false;
+        if (!CfIntVec_push(&s->shrink_marked, variable)) {
+          s->callback_oom = true;
+          s->terminal_error = true;
+          goto shrink_done;
+        }
       }
       size_t open = count;
       int first = s->trail_limits[level - 1];
@@ -2718,7 +2809,11 @@ static bool cf_shrink_learned_clause(CfSolver* s, CfIntVec* learned) {
           if (s->info[d].level == level) {
             if (!(s->shrink_mark.data[d] & kOpen)) {
               s->shrink_mark.data[d] |= kOpen;
-              if (!CfIntVec_push(&s->shrink_marked, dependency)) return false;
+              if (!CfIntVec_push(&s->shrink_marked, dependency)) {
+                s->callback_oom = true;
+                s->terminal_error = true;
+                goto shrink_done;
+              }
               ++open;
             }
           } else if (!(s->shrink_mark.data[d] & kInClause) &&
@@ -2738,7 +2833,11 @@ static bool cf_shrink_learned_clause(CfSolver* s, CfIntVec* learned) {
         int32_t uip_var = cf_abs_lit(uip) - 1;
         if (!(s->shrink_mark.data[uip_var] & kInClause)) {
           s->shrink_mark.data[uip_var] = kInClause;
-          if (!CfIntVec_push(&s->shrink_variables, uip_var)) return false;
+          if (!CfIntVec_push(&s->shrink_variables, uip_var)) {
+            s->callback_oom = true;
+            s->terminal_error = true;
+            goto shrink_done;
+          }
           cf_bump_variable(s, uip_var);
         }
         removed += count - 1;
@@ -2755,6 +2854,18 @@ static bool cf_shrink_learned_clause(CfSolver* s, CfIntVec* learned) {
   learned->len = w;
   s->stats.learned_literals_shrunk += removed;
   return true;
+shrink_done:
+  /* Allocation-failure exits land here (the success path returns above):
+   * clear every mark this call stamped -- kInClause via shrink_variables
+   * and any in-progress kOpen bits via shrink_marked -- so a later call
+   * cannot misread stale marks. The sticky terminal error was set at
+   * each goto site, so cf_analyze propagates CF_PROP_OOM and no verdict
+   * can be taken from the partially shrunk clause. */
+  for (size_t i = 0; i < s->shrink_variables.len; i++)
+    s->shrink_mark.data[s->shrink_variables.data[i]] = 0;
+  for (size_t i = 0; i < s->shrink_marked.len; i++)
+    s->shrink_mark.data[s->shrink_marked.data[i]] &= (uint8_t)~kOpen;
+  return false;
 }
 
 static bool cf_recompute_learned_quality(CfSolver* s, CfIntVec* learned,
@@ -2770,7 +2881,11 @@ static bool cf_recompute_learned_quality(CfSolver* s, CfIntVec* learned,
       best = i;
     }
     if (level > 0) {
-      if (!cf_level_seen_ensure(s, level)) return false;
+      if (!cf_level_seen_ensure(s, level)) {
+        s->callback_oom = true;
+        s->terminal_error = true;
+        return false;
+      }
       if (s->level_seen.data[level] != s->level_stamp) {
         s->level_seen.data[level] = s->level_stamp;
         ++*lbd;
@@ -2792,7 +2907,11 @@ static bool cf_analyze(CfSolver* s, int32_t conflict_clause, CfIntVec* learned,
     s->lrup_binary_reasons.len = 0;
   }
   learned->len = 0;
-  if (!CfIntVec_push(learned, 0)) return false;
+  if (!CfIntVec_push(learned, 0)) {
+    s->callback_oom = true;
+    s->terminal_error = true;
+    return false;
+  }
   int paths = 0;
   int32_t pivot = 0;
   int trail_index = (int)s->trail_len - 1;
@@ -2815,10 +2934,24 @@ static bool cf_analyze(CfSolver* s, int32_t conflict_clause, CfIntVec* learned,
       int level = s->info[variable].level;
       if (level == 0) continue;
       s->seen.data[variable] = 1;
-      if (!CfIntVec_push(touched, variable)) return false;
+      if (!CfIntVec_push(touched, variable)) {
+        /* variable was marked seen above but never entered touched;
+         * clear both it and the touched prefix, mirroring the sibling
+         * error paths below. */
+        s->seen.data[variable] = 0;
+        for (size_t ci = 0; ci < touched->len; ci++) s->seen.data[touched->data[ci]] = 0;
+        s->callback_oom = true;
+        s->terminal_error = true;
+        return false;
+      }
       if (bump) cf_bump_variable(s, variable);
       if (level == current_level) ++paths;
-      else if (!CfIntVec_push(learned, lit)) return false;
+      else if (!CfIntVec_push(learned, lit)) {
+        for (size_t ci = 0; ci < touched->len; ci++) s->seen.data[touched->data[ci]] = 0;
+        s->callback_oom = true;
+        s->terminal_error = true;
+        return false;
+      }
     }
     while (trail_index >= 0 && !s->seen.data[cf_abs_lit(s->trail[trail_index]) - 1]) --trail_index;
     if (trail_index < 0) {
@@ -3323,6 +3456,11 @@ static CfStatus cf_garbage_collect(CfSolver* s) {
     if (meta_active) {
       free(s->scope_meta);
       s->scope_meta = compact_meta;
+      /* compact_meta_cap is the compact buffer's true capacity (tracked
+       * through cf_grow_bytes above); the pre-GC scope_meta_cap belongs
+       * to the freed buffer and must not carry over, or the next attach
+       * growth check would accept the undersized compact buffer. */
+      s->scope_meta_cap = compact_meta_cap;
       s->scope_meta_len = s->clauses_len;
       compact_meta = NULL;
       compact_meta_cap = 0;

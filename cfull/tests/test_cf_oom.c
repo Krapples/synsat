@@ -52,7 +52,14 @@
  * item-A allocation site); PHP10 (90 vars / 415 clauses, generated in
  * test) at cap 1000 for GC, plus seeded s42/i997 cold-restart runs;
  * persistent-failure modes on a subset. Sweep bounds are stated per
- * formula in the output (runtime budget: PHP10 clean ~15 ms). */
+ * formula in the output (runtime budget: PHP10 clean ~15 ms).
+ *
+ * F2 regression (kind 4, php65-min): minimization + shrinking +
+ * all-lane inprocess + LRUP on PHP65 (auditor oom3 shape, fired+UNSAT
+ * at N=132 pre-fix). Sweeps every allocation point of the clean run;
+ * kind-4 assertions additionally require terminal_error set whenever
+ * an injection fires during cf_solve, and the exact clean verdict
+ * whenever nothing fired. */
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -61,7 +68,7 @@
 #include "cf_solver.h"
 
 enum { MODE_POINT = 0, MODE_FAILALL_AFTER = 1, MODE_EVERYKTH = 2 };
-enum { PH_NEW = 1, PH_CONFIG = 2, PH_ADD = 4, PH_SOLVE = 8, PH_FREE = 16 };
+enum { PH_NEW = 1, PH_CONFIG = 2, PH_ADD = 4, PH_SOLVE = 8, PH_FREE = 16, PH_LRUP = 32 };
 
 static uint64_t g_calls = 0;
 static int g_mode = MODE_POINT;
@@ -89,7 +96,8 @@ typedef struct {
   CfTestClause clauses[512];
   size_t nclauses;
   int expected; /* CF_RESULT_SAT / UNSAT, or UNKNOWN for cap-limited PHP10 */
-  int kind;     /* 0 tiny, 1 scope-reconfig, 2 php-seeded, 3 php-gc */
+  int kind;     /* 0 tiny, 1 scope-reconfig, 2 php-seeded, 3 php-gc,
+                   4 php65-min (minimization/shrink/inprocess/LRUP F2 shape) */
 } CfTestFormula;
 
 static void tf_add(CfTestFormula* f, const int32_t* lits, int len) {
@@ -153,6 +161,25 @@ static void build_formulas(void) {
           tf_add(f, lits, 2);
         }
   }
+  /* PHP65-min (kind 4, F2 regression): 6 pigeons, 5 holes (30 vars, 81
+   * clauses), run with minimization + shrinking + all inprocess lanes +
+   * LRUP enabled -- the auditor oom3 configuration that produced
+   * fired+UNSAT at N=132 pre-fix (minimization push OOM swallowed as
+   * "not redundant"). Solved fully (UNSAT) within the conflict cap. */
+  {
+    CfTestFormula* f = tf_new("php65-min", CF_RESULT_UNSAT, 4);
+    for (int p = 0; p < 6; p++) {
+      int32_t lits[5];
+      for (int h = 0; h < 5; h++) lits[h] = p * 5 + h + 1;
+      tf_add(f, lits, 5);
+    }
+    for (int h = 0; h < 5; h++)
+      for (int p1 = 0; p1 < 6; p1++)
+        for (int p2 = p1 + 1; p2 < 6; p2++) {
+          int32_t lits[2] = {-(p1 * 5 + h + 1), -(p2 * 5 + h + 1)};
+          tf_add(f, lits, 2);
+        }
+  }
 }
 
 static bool model_valid(const CfSolver* s, const CfTestFormula* f) {
@@ -173,8 +200,10 @@ typedef struct {
   int result;              /* cf_solve result, or -100 when cf_new failed */
   int cfg_status;          /* first cf_configure status */
   int cfg2_status;         /* scope-reconfig status (kind 1 only, else -1) */
+  int lr_status;           /* cf_enable_lrup status (kind 4 only, else -1) */
   bool cfg_fired;          /* a failure fired during the first configure */
   bool cfg2_fired;         /* a failure fired during the scope re-configure */
+  bool lr_fired;           /* a failure fired during cf_enable_lrup (kind 4) */
   bool add_failed;
   bool terminal;
   int fired_count;
@@ -201,6 +230,21 @@ static CfOptions run_opts(const CfTestFormula* f, bool use_subsumption, bool use
   o.first_mode_phase_conflicts = 5000;
   o.conflict_limit = (f->kind >= 2) ? 1000 : 50;
   if (f->kind == 2) { o.seed = 42; o.cold_restart_interval = 997; }
+  if (f->kind == 4) {
+    /* Auditor oom3 configuration: shrink + minimize + all-lane inprocess
+     * at interval 1 anytime (LRUP enable happens in run_once). This is
+     * the lane whose analyze-path pushes (minimize stack/visited,
+     * shrink vectors) produced the F2 fired+verdict. */
+    o.clause_shrinking = 1;
+    o.clause_minimization = 1;
+    o.inprocess.probe = 1;
+    o.inprocess.vivify = 1;
+    o.inprocess.subsume = 1;
+    o.inprocess.eliminate = 1;
+    o.inprocess.substitute = 1;
+    o.inprocess_interval = 1;
+    o.inprocess_anytime = 1;
+  }
   return o;
 }
 
@@ -210,6 +254,7 @@ static CfRunOut run_once(const CfTestFormula* f, int mode, uint64_t param,
   int fired_before;
   memset(&ro, 0, sizeof(ro));
   ro.cfg2_status = -1;
+  ro.lr_status = -1;
   g_calls = 0; g_mode = mode; g_param = param; g_fired = 0; g_fired_phases = 0;
   g_phase = PH_NEW;
   CfSolver* s = cf_new();
@@ -225,6 +270,12 @@ static CfRunOut run_once(const CfTestFormula* f, int mode, uint64_t param,
     ro.cfg_status = (int)cf_configure(s, &o0);
   }
   ro.cfg_fired = (g_fired > fired_before);
+  if (f->kind == 4) {
+    g_phase = PH_LRUP;
+    fired_before = g_fired;
+    ro.lr_status = (int)cf_enable_lrup(s);
+    ro.lr_fired = (g_fired > fired_before);
+  }
   g_phase = PH_ADD;
   for (size_t i = 0; i < f->nclauses; i++) {
     int r = cf_add_clause(s, f->clauses[i].lits, (size_t)f->clauses[i].len);
@@ -239,12 +290,20 @@ static CfRunOut run_once(const CfTestFormula* f, int mode, uint64_t param,
     ro.cfg2_fired = (g_fired > fired_before);
     g_phase = PH_ADD;
   }
-  g_phase = PH_SOLVE;
-  ro.result = cf_solve(s);
-  ro.terminal = s->terminal_error;
-  ro.model_ok = (ro.result == CF_RESULT_SAT) && model_valid(s, f);
-  ro.gc = s->stats.garbage_collections;
-  ro.cold = s->stats.cold_restarts;
+  if (f->kind == 4 && ro.lr_status != CF_OK) {
+    /* A real caller honors cf_enable_lrup's CF_OOM and never solves
+     * (cf_main aborts on the status); mirror that here so an LRUP-phase
+     * injection cannot masquerade as a solve-phase fired+verdict. */
+    ro.result = -101;
+    ro.terminal = s->terminal_error;
+  } else {
+    g_phase = PH_SOLVE;
+    ro.result = cf_solve(s);
+    ro.terminal = s->terminal_error;
+    ro.model_ok = (ro.result == CF_RESULT_SAT) && model_valid(s, f);
+    ro.gc = s->stats.garbage_collections;
+    ro.cold = s->stats.cold_restarts;
+  }
   g_phase = PH_FREE;
   cf_free(s);
   ro.calls = g_calls; ro.fired_count = g_fired; ro.fired_phases = g_fired_phases;
@@ -267,7 +326,26 @@ static void check_run(const CfTestFormula* f, int variant, int mode, uint64_t n,
     failf(f->name, variant, mode, n, "failure fired in cf_configure but status != CF_OOM", ro->result);
   if (ro->cfg2_fired && ro->cfg2_status != CF_OOM)
     failf(f->name, variant, mode, n, "failure fired in scope cf_configure but status != CF_OOM", ro->result);
-  if (ro->result == -100) return; /* cf_new failed: no verdict, contract met */
+  if (ro->lr_fired && ro->lr_status != CF_OOM)
+    failf(f->name, variant, mode, n, "failure fired in cf_enable_lrup but status != CF_OOM", ro->result);
+  if (f->kind == 4) {
+    /* F2 contract on the minimization path: an injection consumed during
+     * cf_solve must leave the sticky terminal_error set (and, via the
+     * global check above, no SAT/UNSAT verdict); a run where nothing
+     * fired must reproduce the clean verdict exactly. Exception: a run
+     * that aborted with the CF_PROP_OOM error code itself satisfies
+     * no-verdict even when terminal_error is unset -- that is the
+     * propagate lane's return-code contract (cf_propagate.c watcher
+     * growth surfaces CF_PROP_OOM without the sticky flag; measured at
+     * php65-min N=1059, cf_clause_grow_direct). Minimization/shrink/
+     * analyze OOMs in cf_solver.c set the sticky flag, so they are
+     * still caught by the terminal half of this assertion. */
+    if ((ro->fired_phases & PH_SOLVE) && !ro->terminal && ro->result != CF_PROP_OOM)
+      failf(f->name, variant, mode, n, "failure fired in solve but terminal_error not set", ro->result);
+    if (ro->fired_count == 0 && ro->result != f->expected)
+      failf(f->name, variant, mode, n, "unfired run verdict drift vs baseline", ro->result);
+  }
+  if (ro->result == -100 || ro->result == -101) return; /* cf_new / cf_enable_lrup failed: no verdict, contract met */
   if (ro->add_failed && ro->result >= 0)
     failf(f->name, variant, mode, n, "add failed but solve returned a non-error result", ro->result);
   if (ro->result == CF_RESULT_SAT) {
@@ -296,12 +374,15 @@ int main(void) {
         failf(f->name, variant, MODE_POINT, 0, "clean SAT model invalid", clean.result);
       if (clean.cfg_status != CF_OK || (f->kind == 1 && clean.cfg2_status != CF_OK))
         failf(f->name, variant, MODE_POINT, 0, "clean cf_configure status != CF_OK", clean.result);
-      if (f->kind >= 2 && clean.gc == 0)
+      if (f->kind == 4 && clean.lr_status != CF_OK)
+        failf(f->name, variant, MODE_POINT, 0, "clean cf_enable_lrup status != CF_OK", clean.result);
+      if ((f->kind == 2 || f->kind == 3) && clean.gc == 0)
         failf(f->name, variant, MODE_POINT, 0, "clean PHP10 run did not run GC", clean.result);
       if (f->kind == 2 && clean.cold == 0)
         failf(f->name, variant, MODE_POINT, 0, "clean seeded run fired no cold restart", clean.result);
       uint64_t sweep_max;
-      if (f->kind >= 2) sweep_max = clean.calls + 10 < 400 ? clean.calls + 10 : 400;
+      if (f->kind == 4) sweep_max = clean.calls + 10; /* minimization alloc points span the whole run */
+      else if (f->kind >= 2) sweep_max = clean.calls + 10 < 400 ? clean.calls + 10 : 400;
       else sweep_max = clean.calls + 10 > 220 ? clean.calls + 10 : 220;
       for (uint64_t n = 1; n <= sweep_max; n++) {
         CfRunOut ro = run_once(f, MODE_POINT, n, subs, binsimp);

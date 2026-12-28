@@ -568,6 +568,59 @@ static void test_progress_observer(void) {
   cf_free(s);
 }
 
+/* F1 regression (team audit r1-correctness): GC under the scope reduce
+ * policy swapped scope_meta to the compact buffer without syncing
+ * scope_meta_cap, so the next learned clause wrote one entry past the
+ * compact allocation (heap-buffer-overflow, php109 --reduce scope
+ * --conflicts 20000: ASan WRITE at cf_solver.c cf_compute_clause_metadata
+ * via cf_attach_clause). Deterministic cover: php109 under scope policy
+ * at a 20000-conflict cap -- GC must run, solving must continue past the
+ * first GC (learned clauses keep attaching), the cap verdict is UNKNOWN,
+ * and the scope_meta ptr/len/cap triple must be consistent afterwards.
+ * Under ASan the pre-fix code aborts inside cf_solve; the cap/len checks
+ * pin the invariant without relying on the crash. */
+static void test_scope_gc_regression(void) {
+  printf("test_scope_gc_regression\n");
+  CfSolver* s = cf_new();
+  CHECK(s != NULL, "scope-gc cf_new");
+  CfOptions o = cf_options_library_default();
+  o.reduce_policy = CF_RED_SCOPE;
+  o.conflict_limit = 20000;
+  CHECK(cf_configure(s, &o) == CF_OK, "scope-gc configure");
+  const int holes = 9, pigeons = 10;
+  int32_t clause[64];
+  int bad_add = 0;
+  for (int p = 0; p < pigeons; p++) {
+    int n = 0;
+    for (int h = 0; h < holes; h++) clause[n++] = p * holes + h + 1;
+    if (cf_add_clause(s, clause, (size_t)n) < 0) bad_add = 1;
+  }
+  for (int h = 0; h < holes; h++)
+    for (int p = 0; p < pigeons; p++)
+      for (int q = p + 1; q < pigeons; q++) {
+        clause[0] = -(p * holes + h + 1);
+        clause[1] = -(q * holes + h + 1);
+        if (cf_add_clause(s, clause, 2) < 0) bad_add = 1;
+      }
+  CHECK(!bad_add, "scope-gc php109 adds");
+  int r = cf_solve(s);
+  CHECK(r == CF_RESULT_UNKNOWN, "scope-gc capped UNKNOWN r=%d", r);
+  CHECK(!s->terminal_error, "scope-gc terminal_error clear");
+  CHECK(s->stats.conflicts == 20000, "scope-gc conflicts=%llu",
+        (unsigned long long)s->stats.conflicts);
+  CHECK(s->stats.garbage_collections > 0, "scope-gc GC ran gc=%llu",
+        (unsigned long long)s->stats.garbage_collections);
+  CHECK(s->stats.learned > 1000, "scope-gc learned past GC=%llu",
+        (unsigned long long)s->stats.learned);
+  CHECK(s->scope_meta_len == s->clauses_len, "scope-gc meta len=%zu clauses=%zu",
+        s->scope_meta_len, s->clauses_len);
+  CHECK(s->scope_meta_cap >= s->clauses_len, "scope-gc meta cap=%zu clauses=%zu",
+        s->scope_meta_cap, s->clauses_len);
+  CHECK(s->scope_meta_cap >= s->scope_meta_len, "scope-gc meta cap>=len %zu>=%zu",
+        s->scope_meta_cap, s->scope_meta_len);
+  cf_free(s);
+}
+
 int main(void) {
   test_subsumption_gates();
   test_mt64();
@@ -579,6 +632,7 @@ int main(void) {
   test_solve_smoke();
   test_lazy_storage();
   test_progress_observer();
+  test_scope_gc_regression();
   printf("unit checks=%d failures=%d\n", checks, fails);
   int rc1 = oracle_main();
   int rc2 = extra_main();
