@@ -146,8 +146,13 @@ SOLVER_BODY = {
 "--diagnose": "Load the input and print a scout report (vars/clauses/length histogram, router fingerprint tier label, and read\\-only AMO/XOR/Farkas detector counts) to stdout and exit 0 without solving. Symmetry is not probed and \\fB\\-\\-stats\\-json\\fR is ignored in this mode. Combining with \\fB\\-\\-check\\-proof\\fR is refused with its own message (exit 2).",
 "--no-model": "Suppress model (v\\-line) output on satisfiable inputs. The SAT verdict is then unverified (see TRUST TIERS).",
 "--dump-transformed-cnf": "Write the transformed CNF (\\fB\\-\\-symmetry\\fR/\\fB\\-\\-feature\\-transform\\fR/\\fB\\-\\-binary\\-factor\\fR).",
-"--binary-factor-gate": "Admit binary\\-factor only if binary\\-clause reduction is >= PCT percent or it introduces >= 100 aux vars (0 = off; CLI default 5). Accepted and shown in \\fB\\-\\-print\\-config\\fR; in this build the sequential branch does not gate on it (the gate applies in the competitive lane only).",
-"--strategy": "Select search strategy. In this build only the values cdcl (plain sequential CDCL, the default), symmetry, feature\\-transform, binary\\-factor, and xor\\-gauss are accepted; each of the latter four selects the corresponding sequential transform. The values auto, competitive, and cubes exit 2 (unsupported in cfull prototype: \\-\\-strategy VALUE).",
+"--binary-factor-gate": "Admit binary\\-factor only if binary\\-clause reduction is >= PCT percent or it introduces >= 100 aux vars (0 = off; CLI default 5). Accepted and shown in \\fB\\-\\-print\\-config\\fR; in this build the sequential branch does not gate on it (the gate is enforced by the competitive prologue's binary\\-factor admission test).",
+"--strategy": "Select search strategy. Accepted values in this build: cdcl (plain sequential CDCL, the default), competitive and auto (the competitive portfolio race; auto additionally logs the router shadow label), and symmetry, feature\\-transform, binary\\-factor, xor\\-gauss (the corresponding sequential transforms). The value cubes exits 2 (unsupported in cfull prototype: \\-\\-strategy cubes).",
+"--competitive": "Run the competitive portfolio race (Phase 11A): baseline CDCL lanes race the specialist and cascade lanes under a common thread budget (see \\fB\\-\\-competitive\\-threads\\fR), and the first lane to finish wins; SAT models are verified in\\-lane. Sets the specialists, preprocess\\-race, and iterative\\-symmetry shapes internally. Explicit \\fB\\-\\-xor\\-gauss\\fR/\\fB\\-\\-feature\\-transform\\fR/\\fB\\-\\-binary\\-factor\\fR, \\fB\\-\\-kissat\\-wrapper\\fR, \\fB\\-\\-conflicts\\fR, and \\fB\\-\\-initial\\-phases\\fR are refused with it (exit 2). Under a proof request (\\fB\\-\\-proof\\fR/\\fB\\-\\-lrup\\fR/\\fB\\-\\-lrup\\-binary\\fR/\\fB\\-\\-certified\\fR) specialist lanes are fenced off and a competitive UNSAT winner is discarded and re\\-solved sequentially with proof recording; SAT winners are used as\\-is. The live sharing portfolio (\\fB\\-\\-sharing\\-portfolio\\fR) and the satsuma/kissat/Farkas race lanes are not in this build (Phase 11B); \\fB\\-\\-competitive\\fR races without them. Equivalent to \\fB\\-\\-strategy competitive\\fR (or \\fBauto\\fR, which additionally logs the router shadow label).",
+"--competitive-threads": "Cap competitive lane threads, counting the calling thread's admission budget (0 = auto: hardware concurrency, or 4 when undetectable). Values above 1024 exit 2 (\\fBsynsat: \\-\\-competitive\\-threads is out of range\\fR).",
+"--specialists": "Run the competitive specialists lane: a binary formula is solved as 2\\-SAT, otherwise as Horn; a specialist verdict ends the race early (formulas above 250000 variables skip the lane). Fenced off under a proof request (\\fB\\-\\-proof\\fR/\\fB\\-\\-lrup\\fR/\\fB\\-\\-lrup\\-binary\\fR/\\fB\\-\\-certified\\fR) with a \\fBc proof\\-backed:\\fR notice. Part of \\fB\\-\\-competitive\\fR.",
+"--preprocess-race": "Run the competitive preprocess race (cascade): the preprocessed\\-cdcl lane runs probe/vivify/subsume/eliminate inprocessing with the VMTF variant in the race. Part of \\fB\\-\\-competitive\\fR.",
+"--router-shadow": "Log the router fingerprint tier label (observability only; no behaviour change). The fingerprint is computed for a competitive race when this flag or \\fB\\-\\-strategy auto\\fR is given.",
 "--no-modes": "Turn off focused/stable mode switching.",
 "--modes": "Enable focused/stable mode switching (VSIDS focused variant; the default).",
 "--modes-vsids": "Enable mode switching with VSIDS focused variant (the default variant).",
@@ -157,7 +162,7 @@ SOLVER_BODY = {
 "--no-rephase-kissat": "Use legacy rephasing (B,O,B,I; the default).",
 "--inprocess-anytime": "Run due inprocessing rounds without waiting for a restart.",
 "--seed": "Random seed (0 = legacy unseeded). A nonzero seed is required by \\fB\\-\\-cold\\-restart\\-interval\\fR; on its own the seed perturbs search only through cold\\-restart jitter and does not change a single\\-threaded trajectory.",
-"--conflicts": "Limit plain CDCL search to N conflicts (0 = unlimited, the default). If the search stops at the limit without a verdict it reports UNKNOWN. May be combined with a time limit; the first limit reached stops the search.",
+"--conflicts": "Limit plain CDCL search to N conflicts (0 = unlimited, the default). If the search stops at the limit without a verdict it reports UNKNOWN. May be combined with a time limit; the first limit reached stops the search. Combining it with \\fB\\-\\-competitive\\fR (or \\fB\\-\\-strategy competitive|auto\\fR) is refused (exit 2).",
 "--cold-restart-interval": "Cold\\-restart interval (requires \\fB\\-\\-seed\\fR > 0).",
 "--stall-inprocess": "Enable stall inprocessing.",
 "--time-limit": "Stop after S seconds and report UNKNOWN (S must be positive).",
@@ -201,20 +206,15 @@ SOLVER_BODY = {
 "--binary-strengthen-budget": "Enable binary strengthening with implication\\-entry scan budget N per conflict (unlimited by default).",
 "--version": "Print the synsat version, git hash and build type (form: synsat version 0.10.0 git HASH build TYPE, with the hash and type from configure time) and exit 0.",
 "--help": "Print usage and exit 0. The usage text lists every registry flag name, including the deferred flags in UNSUPPORTED FLAGS below, which appear unmarked there but exit 2 in this build; this page records which names are actually accepted.",
-'--certified': 'Require a proof\\-backed emitted verdict. Internal proof recording is enabled even when no proof file is requested (no artifact is written then); the sequential \\fB\\-\\-symmetry\\fR/\\fB\\-\\-feature\\-transform\\fR/\\fB\\-\\-binary\\-factor\\fR transforms are fenced off with a \\fBc certified:\\fR notice and the original CNF is proof\\-solved instead, \\fB\\-\\-xor\\-gauss\\fR self\\-checked builders run as under \\fB\\-\\-lrup\\fR, and an UNSAT verdict without a proof\\-backed tier is demoted to UNKNOWN (exit 0). Also spelled \\fB\\-\\-require\\-proof\\fR. The competitive/cube certified paths remain deferred in this build (exit 2).',
+'--certified': 'Require a proof\\-backed emitted verdict. Internal proof recording is enabled even when no proof file is requested (no artifact is written then); the sequential \\fB\\-\\-symmetry\\fR/\\fB\\-\\-feature\\-transform\\fR/\\fB\\-\\-binary\\-factor\\fR transforms are fenced off with a \\fBc certified:\\fR notice and the original CNF is proof\\-solved instead, \\fB\\-\\-xor\\-gauss\\fR self\\-checked builders run as under \\fB\\-\\-lrup\\fR, and an UNSAT verdict without a proof\\-backed tier is demoted to UNKNOWN (exit 0). Also spelled \\fB\\-\\-require\\-proof\\fR. Under \\fB\\-\\-certified\\fR a competitive UNSAT winner is discarded and re\\-solved sequentially with proof recording (SAT winners are used as\\-is); the cube certified paths remain deferred in this build (exit 2).',
 '--require-proof': 'Alias spelling of \\fB\\-\\-certified\\fR (reporting only): an UNSAT verdict is emitted only with a proof\\-backed tier, otherwise UNKNOWN/exit 0; SAT with \\fB\\-\\-no\\-model\\fR stays unverified exit 10.',
 '--check-proof': 'Verify a proof against a CNF (\\fBsynsat \\-\\-check\\-proof\\fR \\fICNF PROOF\\fR): sniffs DRUP text, LRUP text, LRUP binary, and Farkas v1/v2\\-staged certificates and prints a one\\-line JSON verdict to stdout, exiting 0 when verified and 1 when rejected (2 on usage/io error). No solving happens in this mode; combining it with \\fB\\-\\-diagnose\\fR is refused (exit 2).',
 }
 
 SOLVER_DEFERRED = {
-# Phase 11: competitive portfolio
-"--competitive": "Run all competitive strategies (specialists, iterative symmetry, preprocess race, sharing portfolio). Deferred in this build (exit 2, Phase 11 competitive portfolio).",
-"--specialists": "Run the competitive specialists lane. Deferred in this build (exit 2, Phase 11 competitive portfolio).",
-"--iterative-symmetry": "Run the competitive iterative\\-symmetry lane. Deferred in this build (exit 2, Phase 11 competitive portfolio).",
-"--preprocess-race": "Run the competitive preprocess race (cascade). Deferred in this build (exit 2, Phase 11 competitive portfolio).",
-"--sharing-portfolio": "Run the competitive sharing portfolio. Deferred in this build (exit 2, Phase 11 competitive portfolio).",
-"--competitive-threads": "Cap competitive lane threads (0 = auto). Deferred in this build (exit 2, Phase 11 competitive portfolio).",
-"--router-shadow": "Log the router fingerprint tier label (observability only). Deferred in this build (exit 2, Phase 11 competitive portfolio).",
+# Phase 11B: competitive sharing / iterative lanes (CLI spellings)
+"--iterative-symmetry": "Run the competitive iterative\\-symmetry lane. Deferred in this build (exit 2, Phase 11B); the sequential iterative\\-symmetry shape is reached internally via \\fB\\-\\-competitive\\fR, but this CLI spelling exits 2.",
+"--sharing-portfolio": "Run the competitive sharing portfolio (live clause exchange). Deferred in this build (exit 2, Phase 11B); \\fB\\-\\-competitive\\fR races without the sharing pair.",
 # Phase 11: cube-and-conquer
 "--cubes": "Cube\\-and\\-conquer search with N worker threads. Deferred in this build (exit 2, Phase 11 cube\\-and\\-conquer).",
 "--cube-split-seconds": "Minimum run time before a cube may be split. Deferred in this build (exit 2, Phase 11 cube\\-and\\-conquer).",
@@ -316,7 +316,7 @@ def gen_solver(entries):
           "\\fB\\-\\-help\\fR, but this build does not implement them: each exits 2",
           "with \\fBunsupported in cfull prototype:\\fR \\fIflag\\fR (for",
           "\\fB\\-\\-strategy\\fR, \\fBunsupported in cfull prototype: \\-\\-strategy\\fR \\fIVALUE\\fR",
-          "for the values auto, competitive, and cubes). They are grouped",
+          "for the value cubes). They are grouped",
           "by the phase that owns the implementation.",
           ]
     dorder = [n for n, _k, _a, _h, _d, _s in entries if n in SOLVER_DEFERRED]
@@ -340,7 +340,8 @@ def gen_solver(entries):
           "rewrite has no proof against the original clauses",
           "(sequential \\fB\\-\\-symmetry\\fR/\\fB\\-\\-feature\\-transform\\fR/\\fB\\-\\-binary\\-factor\\fR",
           "refutations, xor\\-gauss elimination without a certified LRUP",
-          "builder, kissat\\-wrapper kissat\\-slice UNSAT), or UNSAT",
+          "builder, kissat\\-wrapper kissat\\-slice UNSAT, or a competitive",
+          "UNSAT accepted from a race lane without proof recording), or UNSAT",
           "without proof recording and without \\fB\\-\\-certified\\fR/",
           "\\fB\\-\\-require\\-proof\\fR (under either flag such an UNSAT is",
           "demoted to UNKNOWN/exit 0 instead of being emitted).",
@@ -439,7 +440,6 @@ def parse_synth_refused(src: str):
 
 # Refused (unconditional at parse) -> phase text, verified vs cs_main.c parser.
 SYNTH_REFUSED = {
-"--cube-depth": "parallel search is Phase 11",
 "--cube-share-size": "parallel search is Phase 11",
 "--cube-split-levels": "parallel search is Phase 11",
 "--cube-split-factor": "parallel search is Phase 11",
@@ -462,10 +462,9 @@ SYNTH_REFUSED = {
 # Value-conditional / post-parse refusals (still exit 2 in this build).
 SYNTH_REFUSED_VALUE = {
 "--portfolio": "Only \\fB\\-\\-portfolio 1\\fR (single worker) is implemented; a value above 1 exits 2 (parallel search is Phase 11).",
-"--cubes": "Only \\fB\\-\\-cubes 0\\fR (off) is implemented; a positive value exits 2 (parallel search is Phase 11).",
 "--cardinality": "The values sequential, pairwise, and hybrid are implemented; the value \\fBnative\\fR exits 2 (cfull has no native at\\-most\\-one constraint; refusing rather than silently falling back to pairwise).",
-"--cube-lrup": "Refused in every reachable combination (exit 2): it requires a positive \\fB\\-\\-cubes\\fR count (Phase 11), and a positive count is itself refused at parse time. Without cubes the refusal is the exact message \\fB\\-\\-cube\\-lrup requires \\-\\-cubes with a positive worker count\\fR.",
-"--check-joined-drup": "Refused in every reachable combination (exit 2): it requires fixed DRUP cube splitting (Phase 11); the refusal message is \\fB\\-\\-check\\-joined\\-drup requires fixed DRUP cube splitting\\fR.",
+"--cube-lrup": "Refused in every reachable combination (exit 2): without a positive \\fB\\-\\-cubes\\fR count the refusal is \\fB\\-\\-cube\\-lrup requires \\-\\-cubes with a positive worker count\\fR; with \\fB\\-\\-cubes > 0\\fR it is refused by the cubes+proof rule (cube proof packages are Phase 11b).",
+"--check-joined-drup": "Refused in every reachable combination (exit 2): it requires fixed DRUP cube splitting (\\fB\\-\\-check\\-joined\\-drup requires fixed DRUP cube splitting\\fR); with \\fB\\-\\-cubes > 0\\fR it is refused by the cubes+proof rule (Phase 11b) unless LRUP output is also requested, in which case the joined\\-DRUP message applies.",
 }
 
 def synth_body(name, arg_display, help_text, default_display, overrides):
@@ -478,7 +477,10 @@ def synth_body(name, arg_display, help_text, default_display, overrides):
     return f"{h}."
 
 SYNTH_OVERRIDES = {
-"--multi-output": "Select the multi\\-output sub\\-parser (argv[1] only; it must be the very first argument). See the multi\\-output synopsis line in \\fB\\-\\-help\\fR. In this mode every following token is consumed as the value of the preceding option, and \\fB\\-\\-help\\fR is not accepted (exit 2).",
+"--multi-output": "Select the multi\\-output sub\\-parser (argv[1] only; it must be the very first argument). See the multi\\-output synopsis line in \\fB\\-\\-help\\fR. In this mode every following token is consumed as the value of the preceding option, and \\fB\\-\\-help\\fR is not accepted (exit 2). Multi\\-output mode does not accept \\fB\\-\\-cubes\\fR or \\fB\\-\\-cube\\-depth\\fR (exit 2, unsupported multi\\-output option); cubes are single\\-output search only.",
+"--cubes": "Cube workers per budget (0 = off; the internal default when the flag is absent is auto (\\-1), which runs sequentially in this build; negative values exit 2). A positive N runs the static last\\-gate fanin\\-pair cube split at \\fB\\-\\-cube\\-depth\\fR, solved concurrently by min(N, hardware concurrency, cube count) workers, one reused encoding per worker. UNSAT cubes_solved counts in the budget JSON are exact; SAT\\-path cube counts and solver statistics are schedule\\-dependent (verdicts and witness validity are not). With \\fB\\-\\-cubes > 0\\fR, proof output of any kind (\\fB\\-\\-proof\\-prefix\\fR, \\fB\\-\\-lrup\\-prefix\\fR, \\fB\\-\\-lrup\\-binary\\-prefix\\fR, \\fB\\-\\-cube\\-lrup\\fR, \\fB\\-\\-check\\-proofs\\fR, \\fB\\-\\-check\\-joined\\-drup\\fR, \\fB\\-\\-math\\-certificate\\fR, \\fB\\-\\-math\\-certificate\\-db\\fR) and \\fB\\-\\-trace\\-cnf\\fR are refused (exit 2; cube proof packages are Phase 11b).",
+"--cube-depth": "Cube split depth in gates (d >= 1; default 2; values below 1 exit 2). The depth is clamped to the budget and lowered until the cube count fits the 2^18 certificate cap; a depth\\-1 count above the cap exits 2 (\\fBcube split: depth\\-1 cube count exceeds the limit\\fR). Used only with \\fB\\-\\-cubes > 0\\fR.",
+"--trace-cnf": "Trace CEGAR CNFs under this output prefix (default: none). It does not combine with \\fB\\-\\-auto\\fR (refused in this build) or with \\fB\\-\\-cubes > 0\\fR (exit 2: \\fBthe cube split does not record the CEGAR CNF trace\\fR).",
 "--help": "Print usage to stderr and exit 0 (also spelled \\-h). Accepted only by the main parser; after \\fB\\-\\-multi\\-output\\fR it is not a recognized flag and is rejected (exit 2). The usage text is byte\\-identical to the C++ tool's modulo the program\\-name token (synsat_synth_c here, synsat_synth there).",
 "--n": "Number of inputs (main: 0..6, or 0..16 with \\fB\\-\\-table\\-file\\fR; multi\\-output: 0..6). Default: required. Accepted by both the main and multi\\-output parsers.",
 "--tt": "Truth table as HEX bits (bit t is the target value at assignment row t; input i is bit i of t). Default: required (or \\fB\\-\\-table\\-file\\fR). Bits outside the 2^n rows are rejected.",
@@ -530,8 +532,9 @@ def gen_synth(table):
           "keeps its historical name, synsat_synth.1, until the Phase 13",
           "cutover renames synsat_synth_c to synsat_synth. The opt\\-in C++",
           "tool synsat_synth implements the full option registry;",
-          "synsat_synth_c implements the single\\-thread subset documented",
-          "under OPTIONS below and refuses the parallel/auto/census",
+          "synsat_synth_c implements the single\\-thread search plus the",
+          "static cube split documented under OPTIONS below and refuses",
+          "the remaining parallel/auto/census",
           "flags listed under NOT IMPLEMENTED IN THIS BUILD with exit 2.",
           "Its \\fB\\-\\-help\\fR text is byte\\-identical to the C++ tool's modulo",
           "the program\\-name token (synsat_synth_c here, synsat_synth",

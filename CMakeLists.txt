@@ -895,6 +895,10 @@ if(Python3_Interpreter_FOUND)
   add_test(NAME test_stats_mirrors
     COMMAND "${Python3_EXECUTABLE}" ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_stats_mirrors.py)
   set_tests_properties(test_stats_mirrors PROPERTIES TIMEOUT 60 LABELS synsat)
+  add_test(NAME test_gen_surfaces
+    COMMAND "${Python3_EXECUTABLE}" ${CMAKE_CURRENT_SOURCE_DIR}/tools/gen_surfaces.py
+            --root ${CMAKE_CURRENT_SOURCE_DIR} --check)
+  set_tests_properties(test_gen_surfaces PROPERTIES TIMEOUT 60 LABELS synsat)
 endif()
 foreach(test
     test_aiger_export

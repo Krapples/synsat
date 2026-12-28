@@ -15,8 +15,8 @@ the default
 .B synsat
 executable in a current build is the native C solver (\fBcfull/\fR).
 This page documents that program. Of the 93 names in its option
-registry (cfull/cf_registry.h), 76 are accepted and implemented;
-the remaining 17 are listed under UNSUPPORTED FLAGS below and
+registry (cfull/cf_registry.h), 81 are accepted and implemented;
+the remaining 12 are listed under UNSUPPORTED FLAGS below and
 exit 2 with the message \fBunsupported in cfull prototype:\fR \fIflag\fR.
 The \fB\-\-help\fR text lists all 93 names unmarked; this page is
 the record of which names the built executable actually accepts.
@@ -100,7 +100,7 @@ Force periodic progress updates on stderr. With a finite \fB\-\-time\-limit\fR t
 Disable progress updates. By default updates are enabled only when stderr is a terminal and TERM is not dumb; the SYNSAT_PROGRESS environment variable accepts force, off, or auto; the command\-line options take precedence. Force\-on mode is not suitable for benchmark timing. Set NO_COLOR to omit the progress\-bar brackets.
 .TP
 .B \-\-certified
-Require a proof\-backed emitted verdict. Internal proof recording is enabled even when no proof file is requested (no artifact is written then); the sequential \fB\-\-symmetry\fR/\fB\-\-feature\-transform\fR/\fB\-\-binary\-factor\fR transforms are fenced off with a \fBc certified:\fR notice and the original CNF is proof\-solved instead, \fB\-\-xor\-gauss\fR self\-checked builders run as under \fB\-\-lrup\fR, and an UNSAT verdict without a proof\-backed tier is demoted to UNKNOWN (exit 0). Also spelled \fB\-\-require\-proof\fR. The competitive/cube certified paths remain deferred in this build (exit 2).
+Require a proof\-backed emitted verdict. Internal proof recording is enabled even when no proof file is requested (no artifact is written then); the sequential \fB\-\-symmetry\fR/\fB\-\-feature\-transform\fR/\fB\-\-binary\-factor\fR transforms are fenced off with a \fBc certified:\fR notice and the original CNF is proof\-solved instead, \fB\-\-xor\-gauss\fR self\-checked builders run as under \fB\-\-lrup\fR, and an UNSAT verdict without a proof\-backed tier is demoted to UNKNOWN (exit 0). Also spelled \fB\-\-require\-proof\fR. Under \fB\-\-certified\fR a competitive UNSAT winner is discarded and re\-solved sequentially with proof recording (SAT winners are used as\-is); the cube certified paths remain deferred in this build (exit 2).
 .TP
 .B \-\-require-proof
 Alias spelling of \fB\-\-certified\fR (reporting only): an UNSAT verdict is emitted only with a proof\-backed tier, otherwise UNKNOWN/exit 0; SAT with \fB\-\-no\-model\fR stays unverified exit 10.
@@ -120,11 +120,17 @@ Verify a proof against a CNF (\fBsynsat \-\-check\-proof\fR \fICNF PROOF\fR): sn
 .BI \-\-dump-transformed-cnf "FILE"
 Write the transformed CNF (\fB\-\-symmetry\fR/\fB\-\-feature\-transform\fR/\fB\-\-binary\-factor\fR).
 .TP
+.BI \-\-competitive-threads "N"
+Cap competitive lane threads, counting the calling thread's admission budget (0 = auto: hardware concurrency, or 4 when undetectable). Values above 1024 exit 2 (\fBsynsat: \-\-competitive\-threads is out of range\fR).
+.TP
 .BI \-\-binary-factor-gate "PCT"
-Admit binary\-factor only if binary\-clause reduction is >= PCT percent or it introduces >= 100 aux vars (0 = off; CLI default 5). Accepted and shown in \fB\-\-print\-config\fR; in this build the sequential branch does not gate on it (the gate applies in the competitive lane only).
+Admit binary\-factor only if binary\-clause reduction is >= PCT percent or it introduces >= 100 aux vars (0 = off; CLI default 5). Accepted and shown in \fB\-\-print\-config\fR; in this build the sequential branch does not gate on it (the gate is enforced by the competitive prologue's binary\-factor admission test).
+.TP
+.B \-\-router-shadow
+Log the router fingerprint tier label (observability only; no behaviour change). The fingerprint is computed for a competitive race when this flag or \fB\-\-strategy auto\fR is given.
 .TP
 .BI \-\-strategy "auto|cdcl|competitive|cubes|symmetry|feature-transform|binary-factor|xor-gauss"
-Select search strategy. In this build only the values cdcl (plain sequential CDCL, the default), symmetry, feature\-transform, binary\-factor, and xor\-gauss are accepted; each of the latter four selects the corresponding sequential transform. The values auto, competitive, and cubes exit 2 (unsupported in cfull prototype: \-\-strategy VALUE).
+Select search strategy. Accepted values in this build: cdcl (plain sequential CDCL, the default), competitive and auto (the competitive portfolio race; auto additionally logs the router shadow label), and symmetry, feature\-transform, binary\-factor, xor\-gauss (the corresponding sequential transforms). The value cubes exits 2 (unsupported in cfull prototype: \-\-strategy cubes).
 .TP
 .B \-\-no-modes
 Turn off focused/stable mode switching.
@@ -154,7 +160,7 @@ Run due inprocessing rounds without waiting for a restart.
 Random seed (0 = legacy unseeded). A nonzero seed is required by \fB\-\-cold\-restart\-interval\fR; on its own the seed perturbs search only through cold\-restart jitter and does not change a single\-threaded trajectory.
 .TP
 .BI \-\-conflicts "N"
-Limit plain CDCL search to N conflicts (0 = unlimited, the default). If the search stops at the limit without a verdict it reports UNKNOWN. May be combined with a time limit; the first limit reached stops the search.
+Limit plain CDCL search to N conflicts (0 = unlimited, the default). If the search stops at the limit without a verdict it reports UNKNOWN. May be combined with a time limit; the first limit reached stops the search. Combining it with \fB\-\-competitive\fR (or \fB\-\-strategy competitive|auto\fR) is refused (exit 2).
 .TP
 .BI \-\-cold-restart-interval "K"
 Cold\-restart interval (requires \fB\-\-seed\fR > 0).
@@ -191,6 +197,15 @@ Sequential one\-core kissat wrapper mode: bounded slices run a xor\-gauss GF(2) 
 .TP
 .BI \-\-symmetry-limit "S"
 Symmetry preprocessing time limit in seconds (must be positive; default: a quarter of \fB\-\-time\-limit\fR, capped at 30s, else none).
+.TP
+.B \-\-specialists
+Run the competitive specialists lane: a binary formula is solved as 2\-SAT, otherwise as Horn; a specialist verdict ends the race early (formulas above 250000 variables skip the lane). Fenced off under a proof request (\fB\-\-proof\fR/\fB\-\-lrup\fR/\fB\-\-lrup\-binary\fR/\fB\-\-certified\fR) with a \fBc proof\-backed:\fR notice. Part of \fB\-\-competitive\fR.
+.TP
+.B \-\-preprocess-race
+Run the competitive preprocess race (cascade): the preprocessed\-cdcl lane runs probe/vivify/subsume/eliminate inprocessing with the VMTF variant in the race. Part of \fB\-\-competitive\fR.
+.TP
+.B \-\-competitive
+Run the competitive portfolio race (Phase 11A): baseline CDCL lanes race the specialist and cascade lanes under a common thread budget (see \fB\-\-competitive\-threads\fR), and the first lane to finish wins; SAT models are verified in\-lane. Sets the specialists, preprocess\-race, and iterative\-symmetry shapes internally. Explicit \fB\-\-xor\-gauss\fR/\fB\-\-feature\-transform\fR/\fB\-\-binary\-factor\fR, \fB\-\-kissat\-wrapper\fR, \fB\-\-conflicts\fR, and \fB\-\-initial\-phases\fR are refused with it (exit 2). Under a proof request (\fB\-\-proof\fR/\fB\-\-lrup\fR/\fB\-\-lrup\-binary\fR/\fB\-\-certified\fR) specialist lanes are fenced off and a competitive UNSAT winner is discarded and re\-solved sequentially with proof recording; SAT winners are used as\-is. The live sharing portfolio (\fB\-\-sharing\-portfolio\fR) and the satsuma/kissat/Farkas race lanes are not in this build (Phase 11B); \fB\-\-competitive\fR races without them. Equivalent to \fB\-\-strategy competitive\fR (or \fBauto\fR, which additionally logs the router shadow label).
 .TP
 .B \-\-blocking-literals
 Enable blocking literals (the default; kept for old scripts).
@@ -290,29 +305,14 @@ The flags in this section are in the option registry and in
 \fB\-\-help\fR, but this build does not implement them: each exits 2
 with \fBunsupported in cfull prototype:\fR \fIflag\fR (for
 \fB\-\-strategy\fR, \fBunsupported in cfull prototype: \-\-strategy\fR \fIVALUE\fR
-for the values auto, competitive, and cubes). They are grouped
+for the value cubes). They are grouped
 by the phase that owns the implementation.
 .TP
-.BI \-\-competitive-threads "N"
-Cap competitive lane threads (0 = auto). Deferred in this build (exit 2, Phase 11 competitive portfolio).
-.TP
-.B \-\-router-shadow
-Log the router fingerprint tier label (observability only). Deferred in this build (exit 2, Phase 11 competitive portfolio).
-.TP
-.B \-\-specialists
-Run the competitive specialists lane. Deferred in this build (exit 2, Phase 11 competitive portfolio).
-.TP
 .B \-\-iterative-symmetry
-Run the competitive iterative\-symmetry lane. Deferred in this build (exit 2, Phase 11 competitive portfolio).
-.TP
-.B \-\-preprocess-race
-Run the competitive preprocess race (cascade). Deferred in this build (exit 2, Phase 11 competitive portfolio).
+Run the competitive iterative\-symmetry lane. Deferred in this build (exit 2, Phase 11B); the sequential iterative\-symmetry shape is reached internally via \fB\-\-competitive\fR, but this CLI spelling exits 2.
 .TP
 .B \-\-sharing-portfolio
-Run the competitive sharing portfolio. Deferred in this build (exit 2, Phase 11 competitive portfolio).
-.TP
-.B \-\-competitive
-Run all competitive strategies (specialists, iterative symmetry, preprocess race, sharing portfolio). Deferred in this build (exit 2, Phase 11 competitive portfolio).
+Run the competitive sharing portfolio (live clause exchange). Deferred in this build (exit 2, Phase 11B); \fB\-\-competitive\fR races without the sharing pair.
 .TP
 .BI \-\-cubes "N"
 Cube\-and\-conquer search with N worker threads. Deferred in this build (exit 2, Phase 11 cube\-and\-conquer).
@@ -361,7 +361,8 @@ truncated at the variable cap), or UNSAT from a path whose
 rewrite has no proof against the original clauses
 (sequential \fB\-\-symmetry\fR/\fB\-\-feature\-transform\fR/\fB\-\-binary\-factor\fR
 refutations, xor\-gauss elimination without a certified LRUP
-builder, kissat\-wrapper kissat\-slice UNSAT), or UNSAT
+builder, kissat\-wrapper kissat\-slice UNSAT, or a competitive
+UNSAT accepted from a race lane without proof recording), or UNSAT
 without proof recording and without \fB\-\-certified\fR/
 \fB\-\-require\-proof\fR (under either flag such an UNSAT is
 demoted to UNKNOWN/exit 0 instead of being emitted).

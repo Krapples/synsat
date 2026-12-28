@@ -17,8 +17,9 @@ the default build installs the C transition executable
 keeps its historical name, synsat_synth.1, until the Phase 13
 cutover renames synsat_synth_c to synsat_synth. The opt\-in C++
 tool synsat_synth implements the full option registry;
-synsat_synth_c implements the single\-thread subset documented
-under OPTIONS below and refuses the parallel/auto/census
+synsat_synth_c implements the single\-thread search plus the
+static cube split documented under OPTIONS below and refuses
+the remaining parallel/auto/census
 flags listed under NOT IMPLEMENTED IN THIS BUILD with exit 2.
 Its \fB\-\-help\fR text is byte\-identical to the C++ tool's modulo
 the program\-name token (synsat_synth_c here, synsat_synth
@@ -148,7 +149,7 @@ when the flag is absent. Flags refused in this build are not
 listed here; see NOT IMPLEMENTED IN THIS BUILD.
 .TP
 .B \-\-multi-output
-Select the multi\-output sub\-parser (argv[1] only; it must be the very first argument). See the multi\-output synopsis line in \fB\-\-help\fR. In this mode every following token is consumed as the value of the preceding option, and \fB\-\-help\fR is not accepted (exit 2).
+Select the multi\-output sub\-parser (argv[1] only; it must be the very first argument). See the multi\-output synopsis line in \fB\-\-help\fR. In this mode every following token is consumed as the value of the preceding option, and \fB\-\-help\fR is not accepted (exit 2). Multi\-output mode does not accept \fB\-\-cubes\fR or \fB\-\-cube\-depth\fR (exit 2, unsupported multi\-output option); cubes are single\-output search only.
 .TP
 .B \-\-help
 Print usage to stderr and exit 0 (also spelled \-h). Accepted only by the main parser; after \fB\-\-multi\-output\fR it is not a recognized flag and is rejected (exit 2). The usage text is byte\-identical to the C++ tool's modulo the program\-name token (synsat_synth_c here, synsat_synth there).
@@ -193,7 +194,7 @@ CEGAR batch size (default: 4).
 Explicit CEGAR replay rows, inserted in the listed order before heuristic selection (default: none).
 .TP
 .BI \-\-trace-cnf "PREFIX"
-Trace CEGAR CNFs under this output prefix (default: none).
+Trace CEGAR CNFs under this output prefix (default: none). It does not combine with \fB\-\-auto\fR (refused in this build) or with \fB\-\-cubes > 0\fR (exit 2: \fBthe cube split does not record the CEGAR CNF trace\fR).
 .TP
 .B \-\-preallocate-simulation-vars
 Preallocate all cared\-row simulation variables before the first SAT call (default: on).
@@ -360,6 +361,12 @@ Enable binary implication simplification (default: off).
 .B \-\-no-clause-minimization
 Disable clause minimization (default: on).
 .TP
+.BI \-\-cubes "N"
+Cube workers per budget (0 = off; the internal default when the flag is absent is auto (\-1), which runs sequentially in this build; negative values exit 2). A positive N runs the static last\-gate fanin\-pair cube split at \fB\-\-cube\-depth\fR, solved concurrently by min(N, hardware concurrency, cube count) workers, one reused encoding per worker. UNSAT cubes_solved counts in the budget JSON are exact; SAT\-path cube counts and solver statistics are schedule\-dependent (verdicts and witness validity are not). With \fB\-\-cubes > 0\fR, proof output of any kind (\fB\-\-proof\-prefix\fR, \fB\-\-lrup\-prefix\fR, \fB\-\-lrup\-binary\-prefix\fR, \fB\-\-cube\-lrup\fR, \fB\-\-check\-proofs\fR, \fB\-\-check\-joined\-drup\fR, \fB\-\-math\-certificate\fR, \fB\-\-math\-certificate\-db\fR) and \fB\-\-trace\-cnf\fR are refused (exit 2; cube proof packages are Phase 11b).
+.TP
+.BI \-\-cube-depth "d"
+Cube split depth in gates (d >= 1; default 2; values below 1 exit 2). The depth is clamped to the budget and lowered until the cube count fits the 2^18 certificate cap; a depth\-1 count above the cap exits 2 (\fBcube split: depth\-1 cube count exceeds the limit\fR). Used only with \fB\-\-cubes > 0\fR.
+.TP
 .B \-\-full-noreapply
 Enable full no\-reapplication constraints (default: off).
 .TP
@@ -459,9 +466,6 @@ Refused in this build (exit 2): parallel search is Phase 11.
 .B \-\-portfolio-diversify-restarts
 Refused in this build (exit 2): parallel search is Phase 11.
 .TP
-.BI \-\-cube-depth "d"
-Refused in this build (exit 2): parallel search is Phase 11.
-.TP
 .B \-\-no-cube-reuse
 Refused in this build (exit 2): parallel search is Phase 11.
 .TP
@@ -504,14 +508,11 @@ The values sequential, pairwise, and hybrid are implemented; the value \fBnative
 .BI \-\-portfolio "N"
 Only \fB\-\-portfolio 1\fR (single worker) is implemented; a value above 1 exits 2 (parallel search is Phase 11).
 .TP
-.BI \-\-cubes "N"
-Only \fB\-\-cubes 0\fR (off) is implemented; a positive value exits 2 (parallel search is Phase 11).
-.TP
 .B \-\-cube-lrup
-Refused in every reachable combination (exit 2): it requires a positive \fB\-\-cubes\fR count (Phase 11), and a positive count is itself refused at parse time. Without cubes the refusal is the exact message \fB\-\-cube\-lrup requires \-\-cubes with a positive worker count\fR.
+Refused in every reachable combination (exit 2): without a positive \fB\-\-cubes\fR count the refusal is \fB\-\-cube\-lrup requires \-\-cubes with a positive worker count\fR; with \fB\-\-cubes > 0\fR it is refused by the cubes+proof rule (cube proof packages are Phase 11b).
 .TP
 .B \-\-check-joined-drup
-Refused in every reachable combination (exit 2): it requires fixed DRUP cube splitting (Phase 11); the refusal message is \fB\-\-check\-joined\-drup requires fixed DRUP cube splitting\fR.
+Refused in every reachable combination (exit 2): it requires fixed DRUP cube splitting (\fB\-\-check\-joined\-drup requires fixed DRUP cube splitting\fR); with \fB\-\-cubes > 0\fR it is refused by the cubes+proof rule (Phase 11b) unless LRUP output is also requested, in which case the joined\-DRUP message applies.
 .SH "EXIT STATUS"
 .PP
 Exit status for synsat_synth_c is as follows. 0: \-\-help/\-h or
