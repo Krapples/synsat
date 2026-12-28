@@ -15,8 +15,8 @@ the default
 .B synsat
 executable in a current build is the native C solver (\fBcfull/\fR).
 This page documents that program. Of the 93 names in its option
-registry (cfull/cf_registry.h), 83 are accepted and implemented;
-the remaining 10 are listed under UNSUPPORTED FLAGS below and
+registry (cfull/cf_registry.h), 92 are accepted and implemented;
+the remaining 1 are listed under UNSUPPORTED FLAGS below and
 exit 2 with the message \fBunsupported in cfull prototype:\fR \fIflag\fR.
 The \fB\-\-help\fR text lists all 93 names unmarked; this page is
 the record of which names the built executable actually accepts.
@@ -100,7 +100,7 @@ Force periodic progress updates on stderr. With a finite \fB\-\-time\-limit\fR t
 Disable progress updates. By default updates are enabled only when stderr is a terminal and TERM is not dumb; the SYNSAT_PROGRESS environment variable accepts force, off, or auto; the command\-line options take precedence. Force\-on mode is not suitable for benchmark timing. Set NO_COLOR to omit the progress\-bar brackets.
 .TP
 .B \-\-certified
-Require a proof\-backed emitted verdict. Internal proof recording is enabled even when no proof file is requested (no artifact is written then); the sequential \fB\-\-symmetry\fR/\fB\-\-feature\-transform\fR/\fB\-\-binary\-factor\fR transforms are fenced off with a \fBc certified:\fR notice and the original CNF is proof\-solved instead, \fB\-\-xor\-gauss\fR self\-checked builders run as under \fB\-\-lrup\fR, and an UNSAT verdict without a proof\-backed tier is demoted to UNKNOWN (exit 0). Also spelled \fB\-\-require\-proof\fR. Under \fB\-\-certified\fR a competitive UNSAT winner is discarded and re\-solved sequentially with proof recording (SAT winners are used as\-is); the cube certified paths remain deferred in this build (exit 2).
+Require a proof\-backed emitted verdict. Internal proof recording is enabled even when no proof file is requested (no artifact is written then); the sequential \fB\-\-symmetry\fR/\fB\-\-feature\-transform\fR/\fB\-\-binary\-factor\fR transforms are fenced off with a \fBc certified:\fR notice and the original CNF is proof\-solved instead, \fB\-\-xor\-gauss\fR self\-checked builders run as under \fB\-\-lrup\fR, and an UNSAT verdict without a proof\-backed tier is demoted to UNKNOWN (exit 0). Also spelled \fB\-\-require\-proof\fR. Under \fB\-\-certified\fR a competitive UNSAT winner is discarded and re\-solved sequentially with proof recording (SAT winners are used as\-is); \fB\-\-cubes\fR without \fB\-\-cube\-lrup\fR is fenced off under \fB\-\-certified\fR (\fBc certified:\fR notice; sequential proof\-recording solve instead), while \fB\-\-cube\-lrup\fR provides the checkable cube certificate.
 .TP
 .B \-\-require-proof
 Alias spelling of \fB\-\-certified\fR (reporting only): an UNSAT verdict is emitted only with a proof\-backed tier, otherwise UNKNOWN/exit 0; SAT with \fB\-\-no\-model\fR stays unverified exit 10.
@@ -130,7 +130,7 @@ Admit binary\-factor only if binary\-clause reduction is >= PCT percent or it in
 Log the router fingerprint tier label (observability only; no behaviour change). The fingerprint is computed for a competitive race when this flag or \fB\-\-strategy auto\fR is given.
 .TP
 .BI \-\-strategy "auto|cdcl|competitive|cubes|symmetry|feature-transform|binary-factor|xor-gauss"
-Select search strategy. Accepted values in this build: cdcl (plain sequential CDCL, the default), competitive and auto (the competitive portfolio race; auto additionally logs the router shadow label), and symmetry, feature\-transform, binary\-factor, xor\-gauss (the corresponding sequential transforms). The value cubes exits 2 (unsupported in cfull prototype: \-\-strategy cubes).
+Select search strategy. Accepted values in this build: cdcl (plain sequential CDCL, the default), competitive and auto (the competitive portfolio race; auto additionally logs the router shadow label), cubes (cube\-and\-conquer; 8 workers when \fB\-\-cubes\fR was not given), and symmetry, feature\-transform, binary\-factor, xor\-gauss (the corresponding sequential transforms).
 .TP
 .B \-\-no-modes
 Turn off focused/stable mode switching.
@@ -160,7 +160,7 @@ Run due inprocessing rounds without waiting for a restart.
 Random seed (0 = legacy unseeded). A nonzero seed is required by \fB\-\-cold\-restart\-interval\fR; on its own the seed perturbs search only through cold\-restart jitter and does not change a single\-threaded trajectory.
 .TP
 .BI \-\-conflicts "N"
-Limit plain CDCL search to N conflicts (0 = unlimited, the default). If the search stops at the limit without a verdict it reports UNKNOWN. May be combined with a time limit; the first limit reached stops the search. Combining it with \fB\-\-competitive\fR (or \fB\-\-strategy competitive|auto\fR) is refused (exit 2).
+Limit plain CDCL search to N conflicts (0 = unlimited, the default). If the search stops at the limit without a verdict it reports UNKNOWN. May be combined with a time limit; the first limit reached stops the search. Combining it with \fB\-\-competitive\fR (or \fB\-\-strategy competitive|auto\fR) or \fB\-\-cubes\fR is refused (exit 2).
 .TP
 .BI \-\-cold-restart-interval "K"
 Cold\-restart interval (requires \fB\-\-seed\fR > 0).
@@ -212,6 +212,33 @@ Run the competitive sharing portfolio: two peer lanes exchange short learned cla
 .TP
 .B \-\-competitive
 Run the competitive portfolio race (Phase 11A): baseline CDCL lanes race the specialist and cascade lanes under a common thread budget (see \fB\-\-competitive\-threads\fR), and the first lane to finish wins; SAT models are verified in\-lane. Sets the specialists, preprocess\-race, and iterative\-symmetry shapes internally. Explicit \fB\-\-xor\-gauss\fR/\fB\-\-feature\-transform\fR/\fB\-\-binary\-factor\fR, \fB\-\-kissat\-wrapper\fR, \fB\-\-conflicts\fR, and \fB\-\-initial\-phases\fR are refused with it (exit 2). Under a proof request (\fB\-\-proof\fR/\fB\-\-lrup\fR/\fB\-\-lrup\-binary\fR/\fB\-\-certified\fR) specialist lanes are fenced off and a competitive UNSAT winner is discarded and re\-solved sequentially with proof recording; SAT winners are used as\-is. The race also includes the live sharing portfolio (\fB\-\-sharing\-portfolio\fR), the xor\-gauss/feature/binary\-factor transform lanes, the satsuma lane, the kissat factored/seed/proof lanes (with proof preference), and the Farkas lane. Equivalent to \fB\-\-strategy competitive\fR (or \fBauto\fR, which additionally logs the router shadow label).
+.TP
+.BI \-\-cubes "N"
+Cube\-and\-conquer search with N worker threads (default: 0, off; values above 1024 exit 2). Workers split the formula into cubes (March splitting with selector clauses) and solve them concurrently; by default worker 0 is a root worker solving the whole formula (see \fB\-\-no\-cube\-root\fR). Equivalent to \fB\-\-strategy cubes\fR. Refused (exit 2) with the competitive strategies, \fB\-\-kissat\-wrapper\fR, the sequential \fB\-\-xor\-gauss\fR/\fB\-\-feature\-transform\fR/\fB\-\-binary\-factor\fR transforms, \fB\-\-proof\fR/\fB\-\-lrup\fR/\fB\-\-lrup\-binary\fR (certify with \fB\-\-cube\-lrup\fR instead), \fB\-\-conflicts\fR, and \fB\-\-initial\-phases\fR. Cube runs emit no progress lines. See also \fB\-\-cube\-depth\fR, \fB\-\-cube\-lookahead\fR, \fB\-\-cube\-split\-seconds\fR, \fB\-\-cube\-memory\fR, \fB\-\-cube\-inprocess\fR, \fB\-\-no\-cube\-share\fR, \fB\-\-no\-cube\-root\fR, and \fB\-\-cube\-lrup\fR.
+.TP
+.BI \-\-cube-split-seconds "S"
+Minimum run time before a cube may be split, in seconds (default: 0.5; must be nonnegative). An idle worker interrupts the longest\-running cube past this time and takes its second half.
+.TP
+.BI \-\-cube-depth "D"
+Maximum cube depth (1..40; default: 40; values outside 1..40 exit 2).
+.TP
+.BI \-\-cube-lookahead "K"
+Cube lookahead candidates considered when choosing a split variable (1..1024; default: 16; values outside 1..1024 exit 2).
+.TP
+.BI \-\-cube-memory "GB"
+Process memory budget in GB for the whole cube search (0 = automatic: baseline plus 85% of available memory; default: 0; must be nonnegative). Workers start one at a time against the budget, and the newest worker is retired while over budget (the last worker is never retired).
+.TP
+.B \-\-no-cube-share
+Disable cube worker clause sharing (default: sharing on). With sharing on, workers exchange short learned clauses live under an adaptive LBD window (literal budget 1000 per exchange; shared pool capped at 32768 clauses).
+.TP
+.B \-\-no-cube-root
+All cube workers take cubes (no whole\-formula root worker; default: root worker on). Without this flag, worker 0 (with at least 2 workers) solves the whole formula and is never retired.
+.TP
+.B \-\-cube-inprocess
+Run inprocessing on cube workers too (default: off; cube workers have inprocessing cleared unless this flag is given). The root worker always keeps the configured inprocessing.
+.TP
+.BI \-\-cube-lrup "FILE"
+Write a binary cube LRUP package for UNSAT (needs \fB\-\-cubes\fR; verify with \fBcube_certificate \-\-cnf\fR or \fBlrat_isa \-\-cube\-lrup\fR). No file is written for SAT or UNKNOWN results. The output path must differ from the input CNF (refused with exit 2 otherwise).
 .TP
 .B \-\-blocking-literals
 Enable blocking literals (the default; kept for old scripts).
@@ -309,37 +336,8 @@ Print usage and exit 0. The usage text lists every registry flag name, including
 .PP
 The flags in this section are in the option registry and in
 \fB\-\-help\fR, but this build does not implement them: each exits 2
-with \fBunsupported in cfull prototype:\fR \fIflag\fR (for
-\fB\-\-strategy\fR, \fBunsupported in cfull prototype: \-\-strategy\fR \fIVALUE\fR
-for the value cubes). They are grouped
+with \fBunsupported in cfull prototype:\fR \fIflag\fR. It is grouped
 by the phase that owns the implementation.
-.TP
-.BI \-\-cubes "N"
-Cube\-and\-conquer search with N worker threads. Deferred in this build (exit 2, Phase 11 cube\-and\-conquer).
-.TP
-.BI \-\-cube-split-seconds "S"
-Minimum run time before a cube may be split. Deferred in this build (exit 2, Phase 11 cube\-and\-conquer).
-.TP
-.BI \-\-cube-depth "D"
-Maximum cube depth (1..40). Deferred in this build (exit 2, Phase 11 cube\-and\-conquer).
-.TP
-.BI \-\-cube-lookahead "K"
-Cube lookahead candidates (1..1024). Deferred in this build (exit 2, Phase 11 cube\-and\-conquer).
-.TP
-.BI \-\-cube-memory "GB"
-Process memory budget in GB (0 = automatic). Deferred in this build (exit 2, Phase 11 cube\-and\-conquer).
-.TP
-.B \-\-no-cube-share
-Disable cube worker clause sharing. Deferred in this build (exit 2, Phase 11 cube\-and\-conquer).
-.TP
-.B \-\-no-cube-root
-All cube workers take cubes (no whole\-formula root worker). Deferred in this build (exit 2, Phase 11 cube\-and\-conquer).
-.TP
-.B \-\-cube-inprocess
-Run inprocessing on cube workers too. Deferred in this build (exit 2, Phase 11 cube\-and\-conquer).
-.TP
-.BI \-\-cube-lrup "FILE"
-Write a binary cube LRUP package for UNSAT (needs \fB\-\-cubes\fR; check with lrat_isa \fB\-\-cube\-lrup\fR). Deferred in this build (exit 2, Phase 11 cube\-and\-conquer).
 .TP
 .B \-\-synthesis-branching
 Enable synthesis branching. Deferred in this program (exit 2); the synthesis program synsat_synth_c accepts it.
@@ -352,7 +350,7 @@ Every run reports a trust tier in \fB\-\-stats\-json\fR
 .B proof\-backed
 SAT with a complete emitted model, or UNSAT with a recorded
 proof (\fB\-\-proof\fR/\fB\-\-lrup\fR/\fB\-\-lrup\-binary\fR recording on any
-path that counts as recorded), or an xor\-gauss Tier\-C bound
+path that counts as recorded), a verified \fB\-\-cube\-lrup\fR package, or an xor\-gauss Tier\-C bound
 verified against the original formula.
 .TP
 .B unverified
