@@ -43,6 +43,7 @@
 #include "cf_symmetry.h"
 #include "cf_tempfile.h"
 #include "cf_large_id.h"
+#include "cf_exploratory.h"
 #include "cf_check_proof.h" /* Phase 12 --check-proof dispatch (cf_cnf.h too) */
 #include "cf_competitive.h" /* Phase 11 competitive portfolio */
 #include "cf_cube_search.h" /* Phase 11b cube-and-conquer */
@@ -299,6 +300,9 @@ static char g_cf_symmetry_temp_path[8192];
 static char g_cf_kwrap_temp_path[8192];
 static char g_cf_largeid_input_temp_path[8192];
 static char g_cf_largeid_stdout_temp_path[8192];
+static char g_cf_exploratory_input_temp_path[8192];
+static char g_cf_exploratory_rewrite_temp_path[8192];
+static char g_cf_exploratory_stdout_temp_path[8192];
 static int g_cf_temp_cleanup_registered = 0;
 
 static void cf_remove_tracked_temps_at_exit(void) {
@@ -306,6 +310,9 @@ static void cf_remove_tracked_temps_at_exit(void) {
   cf_remove_file_quietly(g_cf_kwrap_temp_path);
   cf_remove_file_quietly(g_cf_largeid_input_temp_path);
   cf_remove_file_quietly(g_cf_largeid_stdout_temp_path);
+  cf_remove_file_quietly(g_cf_exploratory_input_temp_path);
+  cf_remove_file_quietly(g_cf_exploratory_rewrite_temp_path);
+  cf_remove_file_quietly(g_cf_exploratory_stdout_temp_path);
 }
 
 static void cf_register_temp_cleanup(void) {
@@ -1724,7 +1731,16 @@ static void cf_print_help(void) {
         "  --large-id-engine ABS_PATH  direct external engine for inputs exceeding\n"
         "                              the 1<<24 dense-variable cap (SAT model\n"
         "                              independently checked; external UNSAT refused\n"
-        "                              as UNKNOWN)\n",
+        "                              as UNKNOWN)\n"
+        "\nopt-in exploratory symmetry (unverified diagnostics only):\n"
+        "  --exploratory-symmetry ABS_PATH  run a Satsuma-compatible helper on\n"
+        "                                  the original CNF before CDCL; an\n"
+        "                                  empty-clause rewrite reports\n"
+        "                                  UNVERIFIED REFUTATION as s UNKNOWN /\n"
+        "                                  exit 0 (never exit 20)\n"
+        "  --exploratory-report FILE  optional structured JSON report for the\n"
+        "                           exploratory probe (requires\n"
+        "                           --exploratory-symmetry)\n",
         stdout);
 }
 
@@ -1779,6 +1795,10 @@ int main(int argc, char** argv) {
   int result = CF_RESULT_UNKNOWN;
   CfLargeIdResult large_id_result;
   memset(&large_id_result, 0, sizeof(large_id_result));
+  const char* exploratory_symmetry = NULL; /* --exploratory-symmetry ABS_PATH (opt-in) */
+  const char* exploratory_report = NULL;   /* --exploratory-report FILE (opt-in) */
+  CfExploratoryResult exploratory_result;
+  cf_exploratory_result_init(&exploratory_result);
   bool print_stats = false;
   bool print_stats_json = false;
   bool no_model = false;
@@ -2209,6 +2229,27 @@ int main(int argc, char** argv) {
         return 2;
       }
       large_id_engine = v;
+    } else if (strcmp(arg, "--exploratory-symmetry") == 0) {
+      /* Opt-in exploratory symmetry: strictly an explicit absolute
+       * helper path, never a bare PATH name or relative path. */
+      const char* v;
+      if (i + 1 >= argc) { fprintf(stderr, "unknown option: %s\n", arg); return 2; }
+      v = argv[++i];
+      if (v[0] == '\0' || !cf_large_id_is_absolute(v)) {
+        fprintf(stderr,
+                "synsat: --exploratory-symmetry requires an absolute helper path\n");
+        return 2;
+      }
+      exploratory_symmetry = v;
+    } else if (strcmp(arg, "--exploratory-report") == 0) {
+      const char* v;
+      if (i + 1 >= argc) { fprintf(stderr, "unknown option: %s\n", arg); return 2; }
+      v = argv[++i];
+      if (v[0] == '\0') {
+        fprintf(stderr, "synsat: --exploratory-report needs an output path\n");
+        return 2;
+      }
+      exploratory_report = v;
     } else if (strcmp(arg, "--symmetry-limit") == 0) {
       /* main.cpp:1742-1749 */
       const char* v;
@@ -2412,6 +2453,11 @@ int main(int argc, char** argv) {
       fprintf(stderr, "only one input file is supported\n");
       return 2;
     }
+  }
+
+  if (exploratory_report != NULL && exploratory_symmetry == NULL) {
+    fprintf(stderr, "synsat: --exploratory-report requires --exploratory-symmetry\n");
+    return 2;
   }
 
   /* --diagnose dispatch (main.cpp:1892-1898), immediately after
@@ -3178,15 +3224,21 @@ int main(int argc, char** argv) {
     input = symmetry_solved_file;
   } else if (input_path == NULL) {
     setvbuf(stdin, NULL, _IOFBF, 256 * 1024);
-    if (large_id_engine != NULL) {
+    if (large_id_engine != NULL || exploratory_symmetry != NULL) {
       /* Stream-copy stdin verbatim to an exclusive temp file before the
        * header probe so the external engine sees the exact original bytes. */
       FILE* saved = NULL;
       char chunk[65536];
       size_t got;
-      if (!cf_create_exclusive_temp_file("synsat_largeid_in_", ".cnf",
-                                         g_cf_largeid_input_temp_path,
-                                         sizeof(g_cf_largeid_input_temp_path),
+      char* stdin_temp_path =
+          large_id_engine != NULL ? g_cf_largeid_input_temp_path
+                                  : g_cf_exploratory_input_temp_path;
+      const char* stdin_temp_prefix =
+          large_id_engine != NULL ? "synsat_largeid_in_" : "synsat_exploratory_in_";
+      if (!cf_create_exclusive_temp_file(stdin_temp_prefix, ".cnf", stdin_temp_path,
+                                         large_id_engine != NULL
+                                             ? sizeof(g_cf_largeid_input_temp_path)
+                                             : sizeof(g_cf_exploratory_input_temp_path),
                                          &saved)) {
         fprintf(stderr, "synsat: cannot create temporary file for stdin\n");
         cf_free(solver);
@@ -3210,10 +3262,10 @@ int main(int argc, char** argv) {
         return 2;
       }
 #if defined(_WIN32)
-      if (fopen_s(&cnf_input.file, g_cf_largeid_input_temp_path, "rb") != 0)
+      if (fopen_s(&cnf_input.file, stdin_temp_path, "rb") != 0)
         cnf_input.file = NULL;
 #else
-      cnf_input.file = fopen(g_cf_largeid_input_temp_path, "rb");
+      cnf_input.file = fopen(stdin_temp_path, "rb");
 #endif
       if (cnf_input.file == NULL) {
         fprintf(stderr, "synsat: cannot reopen stdin temporary file\n");
@@ -3224,7 +3276,7 @@ int main(int argc, char** argv) {
       cnf_input.is_temporary = false;
       cnf_input.temp_path[0] = '\0';
       input = cnf_input.file;
-      admission_cnf_path = g_cf_largeid_input_temp_path;
+      admission_cnf_path = stdin_temp_path;
     }
   } else {
     char input_error[4096];
@@ -3466,6 +3518,63 @@ int main(int argc, char** argv) {
   callbacks.on_clause = cf_on_clause;
   int32_t declared_variables = 0;
   bool parsed;
+
+  /* Opt-in exploratory symmetry (--exploratory-symmetry ABS_PATH):
+   * probe the ORIGINAL CNF with the supplied Satsuma-compatible helper
+   * BEFORE internal CDCL. Only helper success plus a parseable empty-
+   * clause rewrite counts as an unverified refutation, which reports
+   * `s UNKNOWN` / exit 0 with an explicit UNVERIFIED REFUTATION line --
+   * never exit 20, never proof-backed, no proof artifact. Anything else
+   * (SAT/non-empty rewrite, helper error/timeout, missing engine) falls
+   * through to the exact normal internal solve. */
+  if (exploratory_symmetry != NULL) {
+    const char* explore_cnf =
+        admission_cnf_path != NULL
+            ? admission_cnf_path
+            : (cnf_input.temp_path[0] != '\0' ? cnf_input.temp_path : input_path);
+    cf_exploratory_probe(exploratory_symmetry, explore_cnf, time_limit,
+                         &exploratory_result);
+    snprintf(g_cf_exploratory_rewrite_temp_path,
+             sizeof(g_cf_exploratory_rewrite_temp_path), "%s",
+             exploratory_result.rewrite_path);
+    snprintf(g_cf_exploratory_stdout_temp_path,
+             sizeof(g_cf_exploratory_stdout_temp_path), "%s",
+             exploratory_result.stdout_path);
+    cf_register_temp_cleanup();
+    if (exploratory_report != NULL) {
+      if (!cf_exploratory_write_report(exploratory_report, exploratory_symmetry,
+                                       &exploratory_result))
+        fprintf(stderr,
+                "c exploratory-symmetry: cannot write report: %s\n",
+                exploratory_report);
+    }
+    if (exploratory_result.status == CF_EXPLORATORY_REFUTED) {
+#if defined(_WIN32)
+      if (watchdog_thread) {
+        InterlockedExchange(&watchdog.stop, 1);
+        WaitForSingleObject(watchdog_thread, INFINITE);
+        CloseHandle(watchdog_thread);
+        watchdog_thread = NULL;
+      }
+#else
+      if (watchdog_started) {
+        atomic_store_explicit(&watchdog.stop, true, memory_order_release);
+        (void)pthread_join(watchdog_thread, NULL);
+        watchdog_started = false;
+      }
+#endif
+      fprintf(stderr,
+              "c exploratory-symmetry: path=%s engine_s=%.3g "
+              "vars=%" PRIu32 "->%" PRIu32 " clauses=%" PRIu32 "->%" PRIu32 " "
+              "UNVERIFIED REFUTATION (SR/VeriPB proof, no contracted DRUP/LRUP replay)\n",
+              exploratory_symmetry, exploratory_result.seconds,
+              exploratory_result.vars_before, exploratory_result.vars_after,
+              exploratory_result.clauses_before, exploratory_result.clauses_after);
+      result = CF_RESULT_UNKNOWN;
+      goto cf_after_solve;
+    }
+  }
+
   if (symmetry_refuted) {
     /* Satsuma refuted the formula itself (main.cpp:3279-3281): the
      * verdict is preset UNSAT and no dispatch branch parses the

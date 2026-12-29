@@ -66,6 +66,7 @@ add_library(cfull_lib STATIC
   cf_decompress.c
   cf_tempfile.c
   cf_large_id.c
+  cf_exploratory.c
   cf_thread.c
   cf_mt64.c
   cf_memory_info.c
@@ -819,4 +820,18 @@ if(BUILD_TESTING)
             -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/inprocess_substitute_cli
             -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cf_inprocess_substitute_profile.cmake)
   set_tests_properties(test_cf_inprocess_substitute_profile PROPERTIES TIMEOUT 120)
+  # Opt-in exploratory symmetry (--exploratory-symmetry ABS_PATH): a canned
+  # Satsuma-compatible stub supplies empty-clause and non-refuting rewrites;
+  # no external solver required.
+  add_executable(cf_exploratory_stub_helper tests/cf_exploratory_stub_helper.c)
+  set_target_properties(cf_exploratory_stub_helper PROPERTIES
+    INTERPROCEDURAL_OPTIMIZATION OFF
+  )
+  add_test(NAME test_cf_exploratory_symmetry
+    COMMAND ${CMAKE_COMMAND}
+            -DEXE=$<TARGET_FILE:synsat>
+            -DSTUB_EXE=$<TARGET_FILE:cf_exploratory_stub_helper>
+            -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/exploratory_cli
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cf_exploratory_symmetry.cmake)
+  set_tests_properties(test_cf_exploratory_symmetry PROPERTIES TIMEOUT 120)
 endif()

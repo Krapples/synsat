@@ -10,6 +10,27 @@ any 0.x release). Release procedure: `docs/RELEASING.md`.
 
 ### Added
 
+- Opt-in `--exploratory-symmetry ABS_PATH` exploratory symmetry mode and
+  `--exploratory-report FILE` (requires `--exploratory-symmetry`).
+  `ABS_PATH` must be an absolute existing executable path to a
+  Satsuma-compatible helper (relative or PATH-only names exit 2); no
+  helper is bundled. Before internal CDCL, the helper runs on the
+  original CNF (`fix --file <cnf> --out-file <temp>`), with its stdout
+  streamed to a temp file and all temp files cleaned up. Only helper
+  success plus a parseable empty-clause rewrite counts as an unverified
+  refutation: `synsat` then prints `s UNKNOWN` (exit 0),
+  `trust_tier:"unknown"`, no proof artifact, and one stderr line
+  `c exploratory-symmetry: ... UNVERIFIED REFUTATION (SR/VeriPB proof, no contracted DRUP/LRUP replay)`.
+  It never emits exit 20 or proof-backed/certified status from an
+  exploratory refutation, even under `--certified`/`--proof`. A
+  SAT/non-empty rewrite, helper error, timeout or missing helper falls
+  through to the unchanged internal solve. The optional report writes
+  one structured JSON line with helper path, outcome, transform stats,
+  `proof_file:null` and elapsed time. Without the flag, every behavior,
+  exit code, stderr, stdout, JSON key set/order, stats, proof flags and
+  golden tests remain byte-identical; the flags are outside the frozen
+  93-name registry and appear in separate `--help` sections.
+
 - Opt-in `--large-id-engine ABS_PATH` direct external admission for
   DIMACS inputs exceeding the `1<<24` dense-variable cap. Engages only
   when the flag is supplied with an absolute executable path AND the

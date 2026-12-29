@@ -416,6 +416,31 @@ or a timeout reports \fBs UNKNOWN\fR (exit 0), never exit 20 and never
 an unchecked SAT or UNSAT. Stats/JSON keep their exact key set and
 order (internal counters are zero on this opt\-in path); a stderr
 \fBc large\-id\-engine:\fR line carries admission telemetry.
+.PP
+Exploratory symmetry (opt\-in, unverified diagnostics only):
+\fBsynsat \-\-exploratory\-symmetry \fIABS_PATH\fR \fIFILE.cnf\fR
+(also accepts stdin). The path must be an absolute, existing,
+executable Satsuma\-compatible helper; relative or PATH\-only names
+are rejected with exit 2, and no helper is bundled. Before internal
+CDCL, the helper runs on the original CNF as
+\fBABS_PATH fix \-\-file \fICNF\fR \-\-out\-file \fITEMP\fR\fR,
+with its stdout streamed to a temporary file and all temporary
+files cleaned up. Only helper success plus a parseable DIMACS
+rewrite containing an empty clause counts as an unverified
+refutation; synsat then emits \fBs UNKNOWN\fR (exit 0),
+\fBtrust_tier:\fR \fBunknown\fR, no proof artifact, and one stderr
+line \fBc exploratory\-symmetry:\fR ending in \fBUNVERIFIED REFUTATION
+(SR/VeriPB proof, no contracted DRUP/LRUP replay)\fR. An
+exploratory refutation never emits exit 20 or a proof\-backed/
+certified status, even under \fB\-\-certified\fR or \fB\-\-proof\fR.
+A SAT/non\-empty rewrite, helper error, timeout or missing helper
+falls through to the unchanged internal solve. Optional
+\fB\-\-exploratory\-report \fIFILE\fR (requires
+\fB\-\-exploratory\-symmetry\fR) writes one structured JSON line with
+the helper path, outcome, transform stats, \fBproof_file:null\fR and
+elapsed time. Both flags are outside the frozen 93\-name registry
+and are printed in a separate \fB\-\-help\fR section; without them
+all behavior is byte\-identical.
 .SH SYNTHESIS
 See
 .BR synsat_synth (1)

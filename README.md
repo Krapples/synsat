@@ -118,7 +118,7 @@ page and in [`docs/LIBRARY_API.md`](docs/LIBRARY_API.md).
 
 ## Opt-in profiles
 
-Both profiles are strictly opt-in; neither changes the default
+These profiles are strictly opt-in; none changes the default
 `synsat <cnf>` trajectory, exit codes, JSON keys or proof requirements.
 
 - **Competition-grade inprocessing profile:** `synsat --inprocess
@@ -145,6 +145,26 @@ Both profiles are strictly opt-in; neither changes the default
   (internal counters are zero when admission engages); stderr carries
   a `c large-id-engine:` telemetry line. Without the flag, legacy
   dense-cap behavior (warning + exit 2) is byte-identical.
+- **Exploratory symmetry (unverified diagnostics only):**
+  `synsat --exploratory-symmetry ABS_PATH <cnf>` (stdin also supported).
+  `ABS_PATH` must be an existing executable absolute path to a
+  Satsuma-compatible helper (relative or PATH-only names exit 2); no
+  helper is bundled. Before internal CDCL, the helper is invoked as
+  `<ABS_PATH> fix --file <original cnf> --out-file <temp>` with its
+  stdout streamed to a temp file and all temp files cleaned up. Only
+  helper success plus a parseable DIMACS rewrite containing an empty
+  clause counts as an unverified refutation; in that case `synsat`
+  prints `s UNKNOWN` (exit 0), `trust_tier:"unknown"`, no proof
+  artifact, and one stderr line
+  `c exploratory-symmetry: ... UNVERIFIED REFUTATION (SR/VeriPB proof, no contracted DRUP/LRUP replay)`.
+  It never emits exit 20 or proof-backed/certified status from an
+  exploratory refutation, even when `--certified` or `--proof` is
+  supplied. A SAT/non-empty rewrite, helper error, timeout or missing
+  helper falls through to the unchanged internal solve. Optional
+  `--exploratory-report FILE` (requires `--exploratory-symmetry`)
+  writes one structured JSON line with helper path, outcome, transform
+  stats, `proof_file:null` and elapsed time. Outside this opt-in flag,
+  all behavior is byte-identical to HEAD.
 
 ## Library
 
