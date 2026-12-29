@@ -42,6 +42,7 @@
 #include "cf_kissat_wrapper.h"
 #include "cf_symmetry.h"
 #include "cf_tempfile.h"
+#include "cf_large_id.h"
 #include "cf_check_proof.h" /* Phase 12 --check-proof dispatch (cf_cnf.h too) */
 #include "cf_competitive.h" /* Phase 11 competitive portfolio */
 #include "cf_cube_search.h" /* Phase 11b cube-and-conquer */
@@ -115,10 +116,20 @@ typedef struct {
    * retention allocation failure from a DIMACS parse failure. */
   CfCnfFormula* lp_cnf;
   bool lp_oom;
+  /* Opt-in large-ID admission probe: the header/literal over-cap
+   * check aborts cf_read_dimacs BEFORE any dense internal allocation. */
+  const char* large_id_engine;
+  bool admission_over_cap;
+  int32_t declared;
 } CfParseCtx;
 
 static bool cf_on_header(void* ctx, int32_t declared) {
   CfParseCtx* p = (CfParseCtx*)ctx;
+  p->declared = declared;
+  if (p->large_id_engine != NULL && declared > CF_KMAX_DENSE_VAR) {
+    p->admission_over_cap = true;
+    return false; /* abort before cf_ensure_variable / dense state */
+  }
   if (declared > CF_KMAX_DENSE_VAR) {
     static int noted = 0;
     if (!noted) {
@@ -140,6 +151,16 @@ static bool cf_on_header(void* ctx, int32_t declared) {
 
 static bool cf_on_clause(void* ctx, const int32_t* clause, size_t n) {
   CfParseCtx* p = (CfParseCtx*)ctx;
+  if (p->large_id_engine != NULL) {
+    size_t k;
+    for (k = 0; k < n; k++) {
+      int32_t lit = clause[k];
+      if (lit > CF_KMAX_DENSE_VAR || lit < -CF_KMAX_DENSE_VAR) {
+        p->admission_over_cap = true;
+        return false; /* abort before cf_add_clause / cf_ensure_variable_bool */
+      }
+    }
+  }
   cf_formula_id_add_clause(&p->builder, clause, n);
   p->enc_clauses++;
   p->enc_lits += n;
@@ -276,11 +297,15 @@ static void cf_bounded_timer_stop(CfBoundedTimer* t) {
  * every return path without threading cleanup through each exit. */
 static char g_cf_symmetry_temp_path[8192];
 static char g_cf_kwrap_temp_path[8192];
+static char g_cf_largeid_input_temp_path[8192];
+static char g_cf_largeid_stdout_temp_path[8192];
 static int g_cf_temp_cleanup_registered = 0;
 
 static void cf_remove_tracked_temps_at_exit(void) {
   cf_remove_file_quietly(g_cf_symmetry_temp_path);
   cf_remove_file_quietly(g_cf_kwrap_temp_path);
+  cf_remove_file_quietly(g_cf_largeid_input_temp_path);
+  cf_remove_file_quietly(g_cf_largeid_stdout_temp_path);
 }
 
 static void cf_register_temp_cleanup(void) {
@@ -1693,6 +1718,14 @@ static void cf_print_help(void) {
   } else {
     fputs("usage: synsat [options] [CNF file]\n", stdout);
   }
+  /* Opt-in admission flag is outside the frozen 93-name registry so the
+   * registry golden/help-parity tests stay byte-identical. */
+  fputs("\nopt-in large-ID admission:\n"
+        "  --large-id-engine ABS_PATH  direct external engine for inputs exceeding\n"
+        "                              the 1<<24 dense-variable cap (SAT model\n"
+        "                              independently checked; external UNSAT refused\n"
+        "                              as UNKNOWN)\n",
+        stdout);
 }
 
 static bool cf_is_deferred_flag(const char* arg) {
@@ -1740,6 +1773,12 @@ int main(int argc, char** argv) {
   opt.phase_timing = 0;
 
   const char* input_path = NULL;
+  const char* large_id_engine = NULL; /* --large-id-engine ABS_PATH (opt-in) */
+  const char* admission_cnf_path = NULL; /* original bytes passed to engine */
+  bool large_id_engaged = false;
+  int result = CF_RESULT_UNKNOWN;
+  CfLargeIdResult large_id_result;
+  memset(&large_id_result, 0, sizeof(large_id_result));
   bool print_stats = false;
   bool print_stats_json = false;
   bool no_model = false;
@@ -2158,6 +2197,18 @@ int main(int argc, char** argv) {
     } else if (strcmp(arg, "--kissat-wrapper") == 0) {
       /* main.cpp:1740-1741 */
       kissat_wrapper = true;
+    } else if (strcmp(arg, "--large-id-engine") == 0) {
+      /* Opt-in direct admission: strictly an explicit absolute engine
+       * path; never a bare PATH name, never a relative path. */
+      const char* v;
+      if (i + 1 >= argc) { fprintf(stderr, "unknown option: %s\n", arg); return 2; }
+      v = argv[++i];
+      if (v[0] == '\0' || !cf_large_id_is_absolute(v)) {
+        fprintf(stderr,
+                "synsat: --large-id-engine requires an absolute engine path\n");
+        return 2;
+      }
+      large_id_engine = v;
     } else if (strcmp(arg, "--symmetry-limit") == 0) {
       /* main.cpp:1742-1749 */
       const char* v;
@@ -3127,6 +3178,54 @@ int main(int argc, char** argv) {
     input = symmetry_solved_file;
   } else if (input_path == NULL) {
     setvbuf(stdin, NULL, _IOFBF, 256 * 1024);
+    if (large_id_engine != NULL) {
+      /* Stream-copy stdin verbatim to an exclusive temp file before the
+       * header probe so the external engine sees the exact original bytes. */
+      FILE* saved = NULL;
+      char chunk[65536];
+      size_t got;
+      if (!cf_create_exclusive_temp_file("synsat_largeid_in_", ".cnf",
+                                         g_cf_largeid_input_temp_path,
+                                         sizeof(g_cf_largeid_input_temp_path),
+                                         &saved)) {
+        fprintf(stderr, "synsat: cannot create temporary file for stdin\n");
+        cf_free(solver);
+        free(initial_phases);
+        return 2;
+      }
+      cf_register_temp_cleanup();
+      while ((got = fread(chunk, 1, sizeof(chunk), stdin)) > 0) {
+        if (fwrite(chunk, 1, got, saved) != got) {
+          fclose(saved);
+          fprintf(stderr, "synsat: cannot copy stdin to temporary file\n");
+          cf_free(solver);
+          free(initial_phases);
+          return 2;
+        }
+      }
+      if (ferror(stdin) || fclose(saved) != 0) {
+        fprintf(stderr, "synsat: cannot copy stdin to temporary file\n");
+        cf_free(solver);
+        free(initial_phases);
+        return 2;
+      }
+#if defined(_WIN32)
+      if (fopen_s(&cnf_input.file, g_cf_largeid_input_temp_path, "rb") != 0)
+        cnf_input.file = NULL;
+#else
+      cnf_input.file = fopen(g_cf_largeid_input_temp_path, "rb");
+#endif
+      if (cnf_input.file == NULL) {
+        fprintf(stderr, "synsat: cannot reopen stdin temporary file\n");
+        cf_free(solver);
+        free(initial_phases);
+        return 2;
+      }
+      cnf_input.is_temporary = false;
+      cnf_input.temp_path[0] = '\0';
+      input = cnf_input.file;
+      admission_cnf_path = g_cf_largeid_input_temp_path;
+    }
   } else {
     char input_error[4096];
     if (!cf_open_cnf_input(input_path, &cnf_input, input_error, sizeof(input_error))) {
@@ -3358,6 +3457,7 @@ int main(int argc, char** argv) {
   CfParseCtx parse_ctx;
   memset(&parse_ctx, 0, sizeof(parse_ctx));
   parse_ctx.solver = solver;
+  parse_ctx.large_id_engine = large_id_engine;
   parse_ctx.builder.seeded = false;
   cf_sha256_reset(&parse_ctx.builder.sha);
   CfDimacsCallbacks callbacks;
@@ -5288,10 +5388,66 @@ int main(int argc, char** argv) {
   if (symmetry_solved_file != NULL) {
     fclose(symmetry_solved_file);
     symmetry_solved_file = NULL;
-  } else if (input_path != NULL) {
+  } else {
     cf_close_cnf_input(&cnf_input);
   }
   if (!parsed) {
+    if (parse_ctx.admission_over_cap && large_id_engine != NULL) {
+      /* Over-cap detected in cf_on_header/cf_on_clause BEFORE any dense
+       * internal allocation. Abandon the internal solve and hand the
+       * ORIGINAL CNF bytes directly to the explicitly supplied engine.
+       * All output/stats go through the normal verdict path below; no
+       * new JSON keys are introduced. */
+      FILE* out_temp = NULL;
+      const char* engine_cnf =
+          admission_cnf_path != NULL ? admission_cnf_path : input_path;
+#if defined(_WIN32)
+      if (watchdog_thread) {
+        InterlockedExchange(&watchdog.stop, 1);
+        WaitForSingleObject(watchdog_thread, INFINITE);
+        CloseHandle(watchdog_thread);
+        watchdog_thread = NULL;
+      }
+#else
+      if (watchdog_started) {
+        atomic_store_explicit(&watchdog.stop, true, memory_order_release);
+        (void)pthread_join(watchdog_thread, NULL);
+        watchdog_started = false;
+      }
+#endif
+      large_id_engaged = true;
+      declared_variables = parse_ctx.declared;
+      if (engine_cnf == NULL ||
+          !cf_create_exclusive_temp_file("synsat_largeid_out_", ".txt",
+                                         g_cf_largeid_stdout_temp_path,
+                                         sizeof(g_cf_largeid_stdout_temp_path),
+                                         &out_temp)) {
+        large_id_result.status = CF_LARGE_ID_ENGINE_ERROR;
+        snprintf(large_id_result.diag, sizeof(large_id_result.diag),
+                 "cannot create engine stdout temp file");
+      } else {
+        cf_register_temp_cleanup();
+        fclose(out_temp);
+        cf_large_id_admit(large_id_engine, engine_cnf, parse_ctx.declared,
+                          time_limit, g_cf_largeid_stdout_temp_path,
+                          &large_id_result);
+      }
+      if (large_id_result.status == CF_LARGE_ID_OK) {
+        result = CF_RESULT_SAT;
+        fprintf(stderr,
+                "c large-id-engine path=%s engine_s=%.3g check_s=%.3g %s\n",
+                large_id_engine, large_id_result.engine_seconds,
+                large_id_result.check_seconds, large_id_result.diag);
+      } else {
+        result = CF_RESULT_UNKNOWN;
+        fprintf(stderr,
+                "c large-id-engine path=%s engine_s=%.3g check_s=%.3g "
+                "UNKNOWN: %s\n",
+                large_id_engine, large_id_result.engine_seconds,
+                large_id_result.check_seconds, large_id_result.diag);
+      }
+      goto cf_after_solve;
+    }
     if (transform_load_oom || parse_ctx.lp_oom)
       fprintf(stderr, "synsat: out of memory\n");
     else
@@ -5467,7 +5623,6 @@ int main(int argc, char** argv) {
     progress.no_color = no_color != NULL;
     free(no_color);
   }
-  int result;
   if (transform_oom) {
     /* Materialize/analyze/feed failure: no solve runs; the common
      * terminal-error block below reports it (watchdog stopped there,
@@ -5781,6 +5936,7 @@ int main(int argc, char** argv) {
       result = CF_RESULT_UNKNOWN;
     }
   }
+cf_after_solve: ;
   double elapsed_s = (double)(cf_now_ns() - started_ns) / 1e9;
 
   /* verdict formula ids */
@@ -5800,7 +5956,8 @@ int main(int argc, char** argv) {
 
   int32_t effective_declared =
       symmetry_applied ? symmetry_original_declared : declared_variables;
-  bool model_truncated = result == CF_RESULT_SAT && effective_declared > CF_KMAX_DENSE_VAR;
+  bool model_truncated = !large_id_engaged && result == CF_RESULT_SAT &&
+                         effective_declared > CF_KMAX_DENSE_VAR;
   bool model_emitted = result == CF_RESULT_SAT && !no_model;
   /* sequential_recording_won (main.cpp:4916-4920): recording + UNSAT
    * on the plain/fenced/fall-through paths; a transformed refutation
@@ -6009,7 +6166,22 @@ int main(int argc, char** argv) {
            comp_keep.farkas_cited, comp_keep.farkas_nnz, comp_keep.farkas_margin,
            comp_keep.farkas_seconds, formula_id_original);
   }
-  if (result == CF_RESULT_SAT && no_model) {
+  if (large_id_engaged && result == CF_RESULT_SAT && no_model) {
+    printf("c UNVERIFIED: SAT model suppressed (--no-model); no witness emitted to check\n");
+    printf("s SATISFIABLE\n");
+  } else if (large_id_engaged && result == CF_RESULT_SAT) {
+    /* Independently validated complete model over ALL declared variables. */
+    int column = 0;
+    int variable;
+    printf("s SATISFIABLE\nv");
+    for (variable = 1; variable <= effective_declared; variable++) {
+      int positive = large_id_result.model != NULL &&
+                     large_id_result.model[variable] > 0;
+      printf(" %d", positive ? variable : -variable);
+      if (++column == 20) { printf("\nv"); column = 0; }
+    }
+    printf(" 0\n");
+  } else if (result == CF_RESULT_SAT && no_model) {
     printf("s SATISFIABLE\n");
   } else if (result == CF_RESULT_SAT) {
     int print_variables = effective_declared < CF_KMAX_DENSE_VAR ? effective_declared
@@ -6569,6 +6741,7 @@ int main(int argc, char** argv) {
                               &transform_assignment, &feature_result, &xor_result,
                                &xor_prim_result, &xor_super_result,
                                &xor_tierc_result);
+  cf_large_id_result_free(&large_id_result);
   cf_free(solver);
   free(initial_phases);
   cf_competitive_result_free(&comp_keep);

@@ -65,6 +65,7 @@ add_library(cfull_lib STATIC
   cf_sha256.c
   cf_decompress.c
   cf_tempfile.c
+  cf_large_id.c
   cf_thread.c
   cf_mt64.c
   cf_memory_info.c
@@ -794,4 +795,28 @@ if(BUILD_TESTING)
               -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/cube_sharing_cli.cmake)
     set_tests_properties(test_cf_cube_sharing_cli PROPERTIES TIMEOUT 300)
   endif()
+  # Opt-in large-ID direct external admission (--large-id-engine ABS_PATH)
+  # and the opt-in --inprocess --substitute profile. Both are self-contained:
+  # a canned stub engine supplies the model; no external solver required.
+  add_executable(cf_large_id_stub_engine tests/cf_large_id_stub_engine.c)
+  add_executable(cf_large_id_check_model tests/cf_large_id_check_model.c)
+  target_link_libraries(cf_large_id_check_model PRIVATE cfull_lib)
+  set_target_properties(cf_large_id_stub_engine cf_large_id_check_model PROPERTIES
+    INTERPROCEDURAL_OPTIMIZATION OFF
+  )
+  add_test(NAME test_cf_large_id_admission
+    COMMAND ${CMAKE_COMMAND}
+            -DEXE=$<TARGET_FILE:synsat>
+            -DSTUB_EXE=$<TARGET_FILE:cf_large_id_stub_engine>
+            -DCHECK_EXE=$<TARGET_FILE:cf_large_id_check_model>
+            -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/large_id_cli
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cf_large_id_cli.cmake)
+  set_tests_properties(test_cf_large_id_admission PROPERTIES TIMEOUT 180)
+  add_test(NAME test_cf_inprocess_substitute_profile
+    COMMAND ${CMAKE_COMMAND}
+            -DEXE=$<TARGET_FILE:synsat>
+            -DCHECK_EXE=$<TARGET_FILE:cf_large_id_check_model>
+            -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/inprocess_substitute_cli
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cf_inprocess_substitute_profile.cmake)
+  set_tests_properties(test_cf_inprocess_substitute_profile PROPERTIES TIMEOUT 120)
 endif()

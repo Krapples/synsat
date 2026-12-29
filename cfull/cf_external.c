@@ -551,7 +551,7 @@ static void cfext_win_drain_final(HANDLE read_pipe, CfextBuffer* captured,
 
 static void cfext_run_impl_win(CfExternalRun* run, const char* const* argv,
                                double time_limit_seconds, bool capture,
-                               size_t max_capture_bytes,
+                               const char* stdout_path, size_t max_capture_bytes,
                                const CfExternalCancelFlag* cancel, uint64_t start_ns,
                                CfextBuffer* captured) {
   CfextBuffer command;
@@ -559,6 +559,7 @@ static void cfext_run_impl_win(CfExternalRun* run, const char* const* argv,
   size_t i;
   SECURITY_ATTRIBUTES inherit;
   HANDLE null_device;
+  HANDLE stdout_file = INVALID_HANDLE_VALUE;
   HANDLE read_pipe = NULL;
   HANDLE write_pipe = NULL;
   STARTUPINFOEXA startup_ex;
@@ -608,6 +609,15 @@ static void cfext_run_impl_win(CfExternalRun* run, const char* const* argv,
      * write end as its stdout (closed there on exit, giving the
      * reader EOF). */
     SetHandleInformation(read_pipe, HANDLE_FLAG_INHERIT, 0);
+  } else if (stdout_path != NULL) {
+    stdout_file = CreateFileA(stdout_path, GENERIC_WRITE,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE, &inherit,
+                              CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (stdout_file == INVALID_HANDLE_VALUE) {
+      if (null_device != INVALID_HANDLE_VALUE) CloseHandle(null_device);
+      cfext_buffer_free(&command);
+      return;
+    }
   }
   /* Inherit ONLY this child's standard handles via the attribute list
    * (upstream PROC_THREAD_ATTRIBUTE_HANDLE_LIST transliteration): a
@@ -626,7 +636,9 @@ static void cfext_run_impl_win(CfExternalRun* run, const char* const* argv,
     }
   }
   startup_ex.StartupInfo.hStdInput = stdin_handle;
-  startup_ex.StartupInfo.hStdOutput = capture ? write_pipe : null_device;
+  startup_ex.StartupInfo.hStdOutput =
+      capture ? write_pipe
+              : (stdout_file != INVALID_HANDLE_VALUE ? stdout_file : null_device);
   startup_ex.StartupInfo.hStdError = null_device;
   {
     const HANDLE std_handles[] = {startup_ex.StartupInfo.hStdInput,
@@ -687,6 +699,7 @@ static void cfext_run_impl_win(CfExternalRun* run, const char* const* argv,
   free(attribute_list_storage);
   if (stdin_copy != NULL) CloseHandle(stdin_copy);
   if (capture && write_pipe != NULL) CloseHandle(write_pipe);
+  if (stdout_file != INVALID_HANDLE_VALUE) CloseHandle(stdout_file);
   if (null_device != INVALID_HANDLE_VALUE) CloseHandle(null_device);
   cfext_buffer_free(&command);
   if (!created) {
@@ -835,11 +848,12 @@ static void cfext_posix_drain_final(int fd, CfextBuffer* captured, size_t max_ca
 
 static void cfext_run_impl_posix(CfExternalRun* run, const char* const* argv,
                                  double time_limit_seconds, bool capture,
-                                 size_t max_capture_bytes,
+                                 const char* stdout_path, size_t max_capture_bytes,
                                  const CfExternalCancelFlag* cancel, uint64_t start_ns,
                                  CfextBuffer* captured) {
   int pipe_read = -1;
   int pipe_write = -1;
+  int stdout_file = -1;
   int err_read = -1;
   int err_write = -1;
   pid_t child;
@@ -895,10 +909,19 @@ static void cfext_run_impl_posix(CfExternalRun* run, const char* const* argv,
     fcntl(err_write, F_SETFD, FD_CLOEXEC);
 #endif
   }
+  if (!capture && stdout_path != NULL) {
+    stdout_file = open(stdout_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (stdout_file < 0) {
+      if (err_read >= 0) close(err_read);
+      if (err_write >= 0) close(err_write);
+      return;
+    }
+  }
   child = fork();
   if (child < 0) {
     if (pipe_read >= 0) close(pipe_read);
     if (pipe_write >= 0) close(pipe_write);
+    if (stdout_file >= 0) close(stdout_file);
     if (err_read >= 0) close(err_read);
     if (err_write >= 0) close(err_write);
     return;
@@ -916,6 +939,14 @@ static void cfext_run_impl_posix(CfExternalRun* run, const char* const* argv,
     }
     if (capture) {
       dup2(pipe_write, 1);
+    } else if (stdout_file >= 0) {
+      dup2(stdout_file, 1);
+      if (stdout_file != 1) {
+        close(stdout_file);
+      } else {
+        const int flags = fcntl(1, F_GETFD);
+        if (flags >= 0) fcntl(1, F_SETFD, flags & ~FD_CLOEXEC);
+      }
     } else {
       /* O_CLOEXEC + close after dup2: without it the /dev/null fd itself
        * leaked across exec into the child (harmless for pipe EOF, but an
@@ -957,6 +988,7 @@ static void cfext_run_impl_posix(CfExternalRun* run, const char* const* argv,
   }
   setpgid(child, child); /* best-effort; the child also does this itself */
   if (pipe_write >= 0) close(pipe_write);
+  if (stdout_file >= 0) close(stdout_file);
   /* Read the exec-error pipe: full errno record = execvp failed in the
    * child (program never started); EOF = exec succeeded (CLOEXEC). */
   if (err_read >= 0) {
@@ -1044,7 +1076,8 @@ static void cfext_run_impl_posix(CfExternalRun* run, const char* const* argv,
 #endif
 
 static CfExternalRun cfext_run_common(const char* const* argv, double time_limit_seconds,
-                                      bool capture, size_t max_capture_bytes,
+                                      bool capture, const char* stdout_path,
+                                      size_t max_capture_bytes,
                                       const CfExternalCancelFlag* cancel) {
   CfExternalRun run;
   CfextBuffer captured;
@@ -1065,11 +1098,11 @@ static CfExternalRun cfext_run_common(const char* const* argv, double time_limit
     return run;
   }
 #if defined(_WIN32)
-  cfext_run_impl_win(&run, argv, time_limit_seconds, capture, max_capture_bytes, cancel,
-                     start_ns, &captured);
+  cfext_run_impl_win(&run, argv, time_limit_seconds, capture, stdout_path,
+                     max_capture_bytes, cancel, start_ns, &captured);
 #else
-  cfext_run_impl_posix(&run, argv, time_limit_seconds, capture, max_capture_bytes, cancel,
-                       start_ns, &captured);
+  cfext_run_impl_posix(&run, argv, time_limit_seconds, capture, stdout_path,
+                       max_capture_bytes, cancel, start_ns, &captured);
 #endif
   run.seconds = cfext_elapsed_seconds(start_ns);
   if (capture) {
@@ -1081,13 +1114,18 @@ static CfExternalRun cfext_run_common(const char* const* argv, double time_limit
 }
 
 CfExternalRun cf_external_run(const char* const* argv, double time_limit_seconds) {
-  return cfext_run_common(argv, time_limit_seconds, false, 0, NULL);
+  return cfext_run_common(argv, time_limit_seconds, false, NULL, 0, NULL);
 }
 
 CfExternalRun cf_external_run_capture(const char* const* argv, double time_limit_seconds,
                                       size_t max_capture_bytes,
                                       const CfExternalCancelFlag* cancel) {
-  return cfext_run_common(argv, time_limit_seconds, true, max_capture_bytes, cancel);
+  return cfext_run_common(argv, time_limit_seconds, true, NULL, max_capture_bytes, cancel);
+}
+
+CfExternalRun cf_external_run_to_file(const char* const* argv, double time_limit_seconds,
+                                      const char* stdout_path) {
+  return cfext_run_common(argv, time_limit_seconds, false, stdout_path, 0, NULL);
 }
 
 #if defined(__clang__)

@@ -102,6 +102,15 @@ CfExternalRun cf_external_run_capture(const char* const* argv,
                                       size_t max_capture_bytes,
                                       const CfExternalCancelFlag* cancel);
 
+/* Like cf_external_run (stderr discarded, stdout not captured in memory),
+ * but redirects the child's stdout to stdout_path (created/truncated) so
+ * arbitrarily large engine stdout can be streamed to disk. started=false
+ * when the file cannot be opened or the spawn fails; timeout/cancel kill
+ * the whole tree exactly as in cf_external_run. */
+CfExternalRun cf_external_run_to_file(const char* const* argv,
+                                      double time_limit_seconds,
+                                      const char* stdout_path);
+
 /* Helper resolution (main.cpp resolve_helper_path, formerly a
  * cf_main.c static): explicit path as given, then beside-exe (only
  * when that file exists), then the env var as given, then PATH

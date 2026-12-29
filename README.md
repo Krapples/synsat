@@ -116,6 +116,36 @@ Trust tiers, in short:
 Mode-by-mode trust rules for the solver are documented in its man
 page and in [`docs/LIBRARY_API.md`](docs/LIBRARY_API.md).
 
+## Opt-in profiles
+
+Both profiles are strictly opt-in; neither changes the default
+`synsat <cnf>` trajectory, exit codes, JSON keys or proof requirements.
+
+- **Competition-grade inprocessing profile:** `synsat --inprocess
+  --substitute <cnf>`. Combines the existing `--inprocess` lanes
+  (probing, vivification, subsumption, elimination) with `--substitute`
+  for an inprocessing-heavy search. It is opt-in and does not alter
+  default proof, trust-tier or UNKNOWN semantics; an UNSAT from this
+  profile is unverified unless a contracted DRUP/LRUP proof was
+  recorded and independently replayed.
+- **Large-ID direct admission:** `synsat --large-id-engine ABS_PATH
+  <cnf>` (stdin also supported). Engages only when the flag is given
+  and the input exceeds the `1<<24` (16,777,216) dense-variable cap
+  (declared header count or an over-cap literal), detected before any
+  dense internal allocation. `ABS_PATH` must be an existing executable
+  absolute path; relative or PATH-only names exit 2. The supplied engine
+  runs directly on the original CNF bytes (stdin is stream-copied to a
+  temporary file and cleaned up). A SAT verdict is emitted (exit 10)
+  only after an independent streaming check of the engine's model
+  against every clause of the original CNF; unassigned declared
+  variables default to false as in normal emission. An external UNSAT,
+  an uncertified verdict, a falsifying/truncated model, a missing engine
+  or a timeout reports `s UNKNOWN` (exit 0), never exit 20 and never an
+  unchecked SAT/UNSAT. Stats/JSON keep their exact key set and order
+  (internal counters are zero when admission engages); stderr carries
+  a `c large-id-engine:` telemetry line. Without the flag, legacy
+  dense-cap behavior (warning + exit 2) is byte-identical.
+
 ## Library
 
 Install the libraries, then use the `synsat` CMake package:

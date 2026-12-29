@@ -10,6 +10,26 @@ any 0.x release). Release procedure: `docs/RELEASING.md`.
 
 ### Added
 
+- Opt-in `--large-id-engine ABS_PATH` direct external admission for
+  DIMACS inputs exceeding the `1<<24` dense-variable cap. Engages only
+  when the flag is supplied with an absolute executable path AND the
+  declared header count or a clause literal exceeds the cap, detected
+  before dense internal state is allocated; the engine receives the
+  original CNF bytes (stdin is stream-copied to a temporary file and
+  cleaned up). A SAT model is emitted (exit 10) only after an
+  independent streaming check against every clause of the original CNF;
+  external UNSAT, uncertified verdicts, bad models, missing engines and
+  timeouts report `s UNKNOWN` (exit 0), never exit 20. JSON keys/order,
+  exits, stats and default dense-cap behavior (warning + exit 2) are
+  unchanged when the flag is absent; with admission engaged, internal
+  counters are zero (opt-in Level B divergence) and admission telemetry
+  goes to stderr. The flag is outside the frozen 93-name registry, so
+  `--help` gains a separate opt-in section and registry/completion
+  parity tests stay unchanged.
+- Documented the opt-in competition-grade profile `synsat --inprocess
+  --substitute <cnf>` in the README, man page (`OPT-IN PROFILES`) and
+  `docs/LIBRARY_API.md`. No new aggregate flag: both flags already
+  exist and the default trajectory/proof semantics are untouched.
 - Per-phase ns timers behind opt-in `--phase-timing` (plain CDCL only;
   default off, no search/default change): `CfStats` grows
   append-last 114 -> 119 with `propagate_ns`, `minimize_ns`,

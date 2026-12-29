@@ -386,6 +386,36 @@ prototype: flag) and unknown options.
 .PP
 Exit 1 (proof rejected) is reachable only in \fB\-\-check\-proof\fR
 mode, whose JSON verdict goes to stdout (see OPTIONS).
+.SH "OPT-IN PROFILES"
+.PP
+Competition\-grade inprocessing profile (opt\-in; does not alter the
+default trajectory): \fBsynsat \-\-inprocess \-\-substitute \fIFILE.cnf\fR.
+The two flags are combined explicitly to enable probing, vivification,
+subsumption, elimination and substitution inprocessing. This profile
+is opt\-in and leaves default proof, trust\-tier and UNKNOWN semantics
+unchanged; an UNSAT from it is unverified unless a contracted proof
+was recorded and checked.
+.PP
+Large\-ID direct admission (opt\-in): \fBsynsat \-\-large\-id\-engine
+\fIABS_PATH\fR \fIFILE.cnf\fR (also accepts stdin). The engine path must
+be absolute, existing and executable; relative or PATH\-only names are
+rejected with exit 2. The flag is outside the frozen 93\-name registry
+and is printed in a separate \fB\-\-help\fR section. Admission engages only
+when the flag is given AND the input declares more than 1<<24
+variables (16,777,216) or contains a literal above that cap, detected
+before any dense internal state is allocated; all smaller inputs and
+all runs without the flag keep the exact default behavior, including
+the dense\-cap warning and exit 2. On engagement the supplied engine
+runs directly on the original CNF bytes (stdin is stream\-copied to a
+temporary file and cleaned up). A SAT result is emitted (exit 10) only
+after an independent streaming check of the engine model against
+every clause of the original CNF; unassigned declared variables are
+expanded to false as in normal emission. An external UNSAT (exit 20),
+an uncertified verdict, a malformed/falsifying model, a missing engine
+or a timeout reports \fBs UNKNOWN\fR (exit 0), never exit 20 and never
+an unchecked SAT or UNSAT. Stats/JSON keep their exact key set and
+order (internal counters are zero on this opt\-in path); a stderr
+\fBc large\-id\-engine:\fR line carries admission telemetry.
 .SH SYNTHESIS
 See
 .BR synsat_synth (1)

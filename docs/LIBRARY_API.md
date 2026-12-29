@@ -171,6 +171,22 @@ As it applies to library use (CLI wording:
   library API was dropped with the C++ tree); use a pairwise CNF
   expansion instead.
 
+## Opt-in CLI profiles (not library defaults)
+
+The competition-grade profile `synsat --inprocess --substitute <cnf>`
+and the large-ID direct admission flag
+`synsat --large-id-engine ABS_PATH <cnf>` are **opt-in CLI features**.
+Neither changes the library API, the default solver trajectory, the
+C/Python API stats layout, or the proof/trust-tier contract. In
+particular, `--inprocess --substitute` only requests existing
+`CfOptions.inprocess` lanes on the CLI and does not make an unverified
+UNSAT certified; `--large-id-engine` bypasses dense internal solving
+only for over-cap inputs when explicitly supplied with an absolute
+executable path, emits SAT only after an independent all-clause check
+of the external model, and refuses external UNSAT as UNKNOWN (exit 0).
+See [`docs/man/synsat.1`](man/synsat.1) and `README.md` for the exact
+semantics.
+
 ## Thread safety
 
 One thread per `CfSolver` (component API) / handle (C API) at a
